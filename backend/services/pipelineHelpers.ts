@@ -12,6 +12,7 @@ import { emitPluginEvent } from "./plugins/pluginEvents.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
 import { rememberCheckedDownload } from "./audioIntegrityScan.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
+import { logger } from "./logger.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 
 // Fields of a search in progress; a new search or a download clears them.
@@ -195,6 +196,20 @@ export async function recordPipelineJobSuccess({
     finalPath: committedFinalPath,
     quality,
   });
+
+  if (committedFinalPath && job.trackName && job.artistName) {
+    const { saveSidecarLyrics } = await import("./lyricsService.ts");
+    void saveSidecarLyrics(committedFinalPath, {
+      artist: job.artistName,
+      title: job.trackName,
+      album: job.albumName || album,
+    }).catch((error: unknown) =>
+      logger.warn("lyrics", "Could not save the track's lyrics", {
+        path: committedFinalPath,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
 
   if (committedFinalPath) {
     scheduleLibraryScan({

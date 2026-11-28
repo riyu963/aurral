@@ -14,6 +14,13 @@ const targetOperations = new Map<string, Promise<unknown>>();
 const getArtworkStmt = db.prepare<[string, string], CustomArtworkRow>(
   "SELECT entity_kind, entity_id, content_type, source_url, updated_at FROM custom_artwork WHERE entity_kind = ? AND entity_id = ?",
 );
+const listArtworkStmt = db.prepare<
+  [string, string],
+  Pick<CustomArtworkRow, "entity_id" | "updated_at">
+>(`
+  SELECT entity_id, updated_at FROM custom_artwork
+  WHERE entity_kind = ? AND entity_id IN (SELECT value FROM json_each(?))
+`);
 const saveArtworkStmt = db.prepare<[string, string, string, string | null, number]>(`
   INSERT INTO custom_artwork (entity_kind, entity_id, content_type, source_url, updated_at)
   VALUES (?, ?, ?, ?, ?)
@@ -22,12 +29,6 @@ const saveArtworkStmt = db.prepare<[string, string, string, string | null, numbe
     source_url = excluded.source_url,
     updated_at = excluded.updated_at
 `);
-const artworkForIdsStmt = db.prepare<
-  [string, string],
-  Pick<CustomArtworkRow, "entity_id" | "updated_at">
->(
-  "SELECT entity_id, updated_at FROM custom_artwork WHERE entity_kind = ? AND entity_id IN (SELECT value FROM json_each(?))",
-);
 const deleteArtworkStmt = db.prepare<[string, string]>(
   "DELETE FROM custom_artwork WHERE entity_kind = ? AND entity_id = ?",
 );
@@ -160,9 +161,7 @@ export function getCustomArtworkMap(kind: string, ids: (string | number)[]) {
   const entityKind = normalizeTarget(kind, "placeholder").entityKind;
   const entityIds = [...new Set((ids || []).map((id) => String(id || "").trim()).filter(Boolean))];
   if (!entityIds.length) return new Map<string, number>();
-  // One JSON parameter instead of one "?" per id: Activity passes every download job, which can be more
-  // ids than SQLite allows variables in one statement.
-  const rows = artworkForIdsStmt.all(entityKind, JSON.stringify(entityIds));
+  const rows = listArtworkStmt.all(entityKind, JSON.stringify(entityIds));
   return new Map(rows.map((row) => [String(row.entity_id), Number(row.updated_at)]));
 }
 
