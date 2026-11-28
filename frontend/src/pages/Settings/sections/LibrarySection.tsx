@@ -19,6 +19,7 @@ import { settingsClient } from "../../../utils/api/clients/settings.ts";
 import { queryKeys } from "../../../queryClient.ts";
 import LibraryFileOperation from "../components/LibraryFileOperation";
 import { AudioCheckGroup } from "./AudioCheckGroup";
+import { LyricsFilesGroup } from "./LyricsFilesGroup";
 import { Select } from "../../../components/Select";
 import { useServerSettings } from "../SettingsProviders";
 import { SettingsGroup, SettingsNote, SettingsPage, SettingsRow } from "../SettingsLayout";
@@ -474,6 +475,7 @@ export function LibrarySection() {
     <SettingsPage title="Library">
       <LibraryFolderGroup />
       <PlaylistFilesGroup />
+      <LyricsFilesGroup />
       <ReadOnlyFoldersGroup onChanged={refresh} />
       <ImportGroup
         busy={busy}

@@ -6,6 +6,7 @@ import { asAppError } from "../../lib/errors.ts";
 import { getSong, resolveStreamPath } from "./subsonicLibraryService.ts";
 import { lrclibGetLyrics } from "./apiClients/lrclib.ts";
 import { libraryFolderOwner } from "./libraryFolders.ts";
+import { savesLyricsFiles } from "./lyricsFilesSetting.ts";
 
 type LyricLine = { start?: number; value: string };
 type Lyrics = { lang: string; synced: boolean; offset?: number; line: LyricLine[] };
@@ -131,6 +132,7 @@ export async function saveSidecarLyrics(
   filePath: string,
   track: { artist?: string | null; title?: string | null; album?: string | null },
 ) {
+  if (!savesLyricsFiles()) return false;
   if (!track.artist?.trim() || !track.title?.trim()) return false;
   if (libraryFolderOwner(filePath) !== "aurral") return false;
   if ((await localLyrics(filePath)).length) return false;

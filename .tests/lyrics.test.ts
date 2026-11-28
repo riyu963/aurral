@@ -117,3 +117,27 @@ test("no sidecar is written outside the Library folder, when LRCLIB has nothing 
   assert.equal(requests.length, 0);
   assert.equal(await readSidecar(), null);
 });
+
+test("with Save lyrics files off, nothing is saved and LRCLIB isn't asked, and only an admin can turn it off", async () => {
+  const { default: lyricsFiles } =
+    await import("../backend/routes/library/handlers/lyricsFiles.ts");
+  const { signedInAs } = await import("./helpers/honoApp.ts");
+  const { testUser } = await import("./helpers/userFixtures.ts");
+  const turn = (role: string, saveFiles: boolean) =>
+    signedInAs(testUser(1, { role }))
+      .route("/", lyricsFiles)
+      .request("/library/lyrics-files", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ saveFiles }),
+      });
+
+  assert.equal((await turn("user", false)).status, 403);
+  assert.deepEqual(await (await turn("admin", false)).json(), { saveFiles: false });
+  const requests = lrclib({ syncedLyrics: "[00:01.00] Salt on the window\n" });
+  assert.equal(await saveSidecarLyrics(filePath, track), false);
+  assert.deepEqual([requests.length, await readSidecar()], [0, null]);
+
+  assert.deepEqual(await (await turn("admin", true)).json(), { saveFiles: true });
+  assert.equal(await saveSidecarLyrics(filePath, track), true);
+});
