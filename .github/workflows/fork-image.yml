@@ -115,7 +115,9 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
+      commit: ${{ steps.version.outputs.commit }}
       image: ${{ steps.version.outputs.image }}
+      changes: ${{ steps.version.outputs.changes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,6 +133,7 @@ jobs:
           while read -r sha name; do
             if git cat-file -e "${sha}^{commit}" 2>/dev/null && git merge-base --is-ancestor "${sha}" HEAD; then
               tag="${name}"
+              base="${sha}"
               break
             fi
           done < <(git ls-remote --tags https://github.com/lklynet/aurral.git 'refs/tags/v*' |
@@ -143,6 +146,13 @@ jobs:
           fi
           echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
           echo "sha=$(git rev-parse --short=7 HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          # The fork's own commits on top of that release, for the release notes.
+          {
+            echo "changes<<CHANGES_EOF"
+            git log --no-merges --format='- %s (%h)' "${base}..HEAD"
+            echo "CHANGES_EOF"
+          } >> "${GITHUB_OUTPUT}"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "${GITHUB_OUTPUT}"
           echo "Building ${tag#v} from $(git rev-parse --short=7 HEAD)"
 
@@ -256,22 +266,39 @@ jobs:
             $(printf "${IMAGE}@sha256:%s " *)
           docker buildx imagetools inspect "${IMAGE}:sha-${SHA}"
 
-      - name: Publish a GitHub release for a new upstream version
+      - name: Publish the release
+        # The release has the upstream version's name (v3.1.0) and is updated on every build: its tag
+        # moves to the commit just built, and its notes list the fork's commits on top of upstream.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          CHANGES: ${{ needs.prepare.outputs.changes }}
         run: |
-          tag="v${VERSION}-fork"
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            echo "Release ${tag} already exists; the image tags above were updated."
-            exit 0
+          tag="v${VERSION}"
+          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" -f sha="${COMMIT}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="${COMMIT}" >/dev/null
           fi
-          gh release create "${tag}" --target stable --title "Aurral ${VERSION} (fork)" --latest --notes \
-            "Upstream Aurral ${VERSION} plus this fork's changes (see FORK.md).
-
-          Upstream notes: https://github.com/lklynet/aurral/releases/tag/v${VERSION}
-
-          Image: \`${IMAGE}:${VERSION}\` (also \`:latest\`, \`:stable\`, \`:sha-${SHA}\`)"
+          notes="$(printf '%s\n' \
+            "Aurral ${VERSION} with this fork's changes (see FORK.md). Built from ${SHA}." \
+            "" \
+            "## Fork changes" \
+            "${CHANGES:-- none}" \
+            "" \
+            "Upstream notes: https://github.com/lklynet/aurral/releases/tag/v${VERSION}" \
+            "" \
+            "Image: \`${IMAGE}:${VERSION}\` (also \`:latest\`, \`:stable\`, and \`:sha-${SHA}\` for this exact build)")"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release edit "${tag}" --title "Aurral ${VERSION}" --notes "${notes}" --latest
+          else
+            gh release create "${tag}" --verify-tag --title "Aurral ${VERSION}" --notes "${notes}" --latest
+          fi
+          # Releases from before this naming were called v3.1.0-fork.
+          if gh release view "${tag}-fork" >/dev/null 2>&1; then
+            gh release delete "${tag}-fork" --yes --cleanup-tag
+          fi
 
       - name: Summary
         run: |
