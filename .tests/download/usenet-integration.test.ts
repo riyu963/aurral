@@ -1009,14 +1009,16 @@ test("a Usenet track search tries the requested album before a single of the tra
 
 test("a Usenet search runs every query in one step, and says why it found nothing", async () => {
   vi.spyOn(prowlarrClient, "getEnabledUsenetIndexers").mockImplementation(async () => []);
-  for (const [name, results, error] of [
-    ["Empty", async () => [], "No matching album in the search results"],
+  for (const [name, results, error, searchRetries] of [
+    ["Empty", async () => [], "No matching album in the search results", 0],
+    // a failing search moves on only once it has used up its retries (see the next test)
     [
       "Down",
       async () => {
         throw new Error("indexer down");
       },
       "album search failed: Prowlarr search failed: indexer down",
+      10,
     ],
   ] as const) {
     const search = vi.spyOn(prowlarrClient, "search").mockImplementation(results);
@@ -1030,7 +1032,7 @@ test("a Usenet search runs every query in one step, and says why it found nothin
       },
       "usenet-steps",
     );
-    const result = await runPipeline({ phase: "search", source: "usenet", jobId });
+    const result = await runPipeline({ phase: "search", source: "usenet", jobId, searchRetries });
     assert.equal(result.error, error);
     assert.deepEqual(
       search.mock.calls.map(([query]) => query),
@@ -1038,6 +1040,68 @@ test("a Usenet search runs every query in one step, and says why it found nothin
     );
     search.mockRestore();
   }
+});
+
+test("a failed search retries the same source after a backoff, and rate limits never use up the retries", async () => {
+  vi.spyOn(prowlarrClient, "getEnabledUsenetIndexers").mockImplementation(async () => []);
+  let failure = new Error("indexer down");
+  const search = vi.spyOn(prowlarrClient, "search").mockImplementation(async () => {
+    throw failure;
+  });
+  const jobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "Busy Artist",
+      trackName: "Busy Song",
+      albumName: "Busy Album",
+      durationMs: 180000,
+    },
+    "usenet-retry",
+  );
+  const clearBackoff = () =>
+    db.prepare("DELETE FROM settings WHERE key LIKE 'search-backoff:%'").run();
+
+  const first = await runPipeline({ phase: "search", source: "usenet", jobId });
+  assert.equal(first.error, undefined);
+  assert.equal(first.phase, "search");
+  assert.equal(first.searchRetries, 1);
+  assert.equal(first.delaySeconds, 60);
+
+  // while the source backs off, other jobs wait for it without searching or using a retry
+  const calls = search.mock.calls.length;
+  const waiting = await runPipeline({ phase: "search", source: "usenet", jobId, searchRetries: 1 });
+  assert.equal(waiting.searchRetries, 1);
+  assert.ok(Number(waiting.delaySeconds) > 0);
+  assert.equal(search.mock.calls.length, calls);
+
+  // a rate limit past the retry limit still waits, with the backoff doubled
+  clearBackoff();
+  db.prepare("INSERT INTO settings (key, value) VALUES ('search-backoff:usenet', ?)").run(
+    JSON.stringify({ until: 0, strikes: 1 }),
+  );
+  failure = Object.assign(new Error("Prowlarr search failed: 429 Too Many Requests"), {
+    status: 429,
+  });
+  const limited = await runPipeline({
+    phase: "search",
+    source: "usenet",
+    jobId,
+    searchRetries: 25,
+  });
+  assert.equal(limited.error, undefined);
+  assert.equal(limited.searchRetries, 26);
+  assert.equal(limited.delaySeconds, 120);
+
+  // an answer clears the backoff and the retry count
+  clearBackoff();
+  search.mockImplementation(async () => []);
+  const answered = await runPipeline({
+    phase: "search",
+    source: "usenet",
+    jobId,
+    searchRetries: 3,
+  });
+  assert.equal(answered.error, "No matching album in the search results");
 });
 
 test("a Usenet compilation grab searches as VA and by its title, never by a track artist", async (t) => {

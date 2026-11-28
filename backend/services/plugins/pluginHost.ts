@@ -240,7 +240,9 @@ function recordFailure(
     });
   }
   recordPluginError(plugin.id, message);
-  if (!broken || !countFailures) return new PluginError(message);
+  // Fork: a plugin that is only slow to answer (rate limited, busy) doesn't count towards turning it off.
+  if (!broken || !countFailures || /didn't answer within/.test(message))
+    return new PluginError(message);
   const count = countBrokenCall(plugin.id);
   if (count >= MAX_BROKEN_IN_A_ROW) {
     stopPlugin(plugin.id);

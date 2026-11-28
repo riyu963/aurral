@@ -6,6 +6,7 @@ import type { Dirent } from "fs";
 import { db } from "../config/db-sqlite.ts";
 import { getDownloadClient } from "./download/downloadClientSettings.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
+import { waitForSearchTurn } from "./download/searchPacing.ts";
 import {
   downloadTracker,
   type JobFields,
@@ -965,6 +966,7 @@ async function advanceSlskdSearch(
     }
     let created;
     try {
+      await waitForSearchTurn("slskd"); // fork: Soulseek searches 5 s apart
       created = await slskdClient.createSearch(query, {
         shouldCancel: isCancelled,
         ...trackSearchWork(payload),

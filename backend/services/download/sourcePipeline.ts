@@ -65,6 +65,7 @@ import {
 } from "./downloadSource.ts";
 import { filedAlbumFiles } from "./filedAlbum.ts";
 import { pluginIdFromSource } from "../plugins/pluginStore.ts";
+import { pacedSearch, retrySearchLater } from "./searchPacing.ts";
 import {
   recordTrackJobSearching,
   recordTrackJobDownloading,
@@ -109,6 +110,8 @@ export type SourcePayload = PipelineStep & {
   unreadPolls?: number;
   albumDownloads?: number;
   filesChecked?: boolean;
+  searchRetries?: number | null;
+  delaySeconds?: number;
 };
 export type SourceHelpers = {
   failOrTryNextSource: (
@@ -266,25 +269,31 @@ async function handleAlbumSearch(
   startSearch(job, source);
   const release = await attemptRelease(payload, job);
   const denied = deniedAlbumSources([job, ...albumGrabJobs(payload)], source.id);
+  // Fork: a failed search retries this source later; only an answer without results moves on.
+  const answered = { ...payload, searchRetries: null, delaySeconds: 0 };
   let results: AlbumResult[];
   try {
-    results = await albums.search(albumOf(release, job), {
-      upgrade: searchUpgrade(payload),
-      track: fromAlbum(payload, source) ? resolveTrack(payload, job) : null,
-      denied: new Set([...denied].map((key) => key.replace(/^album:/, ""))),
-      release,
-    });
+    const searched = await pacedSearch(source.id, Number(payload.searchRetries) || 0, () =>
+      albums.search(albumOf(release, job), {
+        upgrade: searchUpgrade(payload),
+        track: fromAlbum(payload, source) ? resolveTrack(payload, job) : null,
+        denied: new Set([...denied].map((key) => key.replace(/^album:/, ""))),
+        release,
+      }),
+    );
+    if (!("results" in searched)) return retrySearchLater(payload, searched);
+    results = searched.results;
   } catch (error) {
     if (!(error instanceof DownloadSourceError)) throw error;
-    return helpers.failOrTryNextSource(payload, job, `album search failed: ${error.message}`);
+    return helpers.failOrTryNextSource(answered, job, `album search failed: ${error.message}`);
   }
   const candidates = results
     .filter((result) => !denied.has(`album:${result.id}`.toLowerCase()))
     .slice(0, MAX_ALBUM_CANDIDATES)
     .map((result) => ({ raw: result, resolvedAlbumName: result.title, releaseVerified: false }));
   if (candidates.length === 0)
-    return helpers.failOrTryNextSource(payload, job, "No matching album in the search results");
-  return { ...payload, phase: "download", source: source.id, candidates, candidateIndex: 0 };
+    return helpers.failOrTryNextSource(answered, job, "No matching album in the search results");
+  return { ...answered, phase: "download", source: source.id, candidates, candidateIndex: 0 };
 }
 
 async function handleSearch(
@@ -302,12 +311,18 @@ async function handleSearch(
       .filter((entry) => Array.isArray(entry) && entry[0] === source.id)
       .map((entry) => String(entry[1] ?? "")),
   );
+  // Fork: a failed search retries this source later; only an answer without results moves on.
+  const answered = { ...payload, searchRetries: null, delaySeconds: 0 };
   let results: TrackResult[];
   try {
-    results = await tracks.search(resolvedTrack, { upgrade: searchUpgrade(payload), denied });
+    const searched = await pacedSearch(source.id, Number(payload.searchRetries) || 0, () =>
+      tracks.search(resolvedTrack, { upgrade: searchUpgrade(payload), denied }),
+    );
+    if (!("results" in searched)) return retrySearchLater(payload, searched);
+    results = searched.results;
   } catch (error) {
     if (!(error instanceof DownloadSourceError)) throw error;
-    return helpers.failOrTryNextSource(payload, job, `search failed: ${error.message}`);
+    return helpers.failOrTryNextSource(answered, job, `search failed: ${error.message}`);
   }
   const evaluation = await buildSourceCandidates({
     source: source.id,
@@ -316,12 +331,12 @@ async function handleSearch(
   });
   const candidates = usableEvaluationEntries(evaluation).map(toPipelineCandidate);
   if (candidates.length === 0)
-    return helpers.failOrTryNextSource(payload, job, "No suitable search results", {
+    return helpers.failOrTryNextSource(answered, job, "No suitable search results", {
       rawResultCount: results.length,
       rankedCount: evaluation.evaluations.length,
     });
   return {
-    ...payload,
+    ...answered,
     phase: "download",
     source: source.id,
     candidates,

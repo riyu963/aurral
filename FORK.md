@@ -4,6 +4,22 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 
 ## Changes from upstream
 
+### Audio check (replaces the Audio Check plugin and patch)
+
+- **Every download is checked before it's accepted.** FLAC: each frame's CRC-8 and CRC-16 (with the frame's end found by reading its subframes), sample positions, total length, and the decoded audio against the MD5 the encoder stored. MP3: frames must chain with no garbage between them and match the Xing/Info frame count. Ogg (Vorbis, Opus, Ogg FLAC): each page's CRC-32 and sequence number. Then every format is fully decoded by ffmpeg and must decode to its whole length with at most 3 decoder errors. Stray tags, padding and junk appended by a downloader are ignored: a file is damaged only when its music is.
+- **A damaged download is rejected like a wrong one.** The file is denied for that source (that Soulseek user and file, that release) and the pipeline tries the next candidate, then the next source.
+- **The Library is checked in the background.** Settings → Library → Check audio files shows progress, an estimate of the time left, and the damaged files, each with Check again and Search for a replacement. It runs ten minutes in every fifteen on its own queue, checks a file again only when it changes, and can be paused or restarted. Files in read-only folders are checked but can't be replaced.
+
+### Search pacing
+
+- **Each provider waits between its own searches:** 20 seconds for the Tidal plugin, 5 seconds for every other provider, including Soulseek. Falling back to another provider starts straight away.
+- **Only an answer with no usable results moves on to the next provider.** A search that fails (HTTP 429, rate limited, timed out, provider down) puts that provider on a backoff: 1 minute, doubling to at most 30. The job then tries the same provider again. The job is rescheduled rather than held, so it doesn't block other downloads while it waits.
+- **Rate limits and timeouts retry until they end.** Any other error gives up on that provider after 10 retries and moves on.
+- **A plugin that's only slow to answer is never turned off for it.** Plugin timeouts don't count towards Aurral disabling the plugin.
+- **"Trying next download source" log lines name the artist, track and album**, along with the provider it's leaving, the next one, and why.
+
+### Fixes
+
 - **The downloads worker survives a busy database.** A long library-scan write could hold SQLite past its busy timeout; the job heartbeat threw `SQLITE_BUSY` from a timer and took the whole worker down. Now that heartbeat is skipped and the next one renews the claim.
 - **Activity works with any number of download jobs.** Custom-artwork lookups used one SQL variable per job and failed with `too many SQL variables` past ~32k jobs (`/api/playlists/jobs` returned 500). They now pass one JSON parameter.
 - **The hourly missing-track search can be paused.** Set `MISSING_TRACK_SEARCH=off`, or create an empty file named `pause-missing-search` in the data folder (`/config`) to pause it without a restart. Manual searches, Retry and upgrades still run.

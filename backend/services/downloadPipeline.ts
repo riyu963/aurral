@@ -346,6 +346,10 @@ async function failOrTryNextSource(
   if (nextPayload) {
     logger.info("downloads", "Trying next download source", {
       jobId: job?.id,
+      artistName: job.artistName,
+      ...(payload?.albumGrab === true
+        ? { albumName: job.albumName }
+        : { trackName: job.trackName, albumName: job.albumName }),
       failedSource: payload?.source || "slskd",
       nextSource: nextPayload.source,
       reason: message,
