@@ -4,6 +4,7 @@ import albums from "./handlers/albums.ts";
 import artists from "./handlers/artists.ts";
 import artwork from "./handlers/artwork.ts";
 import audioCheck from "./handlers/audioCheck.ts";
+import downloadHistory from "./handlers/downloadHistory.ts";
 import downloads from "./handlers/downloads.ts";
 import files from "./handlers/files.ts";
 import libraryIndex from "./handlers/libraryIndex.ts";
@@ -25,4 +26,5 @@ export default new Hono<AppEnv>()
   .route("/", downloads)
   .route("/", misc)
   .route("/", files)
-  .route("/", audioCheck);
+  .route("/", audioCheck)
+  .route("/", downloadHistory);

@@ -1,0 +1,103 @@
+.download-history-modal {
+  max-width: 48rem;
+}
+
+.download-history-modal .playlist-modal__body {
+  max-height: min(70dvh, 40rem);
+  overflow-y: auto;
+}
+
+.download-history {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.download-history__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.625rem 0;
+}
+
+.download-history__main {
+  display: grid;
+  min-width: 0;
+  gap: 0.125rem;
+}
+
+.download-history__title {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: var(--aurral-font-base);
+}
+
+.download-history__event {
+  flex: none;
+  font-weight: 600;
+}
+
+.download-history__event--success {
+  color: var(--aurral-success);
+}
+
+.download-history__event--warning {
+  color: var(--aurral-warning);
+}
+
+.download-history__event--danger {
+  color: var(--aurral-danger);
+}
+
+.download-history__track {
+  overflow: hidden;
+  color: var(--aurral-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-history__origin,
+.download-history__reason {
+  margin: 0;
+  color: var(--aurral-text-muted);
+  font-size: var(--aurral-font-sm);
+  overflow-wrap: anywhere;
+}
+
+.download-history__reason {
+  color: var(--aurral-text-subtle);
+}
+
+.download-history__side {
+  display: grid;
+  flex: none;
+  justify-items: end;
+  gap: 0.125rem;
+  color: var(--aurral-text-subtle);
+  font-size: var(--aurral-font-xs);
+  text-align: right;
+}
+
+.download-history__quality {
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 640px) {
+  .download-history__row {
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .download-history__side {
+    display: flex;
+    justify-items: start;
+    gap: 0.5rem;
+    text-align: left;
+  }
+}

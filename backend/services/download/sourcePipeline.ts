@@ -66,6 +66,7 @@ import {
 import { filedAlbumFiles } from "./filedAlbum.ts";
 import { pluginIdFromSource } from "../plugins/pluginStore.ts";
 import { pacedSearch, retrySearchLater } from "./searchPacing.ts";
+import { recordDownloadHistory } from "../downloadHistory.ts";
 import {
   recordTrackJobSearching,
   recordTrackJobDownloading,
@@ -881,6 +882,12 @@ async function handleFinalize(
     );
     await discardSourceWork(payload, source);
     const reason = validation.reason || "download failed track validation";
+    recordDownloadHistory("rejected", job, {
+      source: source.id,
+      releaseTitle: candidate?.raw?.title,
+      remoteFilename: path.basename(filePath),
+      reason,
+    });
     if (hasNextTry(payload, source)) return buildNextCandidatePayload(payload, NEXT_TRY);
     return helpers.failOrTryNextSource(payload, job, reason);
   }

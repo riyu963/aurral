@@ -9,6 +9,7 @@ import { recordTrackJobActivity } from "./aurralHistoryService.ts";
 import { adoptLibraryFileIdentity } from "./libraryFiles/fileIdentity.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
+import { recordDownloadHistory } from "./downloadHistory.ts";
 
 type AudioQuality = ReturnType<typeof classifyAudioQuality>;
 
@@ -72,6 +73,10 @@ export async function finalizeQualityUpgradeSuccess(
       });
     });
   }
+  recordDownloadHistory("upgraded", downloadTracker.getJob(upgradeJob.id), {
+    finalPath: upgradedPath,
+    quality,
+  });
   downloadTracker.removeJob(upgradeJob.id);
   const playlistIds = [
     ...changed.map((job) => job.playlistType),

@@ -9,6 +9,7 @@ import {
 } from "./aurralHistoryService.ts";
 import { recordRequestGroupDownloaded } from "./aurralHistoryRequests.ts";
 import { emitPluginEvent } from "./plugins/pluginEvents.ts";
+import { recordDownloadHistory } from "./downloadHistory.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 
@@ -185,6 +186,10 @@ export async function recordPipelineJobSuccess({
   )
     return false;
   if (quality) downloadTracker.updateQuality(job.id, quality);
+  recordDownloadHistory("downloaded", downloadTracker.getJob(job.id), {
+    finalPath: committedFinalPath,
+    quality,
+  });
 
   if (committedFinalPath) {
     scheduleLibraryScan({

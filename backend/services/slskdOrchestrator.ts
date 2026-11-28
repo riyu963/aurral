@@ -80,6 +80,7 @@ import {
   recordTrackJobDownloading,
   type HistoryJob,
 } from "./aurralHistoryService.ts";
+import { recordDownloadHistory } from "./downloadHistory.ts";
 
 type SlskdBatch = { transfers?: SlskdTransfer[]; localFilename?: string };
 type SlskdTransferRef = { id?: string | null; username?: string | null } | null | undefined;
@@ -1686,6 +1687,12 @@ async function handleFinalize(payload: SlskdPayload, helpers: SlskdHelpers) {
       { transfer, sourcePath, validation },
     );
     downloadTracker.recordDeniedSource(job.id, "slskd", `${candidate?.raw?.user}\0${remoteFile}`);
+    recordDownloadHistory("rejected", job, {
+      source: "slskd",
+      remoteUsername: candidate?.raw?.user,
+      remoteFilename: remoteFile,
+      reason: validation.reason || "Download validation failed",
+    });
     await cleanupRejectedDownload({
       sourcePath,
       slskdRoot,

@@ -60,6 +60,7 @@ import { removeLegacyUsenetDownload } from "./usenetSource.ts";
 import { removeLegacyDeemixDownload } from "./deemixSource.ts";
 import { recordTrackJobFailed } from "./aurralHistoryService.ts";
 import { finalizeQualityUpgradeFailure } from "./qualityUpgradeOutcome.ts";
+import { recordDownloadHistory } from "./downloadHistory.ts";
 
 // Runs one step of a download job: it picks the next enabled source in
 // priority order and hands the step to that source's adapter. Every source
@@ -143,6 +144,7 @@ async function failJob(job: DownloadJob, message: string) {
     return;
   }
   downloadTracker.setFailed(job.id, message);
+  recordDownloadHistory("failed", job, { reason: message });
   recordTrackJobFailed(job, message);
   try {
     const { downloadWorker } = await import("./downloadJobs/downloadWorker.ts");

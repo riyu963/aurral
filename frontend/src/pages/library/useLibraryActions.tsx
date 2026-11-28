@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { parseResponse } from "hono/client";
 import {
+  Clock,
   Download,
   EyeOff,
   Fingerprint,
@@ -79,6 +80,7 @@ import { DeleteAlbumModal } from "../ArtistDetails/components/DeleteAlbumModal";
 import { DeleteArtistModal } from "../ArtistDetails/components/DeleteArtistModal";
 import { DeleteTrackModal } from "../ArtistDetails/components/DeleteTrackModal";
 import LibraryInfoModal from "../LibraryInfoModal";
+import DownloadHistoryModal, { type DownloadHistoryTarget } from "./DownloadHistoryModal.tsx";
 import { AlbumMatchModal, TrackMatchModal } from "./MatchModal";
 import ManualMissingSearchModal, {
   type ManualSearchJob,
@@ -222,6 +224,7 @@ export function useLibraryActions({
   const [manualReplacement, setManualReplacement] = useState<ManualSearchJob | null>(null);
   const [libraryRemoval, setLibraryRemoval] = useState<LibraryRemoval | null>(null);
   const [libraryInfo, setLibraryInfo] = useState<LibraryInfoState | null>(null);
+  const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryTarget | null>(null);
   const [artworkEditor, setArtworkEditor] = useState<ArtworkEditorState | null>(null);
   const [matchAlbum, setMatchAlbum] = useState<{
     album: LibraryAlbum;
@@ -1000,6 +1003,18 @@ export function useLibraryActions({
     );
   };
 
+  const downloadHistoryMenuItem = (target: DownloadHistoryTarget): LibraryMenuItem[] =>
+    user?.role === "admin" && !isPreviewLibrary
+      ? [
+          {
+            id: "download-history",
+            label: "Download history",
+            icon: Clock,
+            onSelect: () => setDownloadHistory(target),
+          },
+        ]
+      : [];
+
   const shareMenuItem = (
     target: LibraryTarget,
     context?: { artist?: LibraryArtist | null; album?: LibraryAlbum | null },
@@ -1049,6 +1064,7 @@ export function useLibraryActions({
       icon: Info,
       onSelect: () => openLibraryInfo({ kind: "album", entity: album }, { artist }),
     },
+    ...downloadHistoryMenuItem({ kind: "album", id: album.id, title: album.title }),
     ...(canEditArtwork
       ? [
           {
@@ -1270,6 +1286,7 @@ export function useLibraryActions({
         onSelect: () =>
           openLibraryInfo({ kind: "track", entity: track }, { artist, album, trackNumber }),
       },
+      ...downloadHistoryMenuItem({ kind: "track", id: track.id, title: track.title }),
       ...(canEditArtwork
         ? [
             {
@@ -1480,6 +1497,7 @@ export function useLibraryActions({
         deleting={deletingLibraryEntity}
       />
       <LibraryInfoModal item={libraryInfo} onClose={() => setLibraryInfo(null)} />
+      <DownloadHistoryModal target={downloadHistory} onClose={() => setDownloadHistory(null)} />
       <ArtworkEditorModal
         open={Boolean(artworkEditor)}
         title={artworkEditor?.title || "Library item"}
