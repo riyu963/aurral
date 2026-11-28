@@ -1,0 +1,109 @@
+# Fork only: merges new upstream releases (lklynet/aurral's stable branch) into this fork's stable branch,
+# keeping the fork's own commits, then lets Fork image test and publish the result.
+#
+# Upstream often changes files under .github/workflows, and GitHub refuses those pushes from the built-in
+# token. Add a repository secret SYNC_TOKEN (a fine-grained token for this repo with Contents and Workflows
+# read/write) so the merge can always be pushed. Without it, syncs that touch workflows open an issue instead.
+name: Fork sync
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'lklynet/aurral'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --quiet https://github.com/lklynet/aurral.git stable
+          upstream="$(git rev-parse FETCH_HEAD)"
+          if git merge-base --is-ancestor "${upstream}" HEAD; then
+            echo "Already up to date with upstream stable (${upstream:0:7})."
+            echo "result=current" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "upstream=${upstream:0:7}" >> "${GITHUB_OUTPUT}"
+          git log --oneline HEAD.."${upstream}" | head -50 > "${RUNNER_TEMP}/incoming.txt"
+          if git merge --no-edit -m "chore: merge upstream stable (${upstream:0:7})" "${upstream}"; then
+            echo "result=merged" >> "${GITHUB_OUTPUT}"
+          else
+            git diff --name-only --diff-filter=U > "${RUNNER_TEMP}/conflicts.txt"
+            git merge --abort
+            echo "result=conflict" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - id: push
+        if: steps.merge.outputs.result == 'merged'
+        run: |
+          if git push origin HEAD:stable; then
+            echo "pushed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "pushed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build the merged code
+        # A push made with the built-in token starts no workflows, so start the image build directly.
+        # With SYNC_TOKEN the push itself already started it.
+        if: steps.push.outputs.pushed == 'true' && env.HAS_SYNC_TOKEN != 'true'
+        run: gh workflow run fork-image.yml --ref stable
+
+      - name: Ask for a manual merge
+        if: steps.merge.outputs.result == 'conflict' || steps.push.outputs.pushed == 'false'
+        env:
+          RESULT: ${{ steps.merge.outputs.result }}
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+        run: |
+          title="Upstream stable (${UPSTREAM}) needs a manual merge"
+          if [ "${RESULT}" = "conflict" ]; then
+            why="The merge conflicts with this fork's changes in:
+          $(sed 's/^/- /' "${RUNNER_TEMP}/conflicts.txt")"
+          else
+            why="The merge was clean, but GitHub refused to push it with the built-in token (upstream changed a workflow file). Add a SYNC_TOKEN secret (see fork-sync.yml) and re-run Fork sync, or merge by hand."
+          fi
+          body="${why}
+
+          Merge by hand:
+          \`\`\`bash
+          git checkout stable
+          git pull
+          git fetch https://github.com/lklynet/aurral.git stable
+          git merge FETCH_HEAD
+          git push origin stable
+          \`\`\`
+
+          Incoming upstream commits:
+          \`\`\`
+          $(cat "${RUNNER_TEMP}/incoming.txt")
+          \`\`\`"
+          if [ -z "$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number' 2>/dev/null)" ]; then
+            gh issue create --title "${title}" --body "${body}" || echo "Couldn't open an issue (are Issues enabled on this repo?)"
+          fi
+          echo "::error::${title}"
+          exit 1

@@ -1,0 +1,270 @@
+# Fork only: tests the stable branch, then builds and publishes ghcr.io/<owner>/aurral for amd64 and arm64.
+# Upstream's own image workflows (nightly.yml, release.yml) are left untouched so upstream merges stay clean.
+name: Fork image
+
+on:
+  push:
+    branches: ["stable"]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "lib/**"
+      - "docs/package.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".nvmrc"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/fork-image.yml"
+  workflow_dispatch:
+    inputs:
+      skip-tests:
+        description: Publish without running the tests first
+        type: boolean
+        default: false
+  schedule:
+    # Weekly rebuild so the image picks up Debian security updates even when no code changed.
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-image
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    if: github.repository != 'lklynet/aurral' && !inputs.skip-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          persist-credentials: false
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version-file: .nvmrc
+          cache: true
+          run-install: |
+            - args: ["--frozen-lockfile"]
+
+      - run: vp run check
+
+  unit-tests:
+    name: Unit tests (${{ matrix.shard }}/2)
+    if: github.repository != 'lklynet/aurral' && !inputs.skip-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-ffmpeg
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version-file: .nvmrc
+          cache: true
+          run-install: |
+            - args: ["--frozen-lockfile"]
+
+      - run: vp run test --shard=${{ matrix.shard }}/2
+
+  integration-tests:
+    name: Integration tests
+    if: github.repository != 'lklynet/aurral' && !inputs.skip-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-ffmpeg
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version-file: .nvmrc
+          cache: true
+          run-install: |
+            - args: ["--frozen-lockfile"]
+
+      - run: vp run test:integration
+
+  prepare:
+    name: Work out the version
+    needs: [check, unit-tests, integration-tests]
+    # Runs after the tests pass, or straight away when they were skipped.
+    if: >-
+      always() && github.repository != 'lklynet/aurral' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          fetch-depth: 0
+          filter: tree:0
+          persist-credentials: false
+
+      - id: version
+        run: |
+          # Forks don't copy upstream's tags; fetch them so the version is the upstream release this build is based on.
+          git fetch --quiet --force https://github.com/lklynet/aurral.git 'refs/tags/v*:refs/tags/v*'
+          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD)"
+          echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
+          echo "sha=$(git rev-parse --short=7 HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "${GITHUB_OUTPUT}"
+          echo "Building ${tag#v} from $(git rev-parse --short=7 HEAD)"
+
+  build:
+    name: Build image (${{ matrix.arch }})
+    needs: prepare
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: stable
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          # Always re-run the runtime stage's apt-get upgrade so rebuilds get security updates.
+          no-cache-filters: runtime
+          provenance: mode=max
+          sbom: true
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          # A plain release version keeps the app on the stable channel; GITHUB_REPO stays upstream's so
+          # Settings still tells you when upstream ships a new release (Fork sync then merges it in).
+          build-args: |
+            APP_VERSION=${{ needs.prepare.outputs.version }}
+            GITHUB_REPO=lklynet/aurral
+            RELEASE_CHANNEL=stable
+          cache-from: type=gha,scope=fork-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=fork-${{ matrix.arch }}
+
+      - name: Record digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          # latest / stable / 3.1.0 move with every build; sha-abc1234 never changes, for pinning or rollback.
+          docker buildx imagetools create \
+            --tag "${IMAGE}:latest" --tag "${IMAGE}:stable" --tag "${IMAGE}:${VERSION}" --tag "${IMAGE}:sha-${SHA}" \
+            $(printf "${IMAGE}@sha256:%s " *)
+          docker buildx imagetools inspect "${IMAGE}:sha-${SHA}"
+
+      - name: Publish a GitHub release for a new upstream version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v${VERSION}-fork"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; the image tags above were updated."
+            exit 0
+          fi
+          gh release create "${tag}" --target stable --title "Aurral ${VERSION} (fork)" --latest --notes \
+            "Upstream Aurral ${VERSION} plus this fork's changes (see FORK.md).
+
+          Upstream notes: https://github.com/lklynet/aurral/releases/tag/v${VERSION}
+
+          Image: \`${IMAGE}:${VERSION}\` (also \`:latest\`, \`:stable\`, \`:sha-${SHA}\`)"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Published ${IMAGE}"
+            echo "- \`${IMAGE}:latest\`, \`:stable\`, \`:${VERSION}\`"
+            echo "- \`${IMAGE}:sha-${SHA}\` (fixed, for pinning)"
+          } >> "${GITHUB_STEP_SUMMARY}"
