@@ -78,6 +78,7 @@ export const queryKeys = {
   appHealth: ["app", "health"],
   appSettings: ["settings", "app"],
   playlistFileSettings: ["settings", "playlist-files"],
+  audioCheck: ["library", "audio-check"],
   downloadClientSettings: ["settings", "download-clients"],
   activityRequests: (userId: MaybeId): QueryKey => ["activity", "requests", userId || null],
   libraryActivityRequests: (userId: MaybeId): QueryKey => [

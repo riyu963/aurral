@@ -6,6 +6,7 @@ import type { libraryManager } from "../libraryManager.ts";
 import { acquireReleaseMetadataLease } from "../releaseMetadataLease.ts";
 import type { EnqueueOptions, Queue } from "./queue.ts";
 import {
+  audioCheckTaskQueue,
   inboxTaskQueue,
   maintenanceTaskQueue,
   playbackTaskQueue,
@@ -26,7 +27,7 @@ type RunContext = {
   signal?: AbortSignal;
   lease?: ReleaseMetadataLease;
 };
-type QueueKey = "system" | "playback" | "maintenance" | "inbox" | "releaseMetadata";
+type QueueKey = "system" | "playback" | "maintenance" | "inbox" | "releaseMetadata" | "audioCheck";
 
 interface SystemTaskDefinition {
   queue: QueueKey;
@@ -368,6 +369,17 @@ const SYSTEM_TASKS = {
       await runMissingTrackSearch();
     },
   },
+  "audio-integrity-scan": {
+    queue: "audioCheck",
+    label: "Library audio check",
+    description: "Checks Library files for damaged audio, ten minutes at a time.",
+    schedule: { everyMs: 15 * MINUTE },
+    interruptible: true,
+    async run(_payload, { signal }) {
+      const { runAudioCheckSlice } = await import("../audioIntegrityScan.ts");
+      await runAudioCheckSlice({ signal });
+    },
+  },
   "aurral-monitoring-apply": {
     queue: "system",
     async run(payload) {
@@ -448,6 +460,7 @@ const QUEUES: Record<QueueKey, Queue<SystemTask>> = {
   maintenance: maintenanceTaskQueue,
   inbox: inboxTaskQueue,
   releaseMetadata: releaseMetadataQueue,
+  audioCheck: audioCheckTaskQueue,
 };
 
 export const SYSTEM_TASK_QUEUES = Object.values(QUEUES);

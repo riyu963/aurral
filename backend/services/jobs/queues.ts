@@ -48,6 +48,14 @@ export const maintenanceTaskQueue = systemQueue("system-task-maintenance", "main
   label: "Background maintenance",
   description: "Runs cleanup, news and chart refreshes, and playlist schedule checks.",
 });
+// Fork: Library audio checks run on their own queue, so a ten-minute slice never holds up other
+// maintenance.
+export const audioCheckTaskQueue = systemQueue("system-task-audio-check", "maintenance", {
+  timeoutMs: 30 * MINUTE,
+  label: "Library audio check",
+  description: "Checks Library files for damaged audio, ten minutes at a time.",
+  skipInTest: true,
+});
 export const inboxTaskQueue = systemQueue("system-task-inbox", "inbox", {
   timeoutMs: 15 * MINUTE,
   label: "Inbox refreshes",

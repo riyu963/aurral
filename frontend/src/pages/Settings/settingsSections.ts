@@ -122,6 +122,7 @@ const SETTINGS_SEARCH: Record<SettingsSectionId, Record<string, SettingsSearchEn
     "Import a folder":
       "ingest existing music move copy hardlink keep originals fill in missing tags",
     "Clean up Library": "rename organize tags files naming folders",
+    "Check audio files": "corrupt damaged broken files integrity scan FLAC MP3 CRC MD5 replace",
   },
   monitoring: {
     "Default rules":
