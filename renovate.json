@@ -1,0 +1,13 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":disableDependencyDashboard"],
+  "enabledManagers": ["github-actions"],
+  "includePaths": [".github/workflows/fork-sync.yml", ".github/workflows/fork-image.yml"],
+  "schedule": ["* * 1 * *"],
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "fork workflow actions"
+    }
+  ]
+}
