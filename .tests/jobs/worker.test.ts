@@ -99,6 +99,27 @@ test("stopping an interruptible job puts it back without spending its last attem
   assert.equal(retry.attempts, 3);
 });
 
+test("a heartbeat that finds the database locked is skipped, not fatal to the worker", async () => {
+  // A long write elsewhere (a library scan) can hold the database past the busy timeout. The heartbeat runs
+  // from a timer, so an uncaught SQLITE_BUSY there used to crash the whole downloads worker.
+  const id = queue.enqueue({ kind: "busy" });
+  const lockedHeartbeat = Promise.withResolvers<void>();
+  const worker = createJobWorker(queue, {
+    schema,
+    processJob: async (_payload, job) => {
+      job.heartbeat = () => {
+        lockedHeartbeat.resolve();
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      };
+      await lockedHeartbeat.promise;
+    },
+  });
+  void worker.start();
+  await lockedHeartbeat.promise;
+  await worker.stop();
+  assert.equal(queue.getJob(id)?.state, "done");
+});
+
 test("cancelling a running job aborts its work and leaves it cancelled", async () => {
   const id = queue.enqueue({ kind: "cancel" });
   const started = Promise.withResolvers<void>();
