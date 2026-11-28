@@ -41,6 +41,7 @@ import { manifestIndexFor, type ReleaseManifest } from "../releaseManifest.ts";
 import { isRequestedYoutubeAlbum, readYoutubeFile } from "./youtubeEvidence.ts";
 import { scoreTextMatch } from "../providers/metadataRanking.ts";
 import { validateParsedQuality } from "../qualityProfile.ts";
+import { checkAudioIntegrity } from "../audioIntegrity.ts";
 import { logger } from "../logger.ts";
 
 export const POST_DOWNLOAD_DECISIONS = {
@@ -57,6 +58,8 @@ type ValidationRequest = NonNullable<Parameters<typeof buildTrackRequest>[0]> & 
 
 type ValidationOptions = {
   parseFile?: typeof parseFile;
+  /** Defaults to the real check, unless a stand-in parser was given (tests with placeholder files). */
+  checkAudio?: typeof checkAudioIntegrity | null;
   strict?: boolean;
   manualSelection?: boolean;
   albumImport?: boolean;
@@ -305,6 +308,32 @@ export async function validateDownloadedTrackFile({
       valid: false,
       blocked: false,
       reason: `downloaded file is ${kbps.toFixed(1)} kbit/s, too small for its length to hold music`,
+      filePath,
+      actual: { tags: actual, durationMs: actualDurationMs },
+      actualDurationMs,
+      parsedTags: actual,
+    };
+  }
+
+  // Damaged audio fails here, so each pipeline denies this file from this source and tries the next.
+  const checkAudio =
+    options.checkAudio !== undefined
+      ? options.checkAudio
+      : options.parseFile
+        ? null
+        : checkAudioIntegrity;
+  const integrity = checkAudio ? await checkAudio(filePath) : null;
+  if (integrity?.status === "damaged") {
+    logger.info("downloads", "Downloaded file has damaged audio", {
+      filePath,
+      source: source || null,
+      reason: integrity.reason,
+    });
+    return {
+      decision: POST_DOWNLOAD_DECISIONS.FAILED,
+      valid: false,
+      blocked: false,
+      reason: `downloaded file has damaged audio: ${integrity.reason}`,
       filePath,
       actual: { tags: actual, durationMs: actualDurationMs },
       actualDurationMs,
