@@ -7,15 +7,21 @@ import {
   resetDatabase,
 } from "../helpers/backendTestHarness.ts";
 
-const [isolatedState, { buildSlskdRankingHistoryOptions, recordSlskdTransferOutcome }, { db }] =
-  await setupIsolatedBackend(
-    "slskd-transfer-history",
-    () => import("../../backend/services/slskdTransferHistory.ts"),
-    () => import("../../backend/config/db-sqlite.ts"),
-  );
+const [
+  isolatedState,
+  { buildSlskdRankingHistoryOptions, recordSlskdTransferOutcome },
+  { db },
+  { recordAlbumFileRejections },
+] = await setupIsolatedBackend(
+  "slskd-transfer-history",
+  () => import("../../backend/services/slskdTransferHistory.ts"),
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/albumGrab.ts"),
+);
 
 beforeEach(() => {
   resetDatabase(db);
+  db.exec("DELETE FROM download_history");
 });
 
 afterAll(async () => {
@@ -116,4 +122,54 @@ test("unreadable and mismatched files still count against a peer", () => {
 
   assert.equal(options.isUserBlacklisted("brokenFilesPeer"), true);
   assert.equal(options.isUserBlacklisted("wrongRecordingPeer"), true);
+});
+
+test("rejected album files count against the Soulseek user, a failed release only once", () => {
+  const albumGrab = (user: string) => ({
+    jobId: "a1",
+    candidate: {
+      raw: {
+        user,
+        files: [
+          { jobId: "a1", file: "Music\\Album\\01 Track.flac" },
+          { jobId: "a2", file: "Music\\Album\\02 Track.flac" },
+        ],
+      },
+    },
+  });
+  const damaged = "downloaded file has damaged audio: damaged frame at 0:12";
+  for (let index = 0; index < 3; index += 1) {
+    recordAlbumFileRejections(albumGrab("damagedAlbumPeer"), "soulseek", [
+      { jobId: "a1", reason: damaged, filePath: "/staging/01 Track.flac" },
+    ]);
+  }
+  for (let index = 0; index < 2; index += 1) {
+    recordAlbumFileRejections(albumGrab("wrongEditionPeer"), "soulseek", [
+      { jobId: "a1", reason: "the files are a different edition", filePath: null },
+      { jobId: "a2", reason: "the files are a different edition", filePath: null },
+    ]);
+  }
+  recordAlbumFileRejections(albumGrab("usenetRelease"), "usenet", [
+    { jobId: "a1", reason: damaged, filePath: "/staging/01 Track.flac" },
+  ]);
+
+  const options = buildSlskdRankingHistoryOptions();
+  assert.equal(options.isUserBlacklisted("damagedAlbumPeer"), true);
+  assert.equal(options.isUserBlacklisted("wrongEditionPeer"), false);
+  assert.equal(options.getUserQueuePenalty("usenetRelease"), 0);
+  assert.deepEqual(
+    db
+      .prepare(
+        "SELECT username, remote_filename AS file, COUNT(*) AS count FROM slskd_transfer_history GROUP BY username, remote_filename ORDER BY username",
+      )
+      .all(),
+    [
+      { username: "damagedAlbumPeer", file: "Music\\Album\\01 Track.flac", count: 3 },
+      { username: "wrongEditionPeer", file: "Music\\Album", count: 2 },
+    ],
+  );
+  assert.equal(
+    db.prepare("SELECT COUNT(*) FROM download_history WHERE event = 'rejected'").pluck().get(),
+    3 + 4 + 1,
+  );
 });

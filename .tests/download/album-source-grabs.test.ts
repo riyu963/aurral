@@ -2524,10 +2524,15 @@ test("a Soulseek album's next folder gets its own queue window", async (t) => {
   useSlskd();
   const client = getDownloadClient("slskd");
   const transfers = [
-    { id: "failed", username: "peer", filename: album.files[0], state: "Completed, Errored" },
+    {
+      id: "failed",
+      username: "next-folder-peer",
+      filename: album.files[0],
+      state: "Completed, Errored",
+    },
     {
       id: "queued",
-      username: "peer",
+      username: "next-folder-peer",
       filename: album.files[1],
       state: "Queued, Remotely",
       placeInQueue: 4,
@@ -2555,7 +2560,7 @@ test("a Soulseek album's next folder gets its own queue window", async (t) => {
     },
     releaseVerified: true,
   });
-  const candidates = [folder("peer"), folder("other")];
+  const candidates = [folder("next-folder-peer"), folder("other")];
   const giveUp = await processPipelinePayload({
     ...album.payload,
     source: "slskd" as const,
@@ -2568,13 +2573,13 @@ test("a Soulseek album's next folder gets its own queue window", async (t) => {
   });
   assert.ok(giveUp != null);
   assert.equal(giveUp.phase, "finalize");
-  assert.equal(buildSlskdRankingHistoryOptions().getUserQueuePenalty("peer"), 0);
+  assert.equal(buildSlskdRankingHistoryOptions().getUserQueuePenalty("next-folder-peer"), 0);
   const next = await processPipelinePayload(giveUp);
   assert.ok(isStepFrom(next, "slskd"));
   assert.equal(next.candidateIndex, 1);
   assert.equal(next.tailSince ?? null, null);
-  assert.ok(buildSlskdRankingHistoryOptions().getUserQueuePenalty("peer") > 0);
+  assert.ok(buildSlskdRankingHistoryOptions().getUserQueuePenalty("next-folder-peer") > 0);
   assert.deepEqual(trackedJob(downloadTracker, album.ids[0]).deniedRemoteSources, [
-    ["slskd", `peer\0${album.files[0]}`],
+    ["slskd", `next-folder-peer\0${album.files[0]}`],
   ]);
 });

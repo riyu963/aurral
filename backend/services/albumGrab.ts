@@ -14,6 +14,8 @@ import {
   type JobFields,
 } from "./downloadJobs/downloadTracker.ts";
 import { assignDownloadedAlbumFiles } from "./albumReleaseAssignment.ts";
+import { recordDownloadHistory } from "./downloadHistory.ts";
+import { recordSlskdTransferOutcome } from "./slskdTransferHistory.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
 import {
@@ -104,6 +106,60 @@ export function deniedAlbumSources(jobs: JobFields<"deniedRemoteSources">[], sou
     ),
   );
 }
+
+type AlbumFileRejection = { jobId: string; reason: string; filePath: string | null };
+
+// Rejected album files count against the Soulseek user who shared them, like a rejected track
+// download: one strike per bad file, or one for the whole folder when the release itself failed.
+// Each rejection also goes into the download history.
+export function recordAlbumFileRejections(
+  payload: AlbumGrabPayload,
+  source: string,
+  rejected: AlbumFileRejection[],
+) {
+  if (rejected.length === 0) return;
+  const candidate = getPayloadCandidate(payload);
+  const raw = isRecord(candidate?.raw) ? candidate.raw : null;
+  const user = typeof raw?.user === "string" ? raw.user : null;
+  const files = Array.isArray(raw?.files) ? raw.files.filter(isRecord) : [];
+  const remoteFile = (jobId: string, filePath: string | null) => {
+    const listed = files.find((entry) => entry.jobId === jobId)?.file;
+    if (typeof listed === "string") return listed;
+    return filePath ? path.basename(filePath) : null;
+  };
+  const soulseek = source === "soulseek" || source === "slskd";
+  const historySource = soulseek ? "slskd" : source;
+  const releaseTitle = typeof raw?.title === "string" ? raw.title : null;
+  let releaseCounted = false;
+  for (const { jobId, reason, filePath } of rejected) {
+    const job = downloadTracker.getJob(jobId);
+    const file = remoteFile(jobId, filePath);
+    recordDownloadHistory("rejected", job ?? { id: jobId }, {
+      source: historySource,
+      remoteUsername: soulseek ? user : null,
+      remoteFilename: file,
+      releaseTitle: soulseek ? null : releaseTitle,
+      reason,
+    });
+    if (!soulseek || !user) continue;
+    if (!filePath) {
+      if (releaseCounted) continue;
+      releaseCounted = true;
+    }
+    recordSlskdTransferOutcome({
+      job,
+      candidate: { raw: { user, file: filePath ? file : albumFolder(files) } },
+      status: "validation_failed",
+      reason,
+      sourcePath: filePath,
+    });
+  }
+}
+
+const albumFolder = (files: Record<string, unknown>[]) => {
+  const first = files.find((entry) => typeof entry.file === "string")?.file;
+  return typeof first === "string" ? first.replace(/[\\/][^\\/]*$/, "") : null;
+};
 
 // Blocks the attempted release for every track it did not fill. Each source
 // decides whether the exclusion also applies to individual track downloads.
@@ -277,6 +333,7 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
     manifest,
     verified: getPayloadCandidate<AlbumGrabCandidate>(payload)?.releaseVerified === true,
   });
+  recordAlbumFileRejections(payload, source, assigned.rejected);
   if (assigned.rejected.length > 0) {
     logger.info(source, "Album files failed verification", {
       jobId: payload.jobId,

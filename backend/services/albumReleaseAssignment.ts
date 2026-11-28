@@ -47,7 +47,7 @@ export async function assignDownloadedAlbumFiles({
   const unreadableCount = (filePaths || []).length - readable.length;
   const failedRelease = (reason: string) => ({
     accepted: [],
-    rejected: jobs.map((job) => ({ jobId: job.id, reason })),
+    rejected: jobs.map((job) => ({ jobId: job.id, reason, filePath: null })),
     unreadableCount,
   });
   const verdict = judgeRelease(manifest, { files: readable.map((entry) => entry.evidence) });
@@ -80,7 +80,11 @@ export async function assignDownloadedAlbumFiles({
         validation,
       });
     } else {
-      rejected.push({ jobId: job.id, reason: validation.reason || "no match" });
+      rejected.push({
+        jobId: job.id,
+        reason: validation.reason || "no match",
+        filePath: entry.filePath,
+      });
     }
   }
   return { accepted, rejected, unreadableCount };
