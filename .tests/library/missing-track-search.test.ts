@@ -338,6 +338,17 @@ test("an album is due once its full interval has passed", async () => {
   const due = createAlbum({ lastSearchedAt: Date.now() - DAY_MS - 60 * 1000 });
   const almostDue = createAlbum({ lastSearchedAt: Date.now() - DAY_MS + 30 * 60 * 1000 });
 
+  // paused by the switch file in the data dir, or by MISSING_TRACK_SEARCH=off: nothing is searched
+  const { resolveAurralDataDir } = await import("../../backend/config/data-dir.ts");
+  const pauseFile = path.join(resolveAurralDataDir(), "pause-missing-search");
+  await fs.writeFile(pauseFile, "");
+  assert.equal(await runMissingTrackSearch(), 0);
+  await fs.rm(pauseFile);
+  vi.stubEnv("MISSING_TRACK_SEARCH", "off");
+  assert.equal(await runMissingTrackSearch(), 0);
+  vi.unstubAllEnvs();
+  assert.equal(albumJobs(due.albumMbid).length, 0);
+
   const searched = await runMissingTrackSearch();
 
   assert.equal(searched, 1);

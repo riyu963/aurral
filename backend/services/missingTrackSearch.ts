@@ -1,4 +1,7 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { db } from "../config/db-sqlite.ts";
+import { resolveAurralDataDir } from "../config/data-dir.ts";
 import type { LibraryAlbumsRow, LibraryTracksRow } from "../db/rows.ts";
 import type { DownloadJob } from "./downloadJobs/downloadTracker.ts";
 import { ACTIVE_JOB_STATUSES, indexAlbumJobs, jobMatchesTrack } from "./albumJobs.ts";
@@ -150,8 +153,17 @@ async function searchAlbumMissingTracks(album: CandidateAlbum) {
   markSearchedStmt.run(Date.now(), album.id);
 }
 
+/**
+ * Fork option: the hourly re-search can be paused with MISSING_TRACK_SEARCH=off, or without a restart by
+ * creating a file named pause-missing-search in the data dir. Manual searches, Retry and upgrades still run.
+ */
+function missingTrackSearchPaused() {
+  if (/^(0|off|false|no)$/i.test(process.env.MISSING_TRACK_SEARCH?.trim() ?? "")) return true;
+  return existsSync(path.join(resolveAurralDataDir(), "pause-missing-search"));
+}
+
 export async function runMissingTrackSearch() {
-  if (!isAnyDownloadSourceConfigured()) return 0;
+  if (!isAnyDownloadSourceConfigured() || missingTrackSearchPaused()) return 0;
   const dueAlbums = selectDueAlbums();
   for (const album of dueAlbums) await searchAlbumMissingTracks(album);
   return dueAlbums.length;
