@@ -39,6 +39,10 @@ test("custom artwork uploads are validated, optimized, listed, and removed", asy
   assert.equal(saved.contentType, "image/webp");
   assert.equal(fs.existsSync(saved.filePath), true);
   assert.equal(getCustomArtworkMap("track", [42]).get("42"), saved.updatedAt);
+  // Activity asks for every download job's artwork at once; past SQLite's variable limit (32,766) one
+  // IN (...) list fails with "too many SQL variables"
+  const manyIds = [...Array.from({ length: 40_000 }, (_, i) => `job-${i}`), "42"];
+  assert.equal(getCustomArtworkMap("track", manyIds).get("42"), saved.updatedAt);
   const savedRevision = getCustomArtworkRevision("track");
   assert.ok(savedRevision >= saved.updatedAt);
   assert.equal(
