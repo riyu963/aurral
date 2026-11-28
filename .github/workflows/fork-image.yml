@@ -121,14 +121,26 @@ jobs:
         with:
           ref: stable
           fetch-depth: 0
-          filter: tree:0
           persist-credentials: false
 
       - id: version
         run: |
-          # Forks don't copy upstream's tags; fetch them so the version is the upstream release this build is based on.
-          git fetch --quiet --force https://github.com/lklynet/aurral.git 'refs/tags/v*:refs/tags/v*'
-          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD)"
+          # Forks don't copy upstream's tags. List them instead of fetching them (their objects aren't all in
+          # this fork) and take the newest release whose commit is in this branch's history.
+          tag=""
+          while read -r sha name; do
+            if git cat-file -e "${sha}^{commit}" 2>/dev/null && git merge-base --is-ancestor "${sha}" HEAD; then
+              tag="${name}"
+              break
+            fi
+          done < <(git ls-remote --tags https://github.com/lklynet/aurral.git 'refs/tags/v*' |
+            awk '{ name = $2; sub(/^refs\/tags\//, "", name); sub(/\^\{\}$/, "", name);
+                   if (name ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) print $1, name }' |
+            sort -k2,2Vr)
+          if [ -z "${tag}" ]; then
+            echo "::error::No upstream release tag is in this branch's history."
+            exit 1
+          fi
           echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
           echo "sha=$(git rev-parse --short=7 HEAD)" >> "${GITHUB_OUTPUT}"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "${GITHUB_OUTPUT}"
