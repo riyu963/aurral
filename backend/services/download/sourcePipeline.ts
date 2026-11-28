@@ -914,6 +914,7 @@ async function handleFinalize(
       inPlace,
       album: candidate?.resolvedAlbumName,
       quality: validation.quality,
+      audioOk: validation.audioOk === true,
     });
   });
   if (committed.cancelled) {

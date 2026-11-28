@@ -10,6 +10,7 @@ import { adoptLibraryFileIdentity } from "./libraryFiles/fileIdentity.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
+import { rememberCheckedDownload } from "./audioIntegrityScan.ts";
 
 type AudioQuality = ReturnType<typeof classifyAudioQuality>;
 
@@ -44,6 +45,7 @@ export async function finalizeQualityUpgradeSuccess(
   upgradeJob: QualityJob,
   finalPath: string,
   quality: AudioQuality | null | undefined,
+  { audioOk = false }: { audioOk?: boolean } = {},
 ) {
   const original = downloadTracker.getJob(upgradeJob.upgradeForJobId);
   if (!original?.finalPath) {
@@ -73,6 +75,7 @@ export async function finalizeQualityUpgradeSuccess(
       });
     });
   }
+  if (audioOk) await rememberCheckedDownload(upgradedPath);
   recordDownloadHistory("upgraded", downloadTracker.getJob(upgradeJob.id), {
     finalPath: upgradedPath,
     quality,

@@ -1734,6 +1734,7 @@ async function handleFinalize(payload: SlskdPayload, helpers: SlskdHelpers) {
       committedFinalPath,
       album: candidate?.resolvedAlbumName,
       quality: validation.quality,
+      audioOk: validation.audioOk === true,
       onSuccess: () => cleanupSuccessfulRunArtifacts(payload, transfer),
     });
   });

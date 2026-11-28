@@ -396,6 +396,7 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
           inPlace,
           album,
           quality: match.validation.quality,
+          audioOk: match.validation.audioOk === true,
         });
       });
       if (committed.cancelled) continue;

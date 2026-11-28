@@ -10,6 +10,7 @@ import {
 import { recordRequestGroupDownloaded } from "./aurralHistoryRequests.ts";
 import { emitPluginEvent } from "./plugins/pluginEvents.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
+import { rememberCheckedDownload } from "./audioIntegrityScan.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 
@@ -159,6 +160,8 @@ type PipelineJobSuccessOptions = {
   inPlace?: boolean;
   album?: string | null;
   quality?: ReturnType<typeof classifyAudioQuality> | null;
+  // The download's audio passed the integrity check before it was filed.
+  audioOk?: boolean;
   onSuccess?: () => unknown;
 };
 
@@ -169,11 +172,12 @@ export async function recordPipelineJobSuccess({
   inPlace = false,
   album,
   quality,
+  audioOk = false,
   onSuccess,
 }: PipelineJobSuccessOptions) {
   if (job.upgradeForJobId) {
     if (onSuccess) await onSuccess();
-    await finalizeQualityUpgradeSuccess(job, committedFinalPath, quality);
+    await finalizeQualityUpgradeSuccess(job, committedFinalPath, quality, { audioOk });
     return false;
   }
   if (
@@ -186,6 +190,7 @@ export async function recordPipelineJobSuccess({
   )
     return false;
   if (quality) downloadTracker.updateQuality(job.id, quality);
+  if (audioOk) await rememberCheckedDownload(committedFinalPath);
   recordDownloadHistory("downloaded", downloadTracker.getJob(job.id), {
     finalPath: committedFinalPath,
     quality,

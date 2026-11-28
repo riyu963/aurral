@@ -78,11 +78,11 @@ async function syncMediaRow(filePath: string, trackId?: number, albumId?: number
     db.prepare(
       `INSERT INTO library_media_files (track_id, album_id, source, path, size, mtime_ms, available, created_at, updated_at)
        VALUES (?, ?, 'aurral', ?, ?, ?, 1, ?, ?)`,
-    ).run(trackId, albumId, filePath, size, Math.trunc(mtimeMs), Date.now(), Date.now());
+    ).run(trackId, albumId, filePath, size, mtimeMs, Date.now(), Date.now());
   } else {
     db.prepare("UPDATE library_media_files SET size = ?, mtime_ms = ? WHERE path = ?").run(
       size,
-      Math.trunc(mtimeMs),
+      mtimeMs,
       filePath,
     );
   }
@@ -133,4 +133,34 @@ test("a paused check does nothing until resumed, and Check again rechecks one fi
   const restarted = scan.describeAudioCheck();
   assert.equal(restarted.checked, 0);
   assert.equal(restarted.remaining, 1);
+});
+
+test("a download's checked file is skipped until it changes or a fresh check starts", async () => {
+  const downloaded = await addLibraryFile("downloaded.flac", good);
+  await scan.rememberCheckedDownload(downloaded);
+  assert.equal(scan.describeAudioCheck().remaining, 0);
+  assert.equal(await scan.runAudioCheckSlice({ sliceMs: 60_000 }), 0);
+
+  // a download is saved before the Library indexes it, and the slice's cleanup keeps it
+  const unindexed = path.join(folder, "not-indexed-yet.flac");
+  await writeFile(unindexed, good);
+  await scan.rememberCheckedDownload(unindexed);
+  await scan.runAudioCheckSlice({ sliceMs: 60_000 });
+  assert.equal(
+    db.prepare("SELECT COUNT(*) FROM audio_integrity WHERE path = ?").pluck().get(unindexed),
+    1,
+  );
+
+  // a changed file is checked again
+  await writeFile(downloaded, damaged());
+  await syncMediaRow(downloaded);
+  assert.equal(await scan.runAudioCheckSlice({ sliceMs: 60_000 }), 1);
+  assert.equal(scan.describeAudioCheck().damaged, 1);
+
+  // so is every download after a fresh check starts
+  await writeFile(downloaded, good);
+  await syncMediaRow(downloaded);
+  await scan.rememberCheckedDownload(downloaded);
+  scan.restartAudioCheck();
+  assert.equal(scan.describeAudioCheck().remaining, 1);
 });

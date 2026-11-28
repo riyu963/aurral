@@ -313,10 +313,14 @@ test("an album import refuses only the files too small to hold their length", as
         verified,
       });
       assert.deepEqual(
-        result.accepted.map(({ jobId, filePath }) => [jobId, filePath]),
+        result.accepted.map(({ jobId, filePath, validation }) => [
+          jobId,
+          filePath,
+          validation.audioOk,
+        ]),
         [
-          ["first", paths[0]],
-          ["third", paths[2]],
+          ["first", paths[0], true],
+          ["third", paths[2], true],
         ],
         `verified ${verified}`,
       );

@@ -1,6 +1,7 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import { parseFile } from "music-metadata";
+import { checkAudioIntegrity } from "./audioIntegrity.ts";
 import {
   downloadedFileEvidence,
   validateDownloadedTrackFile,
@@ -69,7 +70,14 @@ export async function assignDownloadedAlbumFiles({
       },
       filePath: entry.filePath,
       source,
-      options: { parseFile: parseAudio, strict: true, release: manifest, albumImport: true },
+      options: {
+        parseFile: parseAudio,
+        // A test's stand-in parser has no real file to check.
+        checkAudio: parseAudio === parseFile ? checkAudioIntegrity : null,
+        strict: true,
+        release: manifest,
+        albumImport: true,
+      },
     });
     if (validation.valid) {
       accepted.push({

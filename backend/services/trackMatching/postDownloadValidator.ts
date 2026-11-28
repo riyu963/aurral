@@ -377,6 +377,7 @@ export async function validateDownloadedTrackFile({
       actual: { tags: actual, durationMs: actualDurationMs },
       parsedTags: actual,
       manualSelection: true,
+      audioOk: integrity?.status === "ok",
     };
   }
 
@@ -564,6 +565,7 @@ export async function validateDownloadedTrackFile({
     strict,
     actual: { tags: actual, durationMs: actualDurationMs },
     parsedTags: actual,
+    audioOk: integrity?.status === "ok",
   };
 }
 

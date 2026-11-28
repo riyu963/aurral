@@ -5,12 +5,14 @@
 // The table is created here rather than in a numbered migration so this stays independent of
 // upstream's migration list.
 
+import { stat } from "node:fs/promises";
 import { db } from "../config/db-sqlite.ts";
 import { checkAudioIntegrity, type AudioIntegrityStatus } from "./audioIntegrity.ts";
 import { logger } from "./logger.ts";
 
 const SLICE_MS = 10 * 60_000;
 const BATCH = 100;
+const KEEP_UNINDEXED_MS = 24 * 60 * 60_000;
 const STATE_KEY = "audio-check:state";
 const PAUSED_KEY = "audio-check:paused";
 
@@ -105,8 +107,10 @@ const statements = {
       reason = excluded.reason,
       checked_at = excluded.checked_at
   `),
-  forgetGone: db.prepare(`
-    DELETE FROM audio_integrity WHERE path NOT IN (SELECT path FROM library_media_files)
+  // A download's result is saved before the Library indexes its file, so a recent one is kept.
+  forgetGone: db.prepare<[number]>(`
+    DELETE FROM audio_integrity
+    WHERE path NOT IN (SELECT path FROM library_media_files) AND checked_at < ?
   `),
   forgetAll: db.prepare("DELETE FROM audio_integrity"),
   getSetting: db.prepare<[string], { value: string }>("SELECT value FROM settings WHERE key = ?"),
@@ -169,7 +173,7 @@ export async function runAudioCheckSlice({
   signal,
 }: { sliceMs?: number; signal?: AbortSignal } = {}) {
   if (isAudioCheckPaused()) return 0;
-  statements.forgetGone.run();
+  statements.forgetGone.run(Date.now() - KEEP_UNINDEXED_MS);
   const deadline = Date.now() + sliceMs;
   const previous = readState();
   // a run that ran out of time keeps its count, so the speed estimate spans the whole pass
@@ -205,6 +209,22 @@ export async function runAudioCheckSlice({
     );
   }
   return checked;
+}
+
+/**
+ * Saves a download's audio check for the file it became, so the Library check skips it until the
+ * file changes or a fresh check starts. Tags written after the check change no audio.
+ */
+export async function rememberCheckedDownload(filePath: string) {
+  try {
+    const { size, mtimeMs } = await stat(filePath);
+    statements.save.run(filePath, size, mtimeMs, "ok", null, Date.now());
+  } catch (error) {
+    logger.info("library", "Could not save a download's audio check", {
+      path: filePath,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /** Checks one Library file now, whatever is stored, and returns the new result. */
