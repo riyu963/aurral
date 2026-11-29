@@ -619,6 +619,19 @@ function isRequestedTrackPosition(
   );
 }
 
+const hasLetters = (text: string) => /\p{L}/u.test(text);
+const latinOnly = (text: string) => hasLetters(text) && !/(?!\p{Script=Latin})\p{L}/u.test(text);
+const nonLatinOnly = (text: string) => hasLetters(text) && !/\p{Script=Latin}/u.test(text);
+
+// One title only in Latin letters and the other with none, like "Daijobu" for 大丈夫: a store
+// that lists a song in romaji or translation. Unlike two different spellings in one script, this
+// says nothing about whether it is the same song.
+function inAnotherScript(left: string | null | undefined, right: string | null | undefined) {
+  const a = normalizeMatchText(coreMatchTitle(left));
+  const b = normalizeMatchText(coreMatchTitle(right));
+  return (latinOnly(a) && nonLatinOnly(b)) || (nonLatinOnly(a) && latinOnly(b));
+}
+
 export function verifyDownloadedRecording(
   request: RecordingRequest,
   observed: RecordingCandidate & { album?: string | null },
@@ -627,11 +640,26 @@ export function verifyDownloadedRecording(
   const prepared = prepareRecordingRequest(request);
   const result = compareRecording(request, observed, policy, prepared);
   const sameAlbum = isSameAlbumTitle(request.albumName, observed.album);
+  // A title in another script may name the requested song when everything else does: its artist,
+  // its place on the album, and its length. Someone confirms it: it is held for review, never
+  // matched on its own.
+  const offeredTitles = [observed.title, observed.fileNameTitle].filter(Boolean);
+  const transliterated =
+    offeredTitles.length > 0 &&
+    offeredTitles.every((title) => inAnotherScript(request.title, title)) &&
+    result.evidence.includes("artist") &&
+    result.durationGapMs != null &&
+    result.durationGapMs <= policy.selectedDurationGapMs &&
+    isRequestedTrackPosition(request, observed.trackNumber, observed.discNumber);
+  if (transliterated) {
+    result.contradictions = result.contradictions.filter((entry) => entry !== "title");
+  }
   if (sameAlbum && isSiblingTrackPosition(request, observed.trackNumber, observed.discNumber)) {
     result.contradictions.push("sibling-track-index");
   }
   if (
     observed.fileNameTitle &&
+    !transliterated &&
     (nonLatinTitleContradiction(request.title, observed.fileNameTitle) ||
       (result.titleSimilarity >= policy.minTitleSimilarity &&
         titleMatchText(observed.fileNameTitle) &&
@@ -642,6 +670,7 @@ export function verifyDownloadedRecording(
   // Another song by the same artist with a similar length is not a near
   // match: without its title or recording ID, a file is a different song.
   if (
+    !transliterated &&
     !result.evidence.includes("recording-mbid") &&
     !result.evidence.includes("title") &&
     !result.contradictions.includes("title")
@@ -661,7 +690,7 @@ export function verifyDownloadedRecording(
         isRequestedTrackPosition(request, observed.trackNumber, observed.discNumber))
   )
     decision = "matched";
-  return { decision, ...result, policyVersion: policy.version };
+  return { decision, ...result, transliterated, policyVersion: policy.version };
 }
 
 // The comparable core of a title, without versions, guests, and promotion.

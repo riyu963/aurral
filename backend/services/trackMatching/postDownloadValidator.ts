@@ -244,7 +244,9 @@ function describeReviewReason({
       `is ${seconds}s ${(actualDurationMs ?? 0) > (requestedDurationMs ?? 0) ? "longer" : "shorter"} than the requested track`,
     );
   }
-  if (!verification.evidence.includes("title") || !titleAgrees) {
+  if (verification.transliterated) {
+    issues.push("has its title in another script than the requested track");
+  } else if (!verification.evidence.includes("title") || !titleAgrees) {
     issues.push("has a title that only partly matches the requested track");
   }
   if (!verification.evidence.includes("artist")) {
