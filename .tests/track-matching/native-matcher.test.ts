@@ -74,6 +74,16 @@ test("a title in another script at the requested place and length is held for re
     title: "Daijobu (feat. Satoko Shibata)",
     fileNameTitle: "Daijobu (feat. Satoko Shibata)",
   };
+  assert.equal(
+    verifyDownloadedRecording(wanted, { ...file, title: "大丈夫" }).decision,
+    "matched",
+    "a kanji tag that names the request outweighs a romaji file name",
+  );
+  assert.equal(
+    verifyDownloadedRecording(wanted, { ...file, title: "大丈夫", trackNumber: 7 }).decision,
+    "no_match",
+    "but not at another place on the album",
+  );
   const held = verifyDownloadedRecording(wanted, file);
   assert.deepEqual([held.decision, held.transliterated], ["ambiguous", true]);
   for (const [label, offered] of [

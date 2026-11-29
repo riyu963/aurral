@@ -641,25 +641,35 @@ export function verifyDownloadedRecording(
   const result = compareRecording(request, observed, policy, prepared);
   const sameAlbum = isSameAlbumTitle(request.albumName, observed.album);
   // A title in another script may name the requested song when everything else does: its artist,
-  // its place on the album, and its length. Someone confirms it: it is held for review, never
-  // matched on its own.
-  const offeredTitles = [observed.title, observed.fileNameTitle].filter(Boolean);
-  const transliterated =
-    offeredTitles.length > 0 &&
-    offeredTitles.every((title) => inAnotherScript(request.title, title)) &&
+  // its place on the album, and its length. Without a matching recording ID, which names the
+  // recording whatever its title's script, someone confirms it in a review.
+  const placedAndTimed =
     result.evidence.includes("artist") &&
     result.durationGapMs != null &&
     result.durationGapMs <= policy.selectedDurationGapMs &&
     isRequestedTrackPosition(request, observed.trackNumber, observed.discNumber);
+  const offeredTitles = [observed.title, observed.fileNameTitle].filter(Boolean);
+  const transliterated =
+    offeredTitles.length > 0 &&
+    offeredTitles.every((title) => inAnotherScript(request.title, title)) &&
+    placedAndTimed;
   if (transliterated) {
     result.contradictions = result.contradictions.filter((entry) => entry !== "title");
   }
   if (sameAlbum && isSiblingTrackPosition(request, observed.trackNumber, observed.discNumber)) {
     result.contradictions.push("sibling-track-index");
   }
+  // A tag that names the requested title outweighs a file name in another script, such as
+  // "06 - Daijobu.flac" tagged 大丈夫, when the file's artist, place, and length agree too. Without
+  // them a file name that disagrees may be the only sign of tags copied onto the wrong audio.
+  const tagNamesRequest =
+    placedAndTimed &&
+    Boolean(observed.title) &&
+    titleKey(observed.title) === titleKey(request.title);
   if (
     observed.fileNameTitle &&
     !transliterated &&
+    !(tagNamesRequest && inAnotherScript(request.title, observed.fileNameTitle)) &&
     (nonLatinTitleContradiction(request.title, observed.fileNameTitle) ||
       (result.titleSimilarity >= policy.minTitleSimilarity &&
         titleMatchText(observed.fileNameTitle) &&
