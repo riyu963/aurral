@@ -7,6 +7,7 @@ import StatePanel from "../../components/StatePanel";
 import Tooltip from "../../components/Tooltip";
 import { downloadHistoryClient } from "../../utils/api/clients/downloadHistory.ts";
 import { formatDateTime, formatRelativeTime } from "../../utils/dateTime.ts";
+import { downloadSourceName } from "../../utils/downloadSourceName.ts";
 import "./DownloadHistoryModal.css";
 
 export type DownloadHistoryTarget = { kind: "album" | "track"; id: number | string; title: string };
@@ -22,28 +23,12 @@ const EVENTS: Record<string, { label: string; tone: string }> = {
   failed: { label: "Failed", tone: "danger" },
 };
 
-const SOURCES: Record<string, string> = {
-  slskd: "Soulseek",
-  usenet: "Usenet",
-  qbittorrent: "Torrent",
-  ytdlp: "YouTube",
-  tidarr: "Tidarr",
-  deemix: "Deezer",
-  share: "Share link",
-};
-
-const sourceName = (source: string | null) => {
-  if (!source) return "Unknown source";
-  if (source.startsWith("plugin:")) return `Plugin ${source.slice("plugin:".length)}`;
-  return SOURCES[source] ?? source;
-};
-
 // The last two parts of a remote path name the file and the folder it was in.
 const shortPath = (value: string) => value.replace(/\\/g, "/").split("/").slice(-2).join("/");
 
 const origin = (entry: Entry) =>
   [
-    sourceName(entry.source),
+    downloadSourceName(entry.source),
     entry.username && `user ${entry.username}`,
     entry.remoteFile && shortPath(entry.remoteFile) !== entry.releaseTitle
       ? shortPath(entry.remoteFile)

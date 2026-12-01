@@ -18,6 +18,7 @@ import {
   Sparkles,
   Library,
   Activity,
+  BarChart,
   Ellipsis,
   Ticket,
   Workflow,
@@ -42,6 +43,7 @@ import { isRecord } from "../../../lib/isRecord.ts";
 import { serverMenuItems } from "./serverMenuItems";
 import { HOSTED } from "../utils/server.ts";
 import { MainScrollContext } from "../contexts/mainScrollContext.ts";
+import { DEFAULT_STATISTICS_VIEW, statisticsPath } from "../navigation/statisticsNav.ts";
 
 const SIDEBAR_THRESHOLD = 100;
 const SIDEBAR_MIN = 56;
@@ -182,6 +184,9 @@ function Layout({ children, headerActions }: LayoutProps) {
       if (path.startsWith("/activity")) {
         return location.pathname.startsWith("/activity");
       }
+      if (path.startsWith("/statistics")) {
+        return location.pathname.startsWith("/statistics");
+      }
       if (path === "/library") {
         return isLibrarySectionPath(location.pathname, isDiscoverSectionActive);
       }
@@ -207,6 +212,7 @@ function Layout({ children, headerActions }: LayoutProps) {
       ...(bootstrap?.ticketmasterConfigured
         ? [{ path: "/shows/all", label: "Shows", icon: Ticket }]
         : []),
+      { path: statisticsPath(DEFAULT_STATISTICS_VIEW), label: "Statistics", icon: BarChart },
     ];
     return items.filter(
       (item) =>

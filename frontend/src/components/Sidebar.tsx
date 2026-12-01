@@ -3,6 +3,7 @@ import RouteLink from "./RouteLink";
 import { useState, useEffect, useCallback, useMemo, type SyntheticEvent } from "react";
 import {
   Activity,
+  BarChart,
   AudioWaveform,
   Library,
   Menu,
@@ -24,6 +25,7 @@ import SidebarStageBackdrop, {
   resolveSidebarStageBackdropVariant,
   SIDEBAR_STAGE_BACKDROP_EVENT,
 } from "./SidebarStageBackdrop";
+import { DEFAULT_STATISTICS_VIEW, statisticsPath } from "../navigation/statisticsNav.ts";
 
 type SidebarProps = {
   mode: "hidden" | "icons" | "full";
@@ -121,6 +123,12 @@ function Sidebar({ mode, width = 208, onToggle, onRestorePlayer }: SidebarProps)
         label: "Activity",
         icon: Activity,
         section: "activity",
+      },
+      {
+        path: statisticsPath(DEFAULT_STATISTICS_VIEW),
+        label: "Statistics",
+        icon: BarChart,
+        section: "statistics",
       },
     ];
     return items.filter(

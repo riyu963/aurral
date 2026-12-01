@@ -6,6 +6,7 @@ import { LIBRARY_VIEWS } from "./libraryNavConfig";
 import { lastRecommendedPath, RECOMMENDED_PATH } from "./recommendedPath";
 import { DEFAULT_SHOWS_FILTER, SHOWS_FILTERS } from "./showsNavConfig";
 import { resolveSection } from "./sectionParent.ts";
+import { statisticsSectionNav } from "./statisticsNav.ts";
 
 function firstSegment(pathname: string, prefix: string) {
   return pathname.slice(prefix.length).replace(/^\//, "").split("/")[0];
@@ -70,6 +71,9 @@ export function useSectionNav() {
       ];
       return { id, root, title: "Library", label: "Library views", items };
     }
+
+    if (id === "statistics")
+      return statisticsSectionNav(pathname, inherited, user?.role === "admin");
 
     if (id === "activity") {
       const segment = inherited ? undefined : firstSegment(pathname, "/activity");

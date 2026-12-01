@@ -61,6 +61,7 @@ const ArtistDetailsPage = lazy(routeModules.artist);
 const ArtistReleaseListPage = lazy(routeModules.artistReleases);
 const AlbumPage = lazy(routeModules.album);
 const ActivityPage = lazy(routeModules.activity);
+const StatisticsPage = lazy(() => import("./pages/statistics/StatisticsPage"));
 const PlaylistsPage = lazy(routeModules.playlists);
 const PlaylistDetailPage = lazy(routeModules.playlist);
 const FlowsPage = lazy(routeModules.flows);
@@ -367,6 +368,7 @@ const appRoutes = createRoutesFromElements(
           }
         />
         <Route path="/activity" element={<ActivityRootRedirect />} />
+        <Route path="/statistics/:view?" element={<StatisticsPage />} />
         <Route path="/activity/:view" element={<ActivityPage />} />
         <Route path="/artist/:mbid/albums" element={<ArtistReleaseListPage mode="releases" />} />
         <Route path="/artist/:mbid/release/:ref" element={<LegacyAlbumRedirect />} />

@@ -1,0 +1,170 @@
+// Statistics for the Activity > Statistics page: what the Library holds, the signed-in user's
+// listening, and where downloads came from. Read on demand from existing tables; nothing is stored.
+
+import { db } from "../config/db-sqlite.ts";
+
+const TOP = 15;
+const LOSSLESS = ["flac", "alac", "wav", "aiff", "aif", "ape", "wv"];
+const losslessList = LOSSLESS.map((format) => `'${format}'`).join(", ");
+
+// Files the Library can play right now. A format's name is its file extension.
+const AVAILABLE = `
+  SELECT media.*, lower(coalesce(nullif(trim(media.format), ''), 'unknown')) AS kind
+  FROM library_media_files AS media
+  WHERE media.available = 1
+`;
+
+const totalsStmt = db.prepare<
+  [],
+  { files: number; bytes: number; durationMs: number; tracks: number; albums: number }
+>(`
+  SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes,
+    COALESCE(SUM(duration_ms), 0) AS durationMs,
+    COUNT(DISTINCT track_id) AS tracks, COUNT(DISTINCT album_id) AS albums
+  FROM (${AVAILABLE})
+`);
+
+const artistCountStmt = db.prepare<[], { artists: number }>(`
+  SELECT COUNT(DISTINCT album.artist_id) AS artists
+  FROM (${AVAILABLE}) AS media JOIN library_albums AS album ON album.id = media.album_id
+`);
+
+const formatsStmt = db.prepare<[], { format: string; files: number; bytes: number }>(`
+  SELECT kind AS format, COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes
+  FROM (${AVAILABLE}) GROUP BY kind ORDER BY files DESC, kind
+`);
+
+// Hi-res is lossless past CD's 16-bit / 48 kHz; lossless otherwise is CD quality.
+const qualityStmt = db.prepare<[], { quality: string; files: number }>(`
+  SELECT CASE
+      WHEN kind NOT IN (${losslessList}) THEN 'lossy'
+      WHEN coalesce(json_extract(quality_json, '$.bitsPerSample'), 0) > 16
+        OR coalesce(json_extract(quality_json, '$.sampleRate'), 0) > 48000 THEN 'hires'
+      ELSE 'cd'
+    END AS quality,
+    COUNT(*) AS files
+  FROM (${AVAILABLE})
+  WHERE quality_json IS NULL OR json_valid(quality_json)
+  GROUP BY quality
+`);
+
+const sourcesStmt = db.prepare<[], { source: string; files: number }>(`
+  SELECT source, COUNT(*) AS files FROM (${AVAILABLE}) GROUP BY source ORDER BY files DESC
+`);
+
+const genresStmt = db.prepare<[number], { name: string; tracks: number }>(`
+  SELECT MIN(genre.name) AS name, COUNT(DISTINCT genre.entity_id) AS tracks
+  FROM library_entity_genres AS genre
+  WHERE genre.entity_kind = 'tracks'
+    AND genre.entity_id IN (SELECT track_id FROM library_media_files WHERE available = 1)
+  GROUP BY genre.genre_key
+  ORDER BY tracks DESC, name
+  LIMIT ?
+`);
+
+const artistsStmt = db.prepare<[number], { name: string; tracks: number; bytes: number }>(`
+  SELECT artist.name AS name, COUNT(DISTINCT media.track_id) AS tracks,
+    COALESCE(SUM(media.size), 0) AS bytes
+  FROM (${AVAILABLE}) AS media
+  JOIN library_albums AS album ON album.id = media.album_id
+  JOIN library_artists AS artist ON artist.id = album.artist_id
+  GROUP BY artist.id
+  ORDER BY tracks DESC, name
+  LIMIT ?
+`);
+
+const listeningTotalsStmt = db.prepare<
+  [number],
+  { plays: number; durationMs: number; artists: number }
+>(`
+  SELECT COUNT(*) AS plays, COALESCE(SUM(duration_ms), 0) AS durationMs,
+    COUNT(DISTINCT lower(artist)) AS artists
+  FROM play_events WHERE user_id = ?
+`);
+
+const listeningArtistsStmt = db.prepare<[number, number], { name: string; plays: number }>(`
+  SELECT MIN(artist) AS name, COUNT(*) AS plays
+  FROM play_events WHERE user_id = ?
+  GROUP BY lower(artist)
+  ORDER BY plays DESC, name
+  LIMIT ?
+`);
+
+const listeningGenresStmt = db.prepare<[number, number], { name: string; plays: number }>(`
+  SELECT MIN(genre.name) AS name, COUNT(*) AS plays
+  FROM play_events AS play
+  JOIN library_tracks AS track ON track.mbid = play.track_mbid
+  JOIN library_entity_genres AS genre
+    ON genre.entity_kind = 'tracks' AND genre.entity_id = track.id
+  WHERE play.user_id = ? AND play.track_mbid IS NOT NULL
+  GROUP BY genre.genre_key
+  ORDER BY plays DESC, name
+  LIMIT ?
+`);
+
+const hasDownloadHistory = () =>
+  Boolean(
+    db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'download_history'")
+      .get(),
+  );
+
+const share = (part: number, whole: number) => (whole > 0 ? (part / whole) * 100 : 0);
+
+export function getLibraryStatistics() {
+  const totals = totalsStmt.get() ?? { files: 0, bytes: 0, durationMs: 0, tracks: 0, albums: 0 };
+  const qualities = new Map(qualityStmt.all().map((row) => [row.quality, row.files]));
+  return {
+    totals: { ...totals, artists: artistCountStmt.get()?.artists ?? 0 },
+    formats: formatsStmt.all().map((row) => ({
+      ...row,
+      lossless: LOSSLESS.includes(row.format),
+      share: share(row.files, totals.files),
+    })),
+    quality: (["hires", "cd", "lossy"] as const).map((quality) => ({
+      quality,
+      files: qualities.get(quality) ?? 0,
+      share: share(qualities.get(quality) ?? 0, totals.files),
+    })),
+    sources: sourcesStmt.all().map((row) => ({ ...row, share: share(row.files, totals.files) })),
+    genres: genresStmt.all(TOP),
+    artists: artistsStmt.all(TOP),
+  };
+}
+
+export function getListeningStatistics(userId: number) {
+  return {
+    totals: listeningTotalsStmt.get(userId) ?? { plays: 0, durationMs: 0, artists: 0 },
+    artists: listeningArtistsStmt.all(userId, TOP),
+    genres: listeningGenresStmt.all(userId, TOP),
+  };
+}
+
+export function getDownloadStatistics() {
+  if (!hasDownloadHistory()) return null;
+  const rows = db
+    .prepare<[], { source: string | null; event: string; count: number }>(
+      `SELECT source, event, COUNT(*) AS count FROM download_history GROUP BY source, event`,
+    )
+    .all();
+  const bySource = new Map<
+    string,
+    { source: string; downloaded: number; rejected: number; failed: number }
+  >();
+  const totals = { downloaded: 0, rejected: 0, failed: 0 };
+  for (const row of rows) {
+    const key = row.source || "unknown";
+    const entry = bySource.get(key) ?? { source: key, downloaded: 0, rejected: 0, failed: 0 };
+    const field =
+      row.event === "rejected" ? "rejected" : row.event === "failed" ? "failed" : "downloaded";
+    entry[field] += row.count;
+    totals[field] += row.count;
+    bySource.set(key, entry);
+  }
+  return {
+    totals,
+    sources: [...bySource.values()]
+      .filter((entry) => entry.downloaded + entry.rejected + entry.failed > 0)
+      .toSorted((a, b) => b.downloaded - a.downloaded || a.source.localeCompare(b.source)),
+  };
+}

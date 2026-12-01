@@ -1,4 +1,4 @@
-export type SectionId = "discover" | "library" | "activity" | "shows";
+export type SectionId = "discover" | "library" | "activity" | "shows" | "statistics";
 
 function sectionOf(pathname: string): SectionId | "none" | "parent" {
   if (
@@ -13,6 +13,7 @@ function sectionOf(pathname: string): SectionId | "none" | "parent" {
   }
   if (/^\/library(\/[^/]+)?$/.test(pathname)) return "library";
   if (pathname.startsWith("/activity/")) return "activity";
+  if (pathname.startsWith("/statistics")) return "statistics";
   if (pathname.startsWith("/shows")) return "shows";
   if (pathname.startsWith("/flows")) return "none";
   return "parent";
