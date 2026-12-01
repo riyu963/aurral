@@ -1,15 +1,22 @@
 import { useState } from "react";
 import { parseResponse } from "hono/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Search } from "../../../components/icons";
+import { ListFilter, RefreshCw, Search } from "../../../components/icons";
 import { ConfirmModal } from "../../../components/ConfirmModal";
 import { DotLoader } from "../../../components/DotLoader";
 import TooltipButton from "../../../components/TooltipButton";
 import { audioCheckClient } from "../../../utils/api/clients/audioCheck.ts";
-import { reSearchLibraryTrack } from "../../../utils/api/endpoints/library.ts";
+import {
+  getLibraryTrackReplacementJob,
+  reSearchLibraryTrack,
+} from "../../../utils/api/endpoints/library.ts";
+import ManualMissingSearchModal, {
+  type ManualSearchJob,
+} from "../../activity/ManualMissingSearchModal.tsx";
 import { readApiError } from "../../../utils/api/errors.ts";
 import { formatRelativeTime } from "../../../utils/dateTime.ts";
 import { queryKeys } from "../../../queryClient.ts";
+import { useToast } from "../../../contexts/ToastContext";
 import { useServerSettings } from "../SettingsProviders";
 import { SettingsActions, SettingsGroup, SettingsNote, SettingsRow } from "../SettingsLayout";
 
@@ -28,10 +35,12 @@ function timeLeft(ms: number) {
 
 export function AudioCheckGroup() {
   const { showError } = useServerSettings();
+  const { showSuccess } = useToast();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [queued, setQueued] = useState<Set<number>>(() => new Set());
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [manual, setManual] = useState<{ job: ManualSearchJob; trackId: number } | null>(null);
   const query = useQuery({
     queryKey: queryKeys.audioCheck,
     queryFn: ({ signal }) =>
@@ -191,6 +200,31 @@ export function AudioCheckGroup() {
                         <Search aria-hidden="true" />
                       )}
                     </TooltipButton>
+                    <TooltipButton
+                      label="Search manually"
+                      aria-label={`Search manually for a replacement for ${file.trackTitle || file.path}`}
+                      className="btn btn-ghost btn-icon btn-sm"
+                      disabled={busy !== null || queued.has(file.trackId)}
+                      onClick={() =>
+                        act(
+                          `manual:${file.trackId}`,
+                          async () =>
+                            setManual({
+                              job: await getLibraryTrackReplacementJob(file.trackId, {
+                                albumId: file.albumId ?? undefined,
+                              }),
+                              trackId: file.trackId,
+                            }),
+                          "Aurral could not start a manual search. Files in read-only folders can't be replaced.",
+                        )
+                      }
+                    >
+                      {busy === `manual:${file.trackId}` ? (
+                        <DotLoader size="xs" label={null} />
+                      ) : (
+                        <ListFilter aria-hidden="true" />
+                      )}
+                    </TooltipButton>
                   </td>
                 </tr>
               ))}
@@ -200,6 +234,15 @@ export function AudioCheckGroup() {
       ) : check.checked ? (
         <SettingsNote>No damaged files found.</SettingsNote>
       ) : null}
+      <ManualMissingSearchModal
+        job={manual?.job ?? null}
+        mode="replacement"
+        onClose={() => setManual(null)}
+        onQueued={(job) => {
+          showSuccess(`Replacing ${job.trackName || "the selected track"}`);
+          if (manual) setQueued((current) => new Set(current).add(manual.trackId));
+        }}
+      />
       <ConfirmModal
         open={confirmRestart}
         title="Check every file again?"
