@@ -147,10 +147,25 @@ jobs:
           echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
           echo "sha=$(git rev-parse --short=7 HEAD)" >> "${GITHUB_OUTPUT}"
           echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
-          # The fork's own commits on top of that release, for the release notes.
+          # The fork's own commits on top of that release, for the release notes. A commit none of whose
+          # app code is left in the fork's difference from upstream was replaced by upstream's own
+          # version of the change in a merge, so it is struck through. Tests and lines under 12
+          # characters (like a lone ");") are ignored when comparing.
+          code_lines() {
+            grep '^+[^+]' | sed 's/^+//; s/^[[:space:]]*//; s/[[:space:]]*$//' |
+              awk 'length($0) >= 12' | sort -u
+          }
+          git diff "${base}" HEAD -- . ':(exclude).tests' | code_lines > "${RUNNER_TEMP}/fork-lines.txt"
           {
             echo "changes<<CHANGES_EOF"
-            git log --no-merges --format='- %s (%h)' "${base}..HEAD"
+            git log --no-merges --format='%h %s' "${base}..HEAD" | while read -r commit subject; do
+              added="$(git show --format= -U0 "${commit}" -- . ':(exclude).tests' | code_lines)"
+              if [ -n "${added}" ] && ! grep -qxFf "${RUNNER_TEMP}/fork-lines.txt" <<< "${added}"; then
+                echo "- ~~${subject} (${commit})~~ now in upstream"
+              else
+                echo "- ${subject} (${commit})"
+              fi
+            done
             echo "CHANGES_EOF"
           } >> "${GITHUB_OUTPUT}"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "${GITHUB_OUTPUT}"
