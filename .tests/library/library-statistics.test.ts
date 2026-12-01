@@ -28,11 +28,11 @@ type Stats = {
     formats: { format: string; files: number; share: number; lossless: boolean }[];
     quality: { quality: string; files: number }[];
     genres: { name: string; tracks: number }[];
-    artists: { name: string; tracks: number }[];
+    artists: { id: number; name: string; tracks: number }[];
   };
   listening: {
     totals: { plays: number };
-    artists: { name: string; plays: number }[];
+    artists: { id: number | null; name: string; plays: number }[];
     genres: { name: string; plays: number }[];
   } | null;
   downloads: {
@@ -94,6 +94,7 @@ addTrack("Slowdive", "Gone", "Shoegaze", "flac", { bitsPerSample: 16 }, false);
 for (const [id, name] of [
   [1, "listener"],
   [2, "admin"],
+  [3, "other"],
 ] as const) {
   db.prepare("INSERT INTO users (id, username, password_hash) VALUES (?, ?, 'hash')").run(id, name);
 }
@@ -108,6 +109,28 @@ for (const [user, artist, mbid] of [
   [2, "Burial", untrue],
 ] as const) {
   play.run(user, mbid, "Song", artist, mbid, Date.now(), Date.now());
+}
+const BURIAL_MBID = "9ddce51c-2b75-4b3e-ac8c-1db09e7c89c6";
+db.prepare("UPDATE library_artists SET mbid = ? WHERE name = 'Burial'").run(BURIAL_MBID);
+const artistIds = new Map(
+  db
+    .prepare<[], { name: string; id: number }>("SELECT name, id FROM library_artists")
+    .all()
+    .map(({ name, id }) => [name, id]),
+);
+// User 3: Burial under another name but with Burial's MusicBrainz id, Slowdive in lower case, and
+// Mogwai, who isn't in the Library.
+const playWithArtistMbid = db.prepare(
+  `INSERT INTO play_events (user_id, track_id, title, artist, artist_mbid, duration_ms, played_at, source, created_at)
+   VALUES (3, 't', 'Song', ?, ?, 200000, ?, 'web', ?)`,
+);
+for (const [artist, artistMbid, times] of [
+  ["Burial (Hyperdub)", BURIAL_MBID, 3],
+  ["slowdive", null, 2],
+  ["Mogwai", null, 1],
+] as const) {
+  for (let i = 0; i < times; i++)
+    playWithArtistMbid.run(artist, artistMbid, Date.now(), Date.now());
 }
 const job = (id: string) => ({ id, artistName: "Burial", trackName: "Archangel" });
 recordDownloadHistory("downloaded", job("a"), { source: "slskd" });
@@ -149,10 +172,10 @@ test("Library statistics count available files by format, quality, genre, and ar
     ],
   );
   assert.deepEqual(
-    library.artists.map(({ name, tracks }) => [name, tracks]),
+    library.artists.map(({ id, name, tracks }) => [id, name, tracks]),
     [
-      ["Burial", 3],
-      ["Slowdive", 1],
+      [artistIds.get("Burial"), "Burial", 3],
+      [artistIds.get("Slowdive"), "Slowdive", 1],
     ],
   );
 });
@@ -175,6 +198,16 @@ test("listening is the signed-in user's own, and download sources are for admins
     [
       ["Shoegaze", 2],
       ["Electronic", 1],
+    ],
+  );
+
+  // Each played artist links to its Library artist: by MusicBrainz id, else by name.
+  assert.deepEqual(
+    (await read(testUser(3))).body.listening?.artists.map(({ id, name }) => [name, id]),
+    [
+      ["Burial (Hyperdub)", artistIds.get("Burial")],
+      ["slowdive", artistIds.get("Slowdive")],
+      ["Mogwai", null],
     ],
   );
 

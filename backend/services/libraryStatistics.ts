@@ -62,8 +62,11 @@ const genresStmt = db.prepare<[number], { name: string; tracks: number }>(`
   LIMIT ?
 `);
 
-const artistsStmt = db.prepare<[number], { name: string; tracks: number; bytes: number }>(`
-  SELECT artist.name AS name, COUNT(DISTINCT media.track_id) AS tracks,
+const artistsStmt = db.prepare<
+  [number],
+  { id: number; name: string; tracks: number; bytes: number }
+>(`
+  SELECT artist.id AS id, artist.name AS name, COUNT(DISTINCT media.track_id) AS tracks,
     COALESCE(SUM(media.size), 0) AS bytes
   FROM (${AVAILABLE}) AS media
   JOIN library_albums AS album ON album.id = media.album_id
@@ -82,12 +85,25 @@ const listeningTotalsStmt = db.prepare<
   FROM play_events WHERE user_id = ?
 `);
 
-const listeningArtistsStmt = db.prepare<[number, number], { name: string; plays: number }>(`
-  SELECT MIN(artist) AS name, COUNT(*) AS plays
-  FROM play_events WHERE user_id = ?
-  GROUP BY lower(artist)
-  ORDER BY plays DESC, name
-  LIMIT ?
+// Each shown artist's Library id, by MusicBrainz id first, then by name; null when the artist is
+// not in the Library. The lookups run once per shown row, after the plays are counted.
+const listeningArtistsStmt = db.prepare<
+  [number, number],
+  { id: number | null; name: string; plays: number }
+>(`
+  SELECT top.name AS name, top.plays AS plays,
+    COALESCE(
+      (SELECT id FROM library_artists WHERE top.mbid IS NOT NULL AND mbid = top.mbid LIMIT 1),
+      (SELECT id FROM library_artists WHERE name = top.name COLLATE NOCASE LIMIT 1)
+    ) AS id
+  FROM (
+    SELECT MIN(artist) AS name, MIN(artist_mbid) AS mbid, COUNT(*) AS plays
+    FROM play_events WHERE user_id = ?
+    GROUP BY lower(artist)
+    ORDER BY plays DESC, name
+    LIMIT ?
+  ) AS top
+  ORDER BY top.plays DESC, top.name
 `);
 
 // Starts from the user's plays, counted once per recording, then finds each recording's track and

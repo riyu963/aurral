@@ -99,6 +99,23 @@
   white-space: nowrap;
 }
 
+.statistics-bar__link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.statistics-bar__link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .statistics-bar__link:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+}
+
 .statistics-bar__track {
   display: block;
   block-size: 0.5rem;

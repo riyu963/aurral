@@ -4,6 +4,7 @@ import { Navigate, useParams } from "react-router";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { AlertCircle, Music } from "../../components/icons";
 import { PageSectionMobileNav } from "../../components/PageSectionMobileNav";
+import RouteLink from "../../components/RouteLink";
 import { SkeletonText } from "../../components/Skeletons";
 import StatePanel from "../../components/StatePanel";
 import { useAuth } from "../../contexts/AuthContext";
@@ -33,6 +34,9 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 const number = (value: number) => value.toLocaleString();
+const libraryArtistPath = (id: number | null) =>
+  id == null ? null : `/library/artist/${encodeURIComponent(id)}`;
+const libraryGenrePath = (name: string) => `/library/albums?genre=${encodeURIComponent(name)}`;
 const percent = (value: number) =>
   value > 0 && value < 1 ? "<1%" : `${Math.round(value).toLocaleString()}%`;
 
@@ -79,7 +83,8 @@ function Tiles({ items }: { items: [string, string][] }) {
   );
 }
 
-type Bar = { label: string; value: number; detail: string };
+// `to` makes the label a link, such as an artist to their Library page.
+type Bar = { label: string; value: number; detail: string; to?: string | null };
 
 // One measure per row, each bar scaled to the largest (or to 100% for shares).
 function Bars({ rows, scale }: { rows: Bar[]; scale?: number }) {
@@ -88,7 +93,13 @@ function Bars({ rows, scale }: { rows: Bar[]; scale?: number }) {
     <ul className="statistics-bars">
       {rows.map((row) => (
         <li key={row.label} className="statistics-bar">
-          <span className="statistics-bar__label">{row.label}</span>
+          {row.to ? (
+            <RouteLink to={row.to} className="statistics-bar__label statistics-bar__link">
+              {row.label}
+            </RouteLink>
+          ) : (
+            <span className="statistics-bar__label">{row.label}</span>
+          )}
           <span className="statistics-bar__track" aria-hidden="true">
             <span
               className="statistics-bar__fill"
@@ -240,6 +251,7 @@ function LibrarySections({ library }: { library: Statistics["library"] }) {
             <Bars
               rows={library.genres.map((row) => ({
                 label: row.name,
+                to: libraryGenrePath(row.name),
                 value: row.tracks,
                 detail: number(row.tracks),
               }))}
@@ -252,6 +264,7 @@ function LibrarySections({ library }: { library: Statistics["library"] }) {
           <Bars
             rows={library.artists.map((row) => ({
               label: row.name,
+              to: libraryArtistPath(row.id),
               value: row.tracks,
               detail: number(row.tracks),
             }))}
@@ -298,6 +311,7 @@ function ListeningSections({ listening }: { listening: NonNullable<Statistics["l
           <Bars
             rows={listening.artists.map((row) => ({
               label: row.name,
+              to: libraryArtistPath(row.id),
               value: row.plays,
               detail: number(row.plays),
             }))}
@@ -308,6 +322,7 @@ function ListeningSections({ listening }: { listening: NonNullable<Statistics["l
             <Bars
               rows={listening.genres.map((row) => ({
                 label: row.name,
+                to: libraryGenrePath(row.name),
                 value: row.plays,
                 detail: number(row.plays),
               }))}
