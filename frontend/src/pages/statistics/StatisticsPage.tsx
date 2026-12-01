@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Navigate, useParams } from "react-router";
 import { parseResponse, type InferResponseType } from "hono/client";
@@ -102,6 +102,96 @@ function Bars({ rows, scale }: { rows: Bar[]; scale?: number }) {
   );
 }
 
+type Slice = { label: string; value: number; detail: string };
+
+const PIE_SLICES = 5;
+
+// Keeps the largest slices and folds the rest into "Other", so every slice keeps its own shade.
+function foldSlices(slices: Slice[], total: number) {
+  if (slices.length <= PIE_SLICES) return slices;
+  const kept = slices.slice(0, PIE_SLICES - 1);
+  const rest = slices.slice(PIE_SLICES - 1).reduce((sum, slice) => sum + slice.value, 0);
+  return [
+    ...kept,
+    { label: "Other", value: rest, detail: `${percent((rest / total) * 100)} · ${number(rest)}` },
+  ];
+}
+
+function arc(start: number, end: number) {
+  const point = (turn: number) => {
+    const angle = turn * 2 * Math.PI - Math.PI / 2;
+    return `${50 + 48 * Math.cos(angle)} ${50 + 48 * Math.sin(angle)}`;
+  };
+  return `M 50 50 L ${point(start)} A 48 48 0 ${end - start > 0.5 ? 1 : 0} 1 ${point(end)} Z`;
+}
+
+// A pie of one whole, with a legend that names every slice and gives its share and count.
+function Pie({ label, slices }: { label: string; slices: Slice[] }) {
+  const [active, setActive] = useState<number | null>(null);
+  const total = slices.reduce((sum, slice) => sum + slice.value, 0);
+  // A slice of nothing stays in the legend, so "0 failed" still reads.
+  const shown = foldSlices(slices, total);
+  let start = 0;
+  const marks = shown.map((slice, index) => {
+    const end = start + slice.value / Math.max(total, 1);
+    const mark = { ...slice, index, start, end };
+    start = end;
+    return mark;
+  });
+  const hover = (index: number | null) => () => setActive(index);
+  return (
+    <div className="statistics-pie">
+      <svg viewBox="0 0 100 100" className="statistics-pie__chart" role="img" aria-label={label}>
+        {marks
+          .filter((mark) => mark.end > mark.start)
+          .map((mark) =>
+            mark.end - mark.start >= 0.9999 ? (
+              <circle
+                key={mark.label}
+                cx="50"
+                cy="50"
+                r="48"
+                className={`statistics-pie__slice statistics-shade-${mark.index}`}
+                data-dimmed={active !== null && active !== mark.index}
+                onPointerEnter={hover(mark.index)}
+                onPointerLeave={hover(null)}
+              />
+            ) : (
+              <path
+                key={mark.label}
+                d={arc(mark.start, mark.end)}
+                className={`statistics-pie__slice statistics-shade-${mark.index}`}
+                data-dimmed={active !== null && active !== mark.index}
+                onPointerEnter={hover(mark.index)}
+                onPointerLeave={hover(null)}
+              >
+                <title>{`${mark.label}: ${mark.detail}`}</title>
+              </path>
+            ),
+          )}
+      </svg>
+      <ul className="statistics-pie__legend">
+        {marks.map((mark) => (
+          <li
+            key={mark.label}
+            className="statistics-pie__row"
+            data-active={active === mark.index}
+            onPointerEnter={hover(mark.index)}
+            onPointerLeave={hover(null)}
+          >
+            <span
+              className={`statistics-pie__swatch statistics-shade-${mark.index}`}
+              aria-hidden="true"
+            />
+            <span className="statistics-pie__label">{mark.label}</span>
+            <span className="statistics-pie__value">{mark.detail}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function Empty({ children }: { children: ReactNode }) {
   return <p className="statistics-empty">{children}</p>;
 }
@@ -124,9 +214,9 @@ function LibrarySections({ library }: { library: Statistics["library"] }) {
       </Section>
       <div className="statistics-columns">
         <Section title="Formats">
-          <Bars
-            scale={100}
-            rows={library.formats.map((row) => ({
+          <Pie
+            label="Files by format"
+            slices={library.formats.map((row) => ({
               label: row.format.toUpperCase(),
               value: row.share,
               detail: `${percent(row.share)} · ${number(row.files)}`,
@@ -134,9 +224,9 @@ function LibrarySections({ library }: { library: Statistics["library"] }) {
           />
         </Section>
         <Section title="Quality">
-          <Bars
-            scale={100}
-            rows={library.quality.map((row) => ({
+          <Pie
+            label="Files by quality"
+            slices={library.quality.map((row) => ({
               label: QUALITY_LABELS[row.quality] ?? row.quality,
               value: row.share,
               detail: `${percent(row.share)} · ${number(row.files)}`,
@@ -231,8 +321,18 @@ function ListeningSections({ listening }: { listening: NonNullable<Statistics["l
   );
 }
 
+const OUTCOMES = [
+  { key: "downloaded", label: "Downloaded" },
+  { key: "rejected", label: "Rejected" },
+  { key: "failed", label: "Failed" },
+] as const;
+
 function DownloadSections({ downloads }: { downloads: NonNullable<Statistics["downloads"]> }) {
   const { totals } = downloads;
+  const share = (part: number, whole: number) =>
+    `${percent(whole ? (part / whole) * 100 : 0)} · ${number(part)}`;
+  const downloadedTotal = downloads.sources.reduce((sum, row) => sum + row.downloaded, 0);
+  const allAttempts = totals.downloaded + totals.rejected + totals.failed;
   return (
     <>
       <Section title="Overview">
@@ -244,25 +344,56 @@ function DownloadSections({ downloads }: { downloads: NonNullable<Statistics["do
           ]}
         />
       </Section>
-      <Section title="By source">
-        {downloads.sources.length ? (
-          <Bars
-            rows={downloads.sources.map((row) => ({
-              label: downloadSourceName(row.source),
-              value: row.downloaded,
-              detail: [
-                `${number(row.downloaded)} downloaded`,
-                row.rejected ? `${number(row.rejected)} rejected` : null,
-                row.failed ? `${number(row.failed)} failed` : null,
-              ]
-                .filter(Boolean)
-                .join(" · "),
-            }))}
-          />
-        ) : (
+      {downloads.sources.length ? (
+        <>
+          <div className="statistics-columns">
+            <Section title="Downloads by client">
+              <Pie
+                label="Downloaded files by download client"
+                slices={downloads.sources
+                  .filter((row) => row.downloaded > 0)
+                  .map((row) => ({
+                    label: downloadSourceName(row.source),
+                    value: row.downloaded,
+                    detail: share(row.downloaded, downloadedTotal),
+                  }))}
+              />
+            </Section>
+            <Section title="All clients" note={`${number(allAttempts)} attempts`}>
+              <Pie
+                label="All clients: downloaded, rejected, and failed"
+                slices={OUTCOMES.map((outcome) => ({
+                  label: outcome.label,
+                  value: totals[outcome.key],
+                  detail: share(totals[outcome.key], allAttempts),
+                }))}
+              />
+            </Section>
+          </div>
+          <div className="statistics-clients">
+            {downloads.sources.map((row) => {
+              const attempts = row.downloaded + row.rejected + row.failed;
+              const name = downloadSourceName(row.source);
+              return (
+                <Section key={row.source} title={name} note={`${number(attempts)} attempts`}>
+                  <Pie
+                    label={`${name}: downloaded, rejected, and failed`}
+                    slices={OUTCOMES.map((outcome) => ({
+                      label: outcome.label,
+                      value: row[outcome.key],
+                      detail: share(row[outcome.key], attempts),
+                    }))}
+                  />
+                </Section>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <Section title="Downloads by client">
           <Empty>No downloads recorded yet.</Empty>
-        )}
-      </Section>
+        </Section>
+      )}
     </>
   );
 }

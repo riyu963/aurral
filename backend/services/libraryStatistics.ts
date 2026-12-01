@@ -90,17 +90,26 @@ const listeningArtistsStmt = db.prepare<[number, number], { name: string; plays:
   LIMIT ?
 `);
 
-const listeningGenresStmt = db.prepare<[number, number], { name: string; plays: number }>(`
-  SELECT MIN(genre.name) AS name, COUNT(*) AS plays
-  FROM play_events AS play
-  JOIN library_tracks AS track ON track.mbid = play.track_mbid
-  JOIN library_entity_genres AS genre
+// Starts from the user's plays, counted once per recording, then finds each recording's track and
+// genres by index. CROSS JOIN keeps that order: started from the genres instead, SQLite scans
+// every play for each genre row, which never finishes on a large Library.
+export const LISTENING_GENRES_SQL = `
+  SELECT MIN(genre.name) AS name, SUM(played.plays) AS plays
+  FROM (
+    SELECT track_mbid, COUNT(*) AS plays FROM play_events
+    WHERE user_id = ? AND track_mbid IS NOT NULL
+    GROUP BY track_mbid
+  ) AS played
+  CROSS JOIN library_tracks AS track ON track.mbid = played.track_mbid
+  CROSS JOIN library_entity_genres AS genre
     ON genre.entity_kind = 'tracks' AND genre.entity_id = track.id
-  WHERE play.user_id = ? AND play.track_mbid IS NOT NULL
   GROUP BY genre.genre_key
   ORDER BY plays DESC, name
   LIMIT ?
-`);
+`;
+const listeningGenresStmt = db.prepare<[number, number], { name: string; plays: number }>(
+  LISTENING_GENRES_SQL,
+);
 
 const hasDownloadHistory = () =>
   Boolean(

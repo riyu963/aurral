@@ -136,3 +136,113 @@
     column-gap: 0.5rem;
   }
 }
+
+.statistics-pie {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+}
+
+.statistics-pie__chart {
+  flex: none;
+  inline-size: 9.5rem;
+  block-size: 9.5rem;
+}
+
+/* A 2px gap in the page's colour separates the slices. */
+.statistics-pie__slice {
+  stroke: var(--aurral-surface);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  transition: opacity var(--aurral-duration-fast) var(--aurral-ease-out);
+}
+
+.statistics-pie__slice[data-dimmed="true"] {
+  opacity: 0.35;
+}
+
+/* Steps of the text colour, darkest last, so the pie follows the theme like the rest of Aurral. */
+.statistics-shade-0 {
+  fill: var(--aurral-text);
+  background: var(--aurral-text);
+}
+
+.statistics-shade-1 {
+  fill: color-mix(in srgb, var(--aurral-text) 70%, var(--aurral-surface));
+  background: color-mix(in srgb, var(--aurral-text) 70%, var(--aurral-surface));
+}
+
+.statistics-shade-2 {
+  fill: color-mix(in srgb, var(--aurral-text) 48%, var(--aurral-surface));
+  background: color-mix(in srgb, var(--aurral-text) 48%, var(--aurral-surface));
+}
+
+.statistics-shade-3 {
+  fill: color-mix(in srgb, var(--aurral-text) 30%, var(--aurral-surface));
+  background: color-mix(in srgb, var(--aurral-text) 30%, var(--aurral-surface));
+}
+
+.statistics-shade-4 {
+  fill: color-mix(in srgb, var(--aurral-text) 18%, var(--aurral-surface));
+  background: color-mix(in srgb, var(--aurral-text) 18%, var(--aurral-surface));
+}
+
+.statistics-pie__legend {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  max-inline-size: 20rem;
+  grid-template-columns: auto minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 0.5rem 0.625rem;
+  margin: 0;
+  padding: 0;
+  font-size: var(--aurral-font-sm);
+  list-style: none;
+}
+
+.statistics-pie__row {
+  display: contents;
+}
+
+.statistics-pie__swatch {
+  inline-size: 0.75rem;
+  block-size: 0.75rem;
+  border-radius: var(--aurral-radius-xs);
+}
+
+.statistics-pie__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statistics-pie__value {
+  color: var(--aurral-text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.statistics-pie__row[data-active="true"] .statistics-pie__label,
+.statistics-pie__row[data-active="true"] .statistics-pie__value {
+  color: var(--aurral-text);
+  font-weight: 600;
+}
+
+.statistics-clients {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
+  gap: 2rem 2.5rem;
+}
+
+/* After the pie rules, so phones get the smaller pie. */
+@media (max-width: 768px) {
+  .statistics-pie {
+    gap: 1rem;
+  }
+
+  .statistics-pie__chart {
+    inline-size: 6.5rem;
+    block-size: 6.5rem;
+  }
+}

@@ -4,14 +4,21 @@ import { cleanupIsolatedState, setupIsolatedBackend } from "../helpers/backendTe
 import { signedInAs } from "../helpers/honoApp.ts";
 import { testUser } from "../helpers/userFixtures.ts";
 
-const [state, { db }, store, { recordDownloadHistory }, { default: statistics }] =
-  await setupIsolatedBackend(
-    "library-statistics",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/services/libraryMediaStore.ts"),
-    () => import("../../backend/services/downloadHistory.ts"),
-    () => import("../../backend/routes/library/handlers/statistics.ts"),
-  );
+const [
+  state,
+  { db },
+  store,
+  { recordDownloadHistory },
+  { default: statistics },
+  { LISTENING_GENRES_SQL },
+] = await setupIsolatedBackend(
+  "library-statistics",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/downloadHistory.ts"),
+  () => import("../../backend/routes/library/handlers/statistics.ts"),
+  () => import("../../backend/services/libraryStatistics.ts"),
+);
 
 afterAll(() => cleanupIsolatedState(state));
 
@@ -184,5 +191,24 @@ test("listening is the signed-in user's own, and download sources are for admins
       ["plugin:tidal", 1, 0],
       ["slskd", 1, 1],
     ],
+  );
+});
+
+test("listening genres start from the user's plays, so a large Library stays fast", () => {
+  const plan = db
+    .prepare<[number, number], { detail: string }>(`EXPLAIN QUERY PLAN ${LISTENING_GENRES_SQL}`)
+    .all(1, 15)
+    .map((row) => row.detail);
+  // Plays are read once, then each track and its genres by index: never a play scan per genre row.
+  assert.equal(plan.filter((detail) => /play_events/.test(detail)).length, 1);
+  assert.ok(
+    plan.some((detail) =>
+      /SEARCH track USING (COVERING )?INDEX idx_library_tracks_mbid/.test(detail),
+    ),
+  );
+  assert.ok(plan.some((detail) => /SEARCH genre USING PRIMARY KEY/.test(detail)));
+  assert.ok(
+    plan.findIndex((detail) => /play_events/.test(detail)) <
+      plan.findIndex((detail) => /SEARCH genre/.test(detail)),
   );
 });
