@@ -22,6 +22,12 @@ const [
 
 afterAll(() => cleanupIsolatedState(state));
 
+type Listening = {
+  totals: { plays: number };
+  artists: { id: number | null; name: string; plays: number }[];
+  genres: { name: string; plays: number }[];
+};
+
 type Stats = {
   library: {
     totals: { files: number; tracks: number; albums: number; artists: number; bytes: number };
@@ -30,11 +36,6 @@ type Stats = {
     genres: { name: string; tracks: number }[];
     artists: { id: number; name: string; tracks: number }[];
   };
-  listening: {
-    totals: { plays: number };
-    artists: { id: number | null; name: string; plays: number }[];
-    genres: { name: string; plays: number }[];
-  } | null;
   downloads: {
     totals: { downloaded: number; rejected: number; failed: number };
     sources: { source: string; downloaded: number; rejected: number }[];
@@ -102,13 +103,16 @@ const play = db.prepare(
   `INSERT INTO play_events (user_id, track_id, title, artist, track_mbid, duration_ms, played_at, source, created_at)
    VALUES (?, ?, ?, ?, ?, 200000, ?, 'web', ?)`,
 );
-for (const [user, artist, mbid] of [
-  [1, "Slowdive", souvlaki],
-  [1, "Slowdive", souvlaki],
-  [1, "Burial", untrue],
-  [2, "Burial", untrue],
+const DAY = 24 * 60 * 60 * 1000;
+for (const [user, artist, mbid, daysAgo] of [
+  [1, "Slowdive", souvlaki, 0],
+  [1, "Slowdive", souvlaki, 0],
+  [1, "Burial", untrue, 0],
+  [1, "Burial", untrue, 100],
+  [2, "Burial", untrue, 0],
 ] as const) {
-  play.run(user, mbid, "Song", artist, mbid, Date.now(), Date.now());
+  const at = Date.now() - daysAgo * DAY;
+  play.run(user, mbid, "Song", artist, mbid, at, at);
 }
 const BURIAL_MBID = "9ddce51c-2b75-4b3e-ac8c-1db09e7c89c6";
 db.prepare("UPDATE library_artists SET mbid = ? WHERE name = 'Burial'").run(BURIAL_MBID);
@@ -140,6 +144,13 @@ recordDownloadHistory("rejected", job("c"), { source: "slskd", reason: "damaged 
 const read = async (user?: ReturnType<typeof testUser>) => {
   const response = await signedInAs(user).route("/", statistics).request("/library/statistics");
   return { status: response.status, body: (await response.json()) as Stats };
+};
+
+const listening = async (user?: ReturnType<typeof testUser>, range?: string) => {
+  const response = await signedInAs(user)
+    .route("/", statistics)
+    .request(`/library/statistics/listening${range ? `?range=${range}` : ""}`);
+  return { status: response.status, body: (await response.json()) as Listening };
 };
 
 test("Library statistics count available files by format, quality, genre, and artist", async () => {
@@ -182,28 +193,42 @@ test("Library statistics count available files by format, quality, genre, and ar
 
 test("listening is the signed-in user's own, and download sources are for admins only", async () => {
   assert.equal((await read()).status, 401);
+  assert.equal((await listening()).status, 401);
+  assert.equal((await read(testUser(1))).body.downloads, null);
 
-  const listener = (await read(testUser(1))).body;
-  assert.equal(listener.downloads, null);
-  assert.equal(listener.listening?.totals.plays, 3);
+  // A range counts only plays inside it; all time counts the play from 100 days ago too.
+  const listener = (await listening(testUser(1), "30d")).body;
+  assert.equal(listener.totals.plays, 3);
   assert.deepEqual(
-    listener.listening?.artists.map(({ name, plays }) => [name, plays]),
+    listener.artists.map(({ name, plays }) => [name, plays]),
     [
       ["Slowdive", 2],
       ["Burial", 1],
     ],
   );
   assert.deepEqual(
-    listener.listening?.genres.map(({ name, plays }) => [name, plays]),
+    listener.genres.map(({ name, plays }) => [name, plays]),
     [
       ["Shoegaze", 2],
       ["Electronic", 1],
     ],
   );
+  const allTime = (await listening(testUser(1))).body;
+  assert.equal(allTime.totals.plays, 4);
+  assert.deepEqual(
+    allTime.artists.map(({ name, plays }) => [name, plays]),
+    [
+      ["Burial", 2],
+      ["Slowdive", 2],
+    ],
+  );
+  assert.equal((await listening(testUser(1), "90d")).body.totals.plays, 3);
+  assert.equal((await listening(testUser(1), "180d")).body.totals.plays, 4);
+  assert.equal((await listening(testUser(1), "2d")).status, 400);
 
   // Each played artist links to its Library artist: by MusicBrainz id, else by name.
   assert.deepEqual(
-    (await read(testUser(3))).body.listening?.artists.map(({ id, name }) => [name, id]),
+    (await listening(testUser(3))).body.artists.map(({ id, name }) => [name, id]),
     [
       ["Burial (Hyperdub)", artistIds.get("Burial")],
       ["slowdive", artistIds.get("Slowdive")],
@@ -212,7 +237,6 @@ test("listening is the signed-in user's own, and download sources are for admins
   );
 
   const admin = (await read(testUser(2, { role: "admin" }))).body;
-  assert.equal(admin.listening?.totals.plays, 1);
   assert.deepEqual(admin.downloads?.totals, { downloaded: 2, rejected: 1, failed: 0 });
   assert.deepEqual(
     admin.downloads?.sources.map(({ source, downloaded, rejected }) => [
@@ -229,8 +253,10 @@ test("listening is the signed-in user's own, and download sources are for admins
 
 test("listening genres start from the user's plays, so a large Library stays fast", () => {
   const plan = db
-    .prepare<[number, number], { detail: string }>(`EXPLAIN QUERY PLAN ${LISTENING_GENRES_SQL}`)
-    .all(1, 15)
+    .prepare<[number, number, number], { detail: string }>(
+      `EXPLAIN QUERY PLAN ${LISTENING_GENRES_SQL}`,
+    )
+    .all(1, 0, 15)
     .map((row) => row.detail);
   // Plays are read once, then each track and its genres by index: never a play scan per genre row.
   assert.equal(plan.filter((detail) => /play_events/.test(detail)).length, 1);

@@ -77,18 +77,18 @@ const artistsStmt = db.prepare<
 `);
 
 const listeningTotalsStmt = db.prepare<
-  [number],
+  [number, number],
   { plays: number; durationMs: number; artists: number }
 >(`
   SELECT COUNT(*) AS plays, COALESCE(SUM(duration_ms), 0) AS durationMs,
     COUNT(DISTINCT lower(artist)) AS artists
-  FROM play_events WHERE user_id = ?
+  FROM play_events WHERE user_id = ? AND played_at >= ?
 `);
 
 // Each shown artist's Library id, by MusicBrainz id first, then by name; null when the artist is
 // not in the Library. The lookups run once per shown row, after the plays are counted.
 const listeningArtistsStmt = db.prepare<
-  [number, number],
+  [number, number, number],
   { id: number | null; name: string; plays: number }
 >(`
   SELECT top.name AS name, top.plays AS plays,
@@ -98,7 +98,7 @@ const listeningArtistsStmt = db.prepare<
     ) AS id
   FROM (
     SELECT MIN(artist) AS name, MIN(artist_mbid) AS mbid, COUNT(*) AS plays
-    FROM play_events WHERE user_id = ?
+    FROM play_events WHERE user_id = ? AND played_at >= ?
     GROUP BY lower(artist)
     ORDER BY plays DESC, name
     LIMIT ?
@@ -113,7 +113,7 @@ export const LISTENING_GENRES_SQL = `
   SELECT MIN(genre.name) AS name, SUM(played.plays) AS plays
   FROM (
     SELECT track_mbid, COUNT(*) AS plays FROM play_events
-    WHERE user_id = ? AND track_mbid IS NOT NULL
+    WHERE user_id = ? AND played_at >= ? AND track_mbid IS NOT NULL
     GROUP BY track_mbid
   ) AS played
   CROSS JOIN library_tracks AS track ON track.mbid = played.track_mbid
@@ -123,7 +123,7 @@ export const LISTENING_GENRES_SQL = `
   ORDER BY plays DESC, name
   LIMIT ?
 `;
-const listeningGenresStmt = db.prepare<[number, number], { name: string; plays: number }>(
+const listeningGenresStmt = db.prepare<[number, number, number], { name: string; plays: number }>(
   LISTENING_GENRES_SQL,
 );
 
@@ -157,11 +157,25 @@ export function getLibraryStatistics() {
   };
 }
 
-export function getListeningStatistics(userId: number) {
+export const LISTENING_RANGES = ["all", "24h", "7d", "30d", "90d", "180d", "365d"] as const;
+export type ListeningRange = (typeof LISTENING_RANGES)[number];
+
+const HOUR = 60 * 60 * 1000;
+
+// The earliest play a range counts, in the epoch milliseconds play_events stores.
+export function listeningRangeStart(range: ListeningRange, now = Date.now()) {
+  if (range === "all") return 0;
+  const hours = range === "24h" ? 24 : Number.parseInt(range, 10) * 24;
+  return now - hours * HOUR;
+}
+
+export function getListeningStatistics(userId: number, range: ListeningRange = "all") {
+  const since = listeningRangeStart(range);
   return {
-    totals: listeningTotalsStmt.get(userId) ?? { plays: 0, durationMs: 0, artists: 0 },
-    artists: listeningArtistsStmt.all(userId, TOP),
-    genres: listeningGenresStmt.all(userId, TOP),
+    range,
+    totals: listeningTotalsStmt.get(userId, since) ?? { plays: 0, durationMs: 0, artists: 0 },
+    artists: listeningArtistsStmt.all(userId, since, TOP),
+    genres: listeningGenresStmt.all(userId, since, TOP),
   };
 }
 

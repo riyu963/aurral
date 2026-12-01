@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Navigate, useParams } from "react-router";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Navigate, useParams, useSearchParams } from "react-router";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { AlertCircle, Music } from "../../components/icons";
 import { PageSectionMobileNav } from "../../components/PageSectionMobileNav";
@@ -21,6 +21,19 @@ import "./statistics.css";
 
 const getStatistics = statisticsClient.statistics.$get;
 type Statistics = InferResponseType<typeof getStatistics, 200>;
+const getListening = statisticsClient.statistics.listening.$get;
+type Listening = InferResponseType<typeof getListening, 200>;
+
+const RANGES = [
+  { id: "all", label: "All time" },
+  { id: "24h", label: "24h" },
+  { id: "7d", label: "7d" },
+  { id: "30d", label: "30d" },
+  { id: "90d", label: "90d" },
+  { id: "180d", label: "180d" },
+  { id: "365d", label: "365d" },
+] as const;
+type Range = (typeof RANGES)[number]["id"];
 
 const QUALITY_LABELS: Record<string, string> = {
   hires: "Hi-res",
@@ -287,11 +300,13 @@ function LibrarySections({ library }: { library: Statistics["library"] }) {
   );
 }
 
-function ListeningSections({ listening }: { listening: NonNullable<Statistics["listening"]> }) {
+function ListeningSections({ listening }: { listening: Listening }) {
   if (!listening.totals.plays) {
     return (
       <Section title="Overview">
-        <Empty>Nothing played yet.</Empty>
+        <Empty>
+          {listening.range === "all" ? "Nothing played yet." : "Nothing played in this period."}
+        </Empty>
       </Section>
     );
   }
@@ -332,6 +347,59 @@ function ListeningSections({ listening }: { listening: NonNullable<Statistics["l
           )}
         </Section>
       </div>
+    </>
+  );
+}
+
+function ListeningView() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const range: Range = RANGES.find((entry) => entry.id === searchParams.get("range"))?.id ?? "all";
+  const query = useQuery({
+    queryKey: ["library", "statistics", "listening", range],
+    queryFn: ({ signal }) =>
+      parseResponse(getListening({ query: { range } }, { init: { signal } })),
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+  const selectRange = (next: Range) =>
+    setSearchParams(
+      (params) => {
+        if (next === "all") params.delete("range");
+        else params.set("range", next);
+        return params;
+      },
+      { replace: true },
+    );
+
+  return (
+    <>
+      <div className="activity-status-tabs" role="group" aria-label="Time range">
+        {RANGES.map((entry) => (
+          <button
+            key={entry.id}
+            type="button"
+            className={`activity-status-tab${entry.id === range ? " is-active" : ""}`}
+            aria-pressed={entry.id === range}
+            onClick={() => selectRange(entry.id)}
+          >
+            {entry.label}
+          </button>
+        ))}
+      </div>
+      {query.isPending ? (
+        <Loading />
+      ) : query.isError ? (
+        <StatePanel
+          icon={<AlertCircle />}
+          role="alert"
+          title="Couldn't load listening statistics"
+          message="Aurral couldn't read your listening history."
+          onRetry={() => query.refetch()}
+          retrying={query.isFetching}
+        />
+      ) : (
+        <ListeningSections listening={query.data} />
+      )}
     </>
   );
 }
@@ -445,13 +513,15 @@ export default function StatisticsPage() {
     queryKey: ["library", "statistics"],
     queryFn: ({ signal }) => parseResponse(getStatistics({}, { init: { signal } })),
     staleTime: 60_000,
+    enabled: view !== "listening",
   });
   const data = query.data;
 
   if (viewParam !== view) return <Navigate to={statisticsPath(view)} replace />;
 
   let content: ReactNode;
-  if (query.isPending) content = <Loading />;
+  if (view === "listening") content = <ListeningView />;
+  else if (query.isPending) content = <Loading />;
   else if (query.isError || !data) {
     content = (
       <StatePanel
@@ -473,8 +543,6 @@ export default function StatisticsPage() {
         message="Library statistics appear once the Library has music."
       />
     );
-  } else if (view === "listening") {
-    content = data.listening ? <ListeningSections listening={data.listening} /> : null;
   } else {
     content = data.downloads ? <DownloadSections downloads={data.downloads} /> : null;
   }
