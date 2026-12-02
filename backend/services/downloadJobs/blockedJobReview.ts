@@ -19,6 +19,8 @@ import { discardReviewFile } from "./reviewFiles.ts";
 import { logger } from "../logger.ts";
 import { asAppError } from "../../../lib/errors.ts";
 import { recordTrackJobFailed } from "../aurralHistoryService.ts";
+import { checkAudioIntegrity } from "../audioIntegrity.ts";
+import { recordDownloadHistory } from "../downloadHistory.ts";
 
 const approvalFollowUps = new Set<Promise<void>>();
 
@@ -57,6 +59,14 @@ export async function approveBlockedJob(jobId: string) {
     return { status: 404, error: "The file to review is gone, so Aurral is searching again" };
   }
   const sourcePath = String(job.stagingPath).trim();
+  // A file whose check couldn't run before review is checked now; damaged audio is searched again.
+  const integrity = await checkAudioIntegrity(sourcePath);
+  if (integrity.status === "damaged") {
+    const reason = `Damaged audio: ${integrity.reason}`;
+    recordDownloadHistory("rejected", job, { reason });
+    await denyBlockedJob(job.id, { reason });
+    return { status: 409, error: "The file has damaged audio, so Aurral is searching again" };
+  }
   const ext = path.extname(sourcePath).toLowerCase();
   const albumDir = sanitizePathPart(job.albumName, "Unknown Album");
   const artistDir = sanitizePathPart(job.artistName, "Unknown Artist");
@@ -85,6 +95,7 @@ export async function approveBlockedJob(jobId: string) {
         downloadTracker,
         job,
         committedFinalPath: committedPath,
+        audioOk: integrity.status === "ok",
       });
       return { committedPath, recorded };
     },

@@ -12,6 +12,7 @@ import {
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
 import { listen } from "../helpers/honoApp.ts";
+import { writeFlacFixture } from "../helpers/flacFixture.ts";
 import { isRecord } from "../../lib/isRecord.ts";
 
 const [
@@ -132,7 +133,7 @@ async function call(
 
 async function hold(trackName: string) {
   const stagingPath = path.join(state.baseDir, `${trackName}.flac`);
-  await writeFile(stagingPath, "local review audio");
+  await writeFlacFixture(stagingPath);
   const jobId = downloadTracker.addJob(
     { artistName: "Review Artist", trackName, albumName: "Review Album" },
     "library",

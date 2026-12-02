@@ -8,6 +8,7 @@ import {
   cleanupIsolatedState,
   resetDatabase,
 } from "../helpers/backendTestHarness.ts";
+import { writeFlacFixture } from "../helpers/flacFixture.ts";
 
 const [
   state,
@@ -37,9 +38,7 @@ async function holdForReview(
   trackName: string,
   folder = path.join(state.baseDir, `held-${++sequence}`),
 ) {
-  const stagingPath = path.join(folder, `${trackName}.flac`);
-  await fs.mkdir(path.dirname(stagingPath), { recursive: true });
-  await fs.writeFile(stagingPath, "held audio");
+  const stagingPath = await writeFlacFixture(path.join(folder, `${trackName}.flac`));
   const jobId = createTrackedJob(downloadTracker, { artistName: "The Band", trackName }, "library");
   assert.ok(jobId != null);
   downloadTracker.setDownloading(jobId);
@@ -121,6 +120,26 @@ test("a timeout waits for an approval in progress and leaves the approved song a
   assert.equal(await denial, 0);
   assert.equal(trackedJob(downloadTracker, held.jobId).status, "done");
   assert.equal(await exists(held.stagingPath), true);
+});
+
+test("approving a song whose audio is damaged denies its file and searches again", async () => {
+  const held = await holdForReview("Damaged");
+  const audio = await fs.readFile(held.stagingPath);
+  await fs.writeFile(held.stagingPath, audio.subarray(0, Math.floor(audio.length * 0.7)));
+  downloadTracker.updateDownloadMetadata(held.jobId, {
+    downloadSource: "slskd",
+    remoteUsername: "someone",
+    remoteFilename: "Damaged.flac",
+  });
+
+  const outcome = await approveBlockedJob(held.jobId);
+
+  assert.equal(outcome.status, 409);
+  const job = trackedJob(downloadTracker, held.jobId);
+  assert.equal(job.status, "pending");
+  assert.match(String(job.error), /damaged audio/i);
+  assert.equal(await exists(held.stagingPath), false);
+  assert.deepEqual(job.deniedRemoteSources, [["slskd", "someone\0Damaged.flac"]]);
 });
 
 test("approving a Soulseek song removes the folders it leaves in slskd's downloads", async () => {

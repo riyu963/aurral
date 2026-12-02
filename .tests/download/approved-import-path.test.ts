@@ -307,7 +307,7 @@ test("approving a reviewed download queues its playlist sync", async () => {
   });
   const sourcePath = path.join(isolatedState.baseDir, "review", "Slow Track.flac");
   await fs.mkdir(path.dirname(sourcePath), { recursive: true });
-  await fs.writeFile(sourcePath, "reviewed audio");
+  await writeFlacFixture(sourcePath);
   const jobId = createTrackedJob(
     downloadTracker,
     { artistName: "Artist", trackName: "Slow Track", albumName: "Album" },
@@ -335,7 +335,7 @@ test("approving a reviewed download queues its playlist sync", async () => {
 test("approving a library track does not wait for another library track's download step", async (t: import("vite-plus/test").TestContext) => {
   const sourcePath = path.join(isolatedState.baseDir, "review", "Library review.flac");
   await fs.mkdir(path.dirname(sourcePath), { recursive: true });
-  await fs.writeFile(sourcePath, "reviewed audio");
+  await writeFlacFixture(sourcePath);
   const searchingJobId = createTrackedJob(
     downloadTracker,
     { artistName: "Artist", trackName: "Still searching", albumName: "Album" },
@@ -374,8 +374,11 @@ test("approving a library track does not wait for another library track's downlo
     assert.equal(response.status, 200);
     assert.equal(downloadTracker.getJob(reviewedJobId)?.status, "done");
     assert.equal(
-      await fs.readFile(trackedJob(downloadTracker, reviewedJobId).finalPath!, "utf8"),
-      "reviewed audio",
+      (await fs.readFile(trackedJob(downloadTracker, reviewedJobId).finalPath!, "latin1")).slice(
+        0,
+        4,
+      ),
+      "fLaC",
     );
   } finally {
     releaseStep.resolve();
@@ -399,7 +402,7 @@ test("a track committed after an approved review joins the same pending playlist
   const pipelinePath = path.join(process.env.DOWNLOAD_FOLDER!, "Artist", "Album", "Pipeline.flac");
   await fs.mkdir(path.dirname(sourcePath), { recursive: true });
   await fs.mkdir(path.dirname(pipelinePath), { recursive: true });
-  await fs.writeFile(sourcePath, "reviewed audio");
+  await writeFlacFixture(sourcePath);
   await fs.writeFile(pipelinePath, "pipeline audio");
   downloadTracker.setBlocked(reviewedJobId, "blocked-duration-mismatch", sourcePath);
 
@@ -441,7 +444,7 @@ test("approval cannot commit an orphaned job into a recreated playlist", async (
 
   const sourcePath = path.join(isolatedState.baseDir, "review", "Stale Track.flac");
   await fs.mkdir(path.dirname(sourcePath), { recursive: true });
-  await fs.writeFile(sourcePath, "reviewed audio");
+  await writeFlacFixture(sourcePath);
   const jobId = createTrackedJob(
     downloadTracker,
     { artistName: "Artist", trackName: "Stale Track", albumName: "Album" },
@@ -463,7 +466,7 @@ test("approval cannot commit an orphaned job into a recreated playlist", async (
 
   assert.equal(response.status, 409, JSON.stringify(payload));
   assert.equal(downloadTracker.getJob(jobId)?.status, "blocked");
-  assert.equal(await fs.readFile(sourcePath, "utf8"), "reviewed audio");
+  assert.ok((await fs.stat(sourcePath)).isFile());
   await assert.rejects(fs.access(expectedPath));
 });
 
@@ -603,7 +606,7 @@ test("approving a reviewed upgrade replaces the source playlist file", async () 
   await fs.mkdir(path.dirname(candidatePath), { recursive: true });
   await fs.writeFile(originalPath, "original audio");
   await fs.writeFile(originalPath.replace(/\.mp3$/, ".lrc"), "[00:00.00]la");
-  await fs.writeFile(candidatePath, "upgrade audio");
+  await writeFlacFixture(candidatePath);
 
   const sourceJobId = createTrackedJob(
     downloadTracker,
@@ -632,7 +635,7 @@ test("approving a reviewed upgrade replaces the source playlist file", async () 
   assert.equal(payload.path, expectedPath);
   assert.equal(downloadTracker.getJob(upgradeJobId), null);
   assert.equal(downloadTracker.getJob(sourceJobId)?.finalPath, expectedPath);
-  assert.equal(await fs.readFile(expectedPath, "utf8"), "upgrade audio");
+  assert.equal((await fs.readFile(expectedPath, "latin1")).slice(0, 4), "fLaC");
   await assert.rejects(fs.access(originalPath));
   assert.equal(await fs.readFile(expectedPath.replace(/\.flac$/, ".lrc"), "utf8"), "[00:00.00]la");
 });
