@@ -18,6 +18,10 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 - **A plugin that's only slow to answer is never turned off for it.** Plugin timeouts don't count towards Aurral disabling the plugin.
 - **"Trying next download source" log lines name the artist, track and album**, along with the provider it's leaving, the next one, and why.
 
+### Waiting on upstream
+
+- **Titles in another script** (a file titled "Daijobu" for 大丈夫) are matched by upstream's ISRC matching ([lklynet/aurral#2373](https://github.com/lklynet/aurral/pull/2373)) once the next upstream release merges. The fork had its own rule for this and dropped it, so don't bring it back when that release lands. Until then, such a file is rejected as a different song.
+
 ### Fixes
 
 - **The downloads worker survives a busy database.** A long library-scan write could hold SQLite past its busy timeout; the job heartbeat threw `SQLITE_BUSY` from a timer and took the whole worker down. Now that heartbeat is skipped and the next one renews the claim.

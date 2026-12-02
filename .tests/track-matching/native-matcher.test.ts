@@ -60,43 +60,6 @@ test("distinct non-Latin titles cannot be selected or verified", () => {
   }
 });
 
-test("a title in another script at the requested place and length is held for review, never matched", () => {
-  const wanted = {
-    title: "大丈夫",
-    artists: ["X"],
-    albumName: "Angels On The Dancefloor",
-    durationMs: 200000,
-    trackNumber: 6,
-    discNumber: 1,
-  };
-  const file = {
-    ...wanted,
-    title: "Daijobu (feat. Satoko Shibata)",
-    fileNameTitle: "Daijobu (feat. Satoko Shibata)",
-  };
-  assert.equal(
-    verifyDownloadedRecording(wanted, { ...file, title: "大丈夫" }).decision,
-    "matched",
-    "a kanji tag that names the request outweighs a romaji file name",
-  );
-  assert.equal(
-    verifyDownloadedRecording(wanted, { ...file, title: "大丈夫", trackNumber: 7 }).decision,
-    "no_match",
-    "but not at another place on the album",
-  );
-  const held = verifyDownloadedRecording(wanted, file);
-  assert.deepEqual([held.decision, held.transliterated], ["ambiguous", true]);
-  for (const [label, offered] of [
-    ["another place", { ...file, trackNumber: 7 }],
-    ["another length", { ...file, durationMs: 230000 }],
-    ["another artist", { ...file, artists: ["Y"] }],
-    ["the same script", { ...file, title: "大丈夫だよ", fileNameTitle: null }],
-    ["a romaji file name with a kanji tag", { ...file, title: "大丈夫だよ" }],
-  ] satisfies [string, Parameters<typeof verifyDownloadedRecording>[1]][]) {
-    assert.equal(verifyDownloadedRecording(wanted, offered).decision, "no_match", label);
-  }
-});
-
 test("script-safe identity preserves canonical equivalents and allowed title suffixes", () => {
   for (const [expected, offered] of [
     ["Мой", "Мои\u0306"],
