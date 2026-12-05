@@ -91,9 +91,15 @@ async function syncMediaRow(filePath: string, trackId?: number, albumId?: number
 test("the Library check finds damaged files once, and a replaced file leaves the list", async () => {
   await addLibraryFile("good.flac", good);
   const bad = await addLibraryFile("bad.flac", damaged());
+  // A friend's file is in their Library, not on this disk, so it is never checked.
+  db.prepare(
+    `INSERT INTO library_media_files (track_id, album_id, source, path, size, available, created_at, updated_at)
+     SELECT track_id, album_id, 'friend', 'friend://grant/1/1', 10, 1, 0, 0 FROM library_media_files LIMIT 1`,
+  ).run();
 
   assert.equal(await scan.runAudioCheckSlice({ sliceMs: 60_000 }), 2);
   let check = scan.describeAudioCheck();
+  assert.equal(check.total, 2);
   assert.equal(check.checked, 2);
   assert.equal(check.damaged, 1);
   assert.equal(check.running, false);

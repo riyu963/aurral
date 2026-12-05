@@ -47,7 +47,7 @@ const statements = {
     SELECT media.path, MAX(media.size) AS size, MAX(media.mtime_ms) AS mtimeMs
     FROM library_media_files AS media
     LEFT JOIN audio_integrity AS result ON ${CURRENT}
-    WHERE media.available = 1 AND result.path IS NULL
+    WHERE media.available = 1 AND media.source != 'friend' AND result.path IS NULL
     GROUP BY media.path
     ORDER BY MIN(media.id)
     LIMIT ?
@@ -58,7 +58,10 @@ const statements = {
       COUNT(result.path) AS checked,
       COALESCE(SUM(result.status = 'damaged'), 0) AS damaged,
       COALESCE(SUM(result.status = 'skipped'), 0) AS skipped
-    FROM (SELECT DISTINCT path, size, mtime_ms FROM library_media_files WHERE available = 1) AS media
+    FROM (
+      SELECT DISTINCT path, size, mtime_ms FROM library_media_files
+      WHERE available = 1 AND source != 'friend'
+    ) AS media
     LEFT JOIN audio_integrity AS result ON ${CURRENT}
   `),
   damaged: db.prepare<
@@ -84,7 +87,8 @@ const statements = {
       artist.name AS artistName,
       album.title AS albumTitle
     FROM audio_integrity AS result
-    JOIN library_media_files AS media ON ${CURRENT} AND media.available = 1
+    JOIN library_media_files AS media
+      ON ${CURRENT} AND media.available = 1 AND media.source != 'friend'
     LEFT JOIN library_tracks AS track ON track.id = media.track_id
     LEFT JOIN library_albums AS album ON album.id = media.album_id
     LEFT JOIN library_artists AS artist ON artist.id = album.artist_id

@@ -91,6 +91,12 @@ addTrack("Burial", "Near Dark", "Electronic", "flac", { bitsPerSample: 16, sampl
 addTrack("Burial", "Etched Headplate", "Ambient", "flac", { bitsPerSample: 16, sampleRate: 44100 });
 const souvlaki = addTrack("Slowdive", "Alison", "Shoegaze", "mp3", { bitrate: 320000 });
 addTrack("Slowdive", "Gone", "Shoegaze", "flac", { bitsPerSample: 16 }, false);
+// A friend's copy of a song is in their Library, not this one, so it counts nowhere.
+db.prepare(
+  `INSERT INTO library_media_files (track_id, album_id, source, path, format, size, available, created_at, updated_at)
+   SELECT track_id, album_id, 'friend', 'friend://grant/1/1', 'ogg', 1000, 1, 0, 0
+   FROM library_media_files LIMIT 1`,
+).run();
 
 for (const [id, name] of [
   [1, "listener"],

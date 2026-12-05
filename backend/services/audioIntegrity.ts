@@ -17,7 +17,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const FFMPEG_TIMEOUT_MS = 180_000;
-const MAX_WALK_BYTES = 1024 * 1024 * 1024;
+// A walked file is read into memory in the download worker, which shares a 512 MB heap with
+// downloads. Larger files are checked by ffmpeg alone, which streams them.
+const MAX_WALK_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_DECODER_ERRORS = 3;
 
 export type AudioIntegrityStatus = "ok" | "damaged" | "skipped";

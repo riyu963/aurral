@@ -7,11 +7,12 @@ const TOP = 15;
 const LOSSLESS = ["flac", "alac", "wav", "aiff", "aif", "ape", "wv"];
 const losslessList = LOSSLESS.map((format) => `'${format}'`).join(", ");
 
-// Files the Library can play right now. A format's name is its file extension.
+// Files the Library can play right now, without friends' Libraries. A format's name is its file
+// extension.
 const AVAILABLE = `
   SELECT media.*, lower(coalesce(nullif(trim(media.format), ''), 'unknown')) AS kind
   FROM library_media_files AS media
-  WHERE media.available = 1
+  WHERE media.available = 1 AND media.source != 'friend'
 `;
 
 const totalsStmt = db.prepare<
@@ -56,7 +57,9 @@ const genresStmt = db.prepare<[number], { name: string; tracks: number }>(`
   SELECT MIN(genre.name) AS name, COUNT(DISTINCT genre.entity_id) AS tracks
   FROM library_entity_genres AS genre
   WHERE genre.entity_kind = 'tracks'
-    AND genre.entity_id IN (SELECT track_id FROM library_media_files WHERE available = 1)
+    AND genre.entity_id IN (
+      SELECT track_id FROM library_media_files WHERE available = 1 AND source != 'friend'
+    )
   GROUP BY genre.genre_key
   ORDER BY tracks DESC, name
   LIMIT ?

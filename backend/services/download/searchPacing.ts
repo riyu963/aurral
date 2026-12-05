@@ -5,12 +5,14 @@
 // most 30) and the job retries the same provider when it ends. Only a search that answers with no
 // usable results moves the job to the next provider. Rate limits and timeouts retry until they end;
 // any other failure gives up on the provider after MAX_SEARCH_RETRIES.
+// yt-dlp is left out: Aurral waits out YouTube's limits itself and tries the other sources first.
 //
 // Backoffs are kept in the settings table because download workers are separate processes.
 
 import { db } from "../../config/db-sqlite.ts";
 import createRateLimiter from "../apiClients/rateLimiter.ts";
 import { logger } from "../logger.ts";
+import { SourceBusyError } from "./downloadSource.ts";
 
 const DEFAULT_INTERVAL_MS = 5_000;
 const TIDAL_INTERVAL_MS = 20_000;
@@ -101,6 +103,9 @@ export async function pacedSearch<T>(
     if (readSearchBackoff(sourceId).strikes) writeBackoff(sourceId, { until: 0, strikes: 0 });
     return { results };
   } catch (error) {
+    // yt-dlp waits out YouTube's limits itself (and a source that names when to come back is left
+    // to that wait), so their failures take Aurral's own path: the other sources first.
+    if (sourceId === "ytdlp" || error instanceof SourceBusyError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     // Rate limits and timeouts end on their own, so they never use up the retries.
     if (!isRateLimitOrTimeout(error) && retries >= MAX_SEARCH_RETRIES) throw error;
