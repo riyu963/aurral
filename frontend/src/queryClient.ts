@@ -21,9 +21,17 @@ const LIBRARY_PAGE_QUERY_KEY: QueryKey = ["library", "page"];
 const LIBRARY_VIEW_QUERY_KEY = ["library", "view"] as const;
 const LIBRARY_ALBUM_TRACKS_QUERY_KEY = ["library", "tracks"];
 let libraryPageGeneration = 0;
+let libraryFavoritesGeneration = 0;
 
 export const bumpLibraryPageGeneration = () => {
   libraryPageGeneration += 1;
+};
+
+export const getLibraryFavoritesGeneration = () => libraryFavoritesGeneration;
+
+export const bumpLibraryFavoritesGeneration = () => {
+  libraryFavoritesGeneration += 1;
+  return libraryFavoritesGeneration;
 };
 
 export const queryClient = new QueryClient({
@@ -80,6 +88,7 @@ export const queryKeys = {
   playlistFileSettings: ["settings", "playlist-files"],
   audioCheck: ["library", "audio-check"],
   downloadClientSettings: ["settings", "download-clients"],
+  managedSlskd: ["settings", "slskd-managed"],
   activityRequests: (userId: MaybeId): QueryKey => ["activity", "requests", userId || null],
   libraryActivityRequests: (userId: MaybeId): QueryKey => [
     "library",
@@ -168,6 +177,7 @@ export const queryKeys = {
   playlistsContaining: (track: object | null): QueryKey => ["playlists", "containing", track],
   flowTemplates: (userId: MaybeId): QueryKey => ["playlists", "flow-templates", userId || null],
   playlistJobs: (flowId?: MaybeId): QueryKey => ["playlists", "jobs", flowId || "all"],
+  wantedJobs: ["playlists", "wanted"],
   playlistArtworkRevisions: ["playlists", "artwork-revisions"],
   playlistImportPrefix: (source: string): QueryKey => ["playlists", "import", source],
   spotifyImportStatus: ["playlists", "spotify-import-status"],
@@ -229,6 +239,10 @@ export const queryKeys = {
   ],
   artistSimilarPrefix: ["artists", "similar"],
   artistAppearsOn: (mbid: MaybeText): QueryKey => ["artists", "appears-on", mbid || null],
+  artistArchive: (
+    mbid: MaybeText,
+    options?: { q: string; page: number; sort: string; dir: string },
+  ): QueryKey => ["artists", "archive", mbid || null, ...(options ? [options] : [])],
   artistPlaylists: (mbid: MaybeText, artistName: MaybeText): QueryKey => [
     "artists",
     "playlists",
@@ -274,6 +288,7 @@ export const queryKeys = {
   historyServers: (userId: MaybeId): QueryKey => ["history-servers", userId || null],
   plex: (userId: MaybeId): QueryKey => ["plex", userId || null],
   plugins: ["settings", "plugins"],
+  pluginCatalog: ["settings", "plugins", "catalog"],
   pluginDevKeys: ["settings", "plugins", "dev-keys"],
   pluginImportLists: ["plugins", "import-lists"],
   pluginActions: (userId: MaybeId): QueryKey => ["plugins", "actions", userId || null],

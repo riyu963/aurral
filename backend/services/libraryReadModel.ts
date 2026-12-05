@@ -49,6 +49,9 @@ type LibraryTrackRecord = {
   mbid: string | null;
   title: string;
   artistName: string | null;
+  artistMbid?: string | null;
+  artistMbids?: string[];
+  libraryArtistId?: number | null;
   metadata: LibraryMetadata | null;
   monitored: boolean;
   albums: { albumId: number; discNumber: number; trackNumber: number }[];
@@ -126,7 +129,7 @@ const buildAlbum = (
     .filter(Boolean) as LibraryTrackRecord[];
   const sizeOnDisk = albumTracks.reduce((total, track) => {
     const file = selectCanonicalFile(track.files, album.id, album.managed);
-    return total + (file?.available ? Number(file.size || 0) : 0);
+    return total + (file?.available && file.source !== "friend" ? Number(file.size || 0) : 0);
   }, 0);
   const trackFileCount = albumTracks.filter((track) =>
     albumFiles(track, album.id).some((file) => file.available),
@@ -174,6 +177,11 @@ const buildTrack = (track: LibraryTrackRecord, album: ReadAlbum) => {
     mbid: track.mbid,
     trackName: track.title,
     title: track.title,
+    artistName: track.artistName || null,
+    artistMbid: track.artistMbid ?? null,
+    ...(track.artistMbids?.length && { artistMbids: track.artistMbids }),
+    libraryArtistId: track.libraryArtistId ?? null,
+    durationMs: file?.durationMs ?? null,
     trackNumber: relation?.trackNumber || 0,
     discNumber: relation?.discNumber || 0,
     path: file?.path || null,
@@ -183,6 +191,7 @@ const buildTrack = (track: LibraryTrackRecord, album: ReadAlbum) => {
     streamFormat: file?.format || null,
     addedAt: null,
     source: file?.source || null,
+    ...(file?.friendLibraryId && { friendLibraryId: file.friendLibraryId }),
     managed: Boolean(album.managed),
     monitorMode: album.monitorMode ?? null,
     monitored: track.monitored !== false,

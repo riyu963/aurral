@@ -1,4 +1,4 @@
-const RELEASE_TAG_RE = /^v?(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$/;
+const RELEASE_TAG_RE = /^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$/;
 const NIGHTLY_VERSION_RE = /^nightly\.(?<run>\d+)\+(?<sha>[0-9a-f]{7,40})$/;
 const CONVENTIONAL_SUBJECT_RE = /^(?<type>[a-z]+)(?:\([^)]*\))?(?<breaking>!)?:/i;
 const RELEASE_NOTE_ITEM_RE = /^(?:[-*+]\s+|\d+[.)]\s+)/;
@@ -66,6 +66,17 @@ export function selectLatestRelease(refs: ReleaseRef[]) {
 export function parseNightlyVersion(value: string | undefined) {
   const groups = NIGHTLY_VERSION_RE.exec(String(value || ""))?.groups;
   return groups?.run && groups.sha ? { run: Number(groups.run), sha: groups.sha } : null;
+}
+
+export const versionLabel = (version: string) => parseNightlyVersion(version)?.sha ?? version;
+
+export function nightlyAppVersion(run: number, stableTags: string[]) {
+  const { major, minor, patch } = selectLatestRelease(stableTags)?.parsed ?? {
+    major: 0,
+    minor: 0,
+    patch: -1,
+  };
+  return `${major}.${minor}.${patch + 1}-nightly.${run}`;
 }
 
 export function releaseChannel(version: string | undefined) {

@@ -1,6 +1,6 @@
 import { audioMetadata } from "./fixtures.ts";
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
-import { test, beforeEach, afterAll } from "vite-plus/test";
+import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 
 import {
@@ -181,7 +181,7 @@ test("manual replacement queues the exact candidate without changing the current
     "replacement-test",
   );
   assert.ok(sourceJobId != null);
-  tracker.setDone(sourceJobId, "C:/aurral/current-song.flac", "Current Album");
+  tracker.setDone(sourceJobId, "/aurral/current-song.flac", "Current Album");
   const candidate = {
     raw: { id: "chosen-replacement", title: "Current Song", artist: "An Artist" },
   };
@@ -194,7 +194,7 @@ test("manual replacement queues the exact candidate without changing the current
     true,
   );
   assert.equal(trackedJob(tracker, sourceJobId).status, "done");
-  assert.equal(trackedJob(tracker, sourceJobId).finalPath, "C:/aurral/current-song.flac");
+  assert.equal(trackedJob(tracker, sourceJobId).finalPath, "/aurral/current-song.flac");
 
   const replacement = tracker.findActiveUpgradeJob(trackedJob(tracker, sourceJobId));
   assert.ok(replacement);
@@ -228,7 +228,7 @@ test("failed manual replacement handoff leaves the current track intact", () => 
     "replacement-test",
   );
   assert.ok(sourceJobId != null);
-  tracker.setDone(sourceJobId, "C:/aurral/current-song.flac", "Current Album");
+  tracker.setDone(sourceJobId, "/aurral/current-song.flac", "Current Album");
 
   assert.equal(
     tracker.enqueueManualReplacementSelection(sourceJobId, {
@@ -240,7 +240,7 @@ test("failed manual replacement handoff leaves the current track intact", () => 
   const sourceJob = tracker.getJob(sourceJobId);
   assert.ok(sourceJob != null);
   assert.equal(sourceJob.status, "done");
-  assert.equal(sourceJob.finalPath, "C:/aurral/current-song.flac");
+  assert.equal(sourceJob.finalPath, "/aurral/current-song.flac");
   assert.equal(tracker.findActiveUpgradeJob(sourceJob), null);
 });
 
@@ -509,4 +509,78 @@ test("manual Soulseek search retains ownership after an uncertain creation respo
     dbOps.updateSettings(settings);
     await mock.close();
   }
+});
+
+test("manual deemix search falls back to artist aliases and title-only queries when mixed-script search is empty (#2426)", async (t) => {
+  const { deemixSource } = await import("../../backend/services/deemixSource.ts");
+  const { getDownloadClient } =
+    await import("../../backend/services/download/downloadClientSettings.ts");
+  const deemix = getDownloadClient("deemix");
+  const queries: string[] = [];
+  vi.spyOn(deemix, "search").mockImplementation(async (query: string) => {
+    queries.push(query);
+    if (query === "Grazhdanskaya Oborona Дембельская Лунный переворот") {
+      return [
+        {
+          id: "dz-cover",
+          title: "Дембельская (Acoustic Cover)",
+          artist: "Random Cover Band",
+          album: "Tribute Covers",
+          albumId: "dz-alb-cover",
+          albumUrl: "https://www.deezer.com/album/cover",
+          durationSec: 220,
+          url: "https://www.deezer.com/track/cover",
+          readable: true,
+        },
+      ];
+    }
+    if (query === 'artist:"Grazhdanskaya Oborona" track:"Дембельская"') {
+      throw new Error("deemix search timeout");
+    }
+    if (query === 'artist:"Гражданская Оборона" track:"Дембельская"') {
+      return [
+        {
+          id: "dz-1",
+          title: "Дембельская",
+          artist: "Гражданская Оборона",
+          album: "Лунный переворот",
+          albumId: "dz-alb-1",
+          albumUrl: "https://www.deezer.com/album/1",
+          durationSec: 185,
+          url: "https://www.deezer.com/track/1",
+          readable: true,
+        },
+      ];
+    }
+    return [];
+  });
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+
+  const results = await deemixSource.tracks.manualSearch({
+    artistName: "Grazhdanskaya Oborona",
+    artistAliases: ["Гражданская Оборона"],
+    trackName: "Дембельская",
+    albumName: "Лунный переворот",
+    artistMbid: null,
+    albumMbid: null,
+    releaseMbid: null,
+    trackMbid: null,
+    recordingMbidAliases: [],
+    releaseYear: "2005",
+    durationMs: 185000,
+    trackNumber: null,
+    discNumber: null,
+    albumTrackCount: null,
+    albumTrackTitles: [],
+    manualReplacementSearch: false,
+    upgradeForJobId: null,
+  });
+
+  assert.deepEqual(
+    results.map((entry) => entry.id),
+    ["dz-cover", "dz-1"],
+  );
+  assert.ok(queries.includes('artist:"Гражданская Оборона" track:"Дембельская"'));
 });

@@ -8,6 +8,7 @@ import type { AppSettings, StoredIntegrations } from "../db/helpers/settings.ts"
 import { DATE_TIME_FORMATS, defaultData } from "../config/constants.ts";
 import { reconcileLocalNetworkBypassSetting } from "./auth.ts";
 import { validateExternalUrl } from "./urlValidator.ts";
+import { hasUsableSignInMethod } from "./authMethods.ts";
 import { websocketService } from "./websocketService.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
 import { resolveYtdlpStagingRoot, validateDownloadFolderPath } from "./downloadFolderConfig.ts";
@@ -72,9 +73,6 @@ const optionalPriority = (value: unknown) => {
 
 export function readAppSettings() {
   const settings = dbOps.getSettings();
-  if (settings?.integrations?.musicbrainz) {
-    delete settings.integrations.musicbrainz;
-  }
   settings.integrations.metadata = {
     baseUrl: String(settings.integrations.metadata?.baseUrl || "")
       .trim()
@@ -86,11 +84,13 @@ export function readAppSettings() {
       enabled: settings?.security?.localNetworkBypass?.enabled === true,
     },
   };
+  const { password: _slskdPassword, ...publicSlskd } = settings.integrations?.slskd || {};
   return {
     ...settings,
     downloadFolderPath: settings.downloadFolderPath || resolveDownloadRoot(),
     integrations: {
       ...(settings.integrations || {}),
+      ...(settings.integrations?.slskd && { slskd: publicSlskd }),
       news: getNewsSettings(),
       ytdlp: {
         ...(settings.integrations?.ytdlp || {}),
@@ -200,8 +200,9 @@ function normalizeIntegrationPatch(
 
   const slskd = asObject(integrations.slskd);
   if (slskd) {
+    const existingSlskd = currentSettings.integrations?.slskd || {};
     const nextSlskd = {
-      ...(currentSettings.integrations?.slskd || {}),
+      ...existingSlskd,
       ...slskd,
     };
     const trimmedUrl = String(nextSlskd.url || "").trim();
@@ -216,6 +217,12 @@ function normalizeIntegrationPatch(
     nextSlskd.enabled = nextSlskd.enabled === true;
     nextSlskd.priority = clampedInteger(nextSlskd.priority, 1, 1000, 10);
     nextSlskd.albumPriority = optionalPriority(nextSlskd.albumPriority);
+    if (slskd.password === undefined && existingSlskd.password !== undefined) {
+      nextSlskd.password = existingSlskd.password;
+    }
+    if (nextSlskd.mode !== "managed" && nextSlskd.mode !== "external") {
+      Reflect.deleteProperty(nextSlskd, "mode");
+    }
     integrations.slskd = nextSlskd;
   }
 
@@ -340,7 +347,10 @@ function normalizeIntegrationPatch(
 
 export async function saveAppSettings(
   input: v.InferOutput<typeof appSettingsPatch>,
-  { deferTransportChange = false } = {},
+  {
+    deferTransportChange = false,
+    actingUserId,
+  }: { deferTransportChange?: boolean; actingUserId?: number } = {},
 ) {
   const {
     qualityProfile,
@@ -444,20 +454,39 @@ export async function saveAppSettings(
         : currentSettings.security || defaultData.settings.security,
   };
 
-  if (updatedSettings?.integrations?.musicbrainz) {
-    delete updatedSettings.integrations.musicbrainz;
+  const accountsBefore = currentSettings.security?.aurralAccounts !== false;
+  const accountsAfter = updatedSettings.security?.aurralAccounts !== false;
+  if (
+    accountsBefore &&
+    !accountsAfter &&
+    actingUserId &&
+    actingUserId > 0 &&
+    hasUsableSignInMethod(actingUserId) &&
+    !hasUsableSignInMethod(actingUserId, { excludeHubSignIn: true })
+  ) {
+    return {
+      error: "Set a local password in Profile before turning off aurral.org accounts.",
+    };
   }
 
   dbOps.updateSettings(updatedSettings);
-  const accountsBefore = currentSettings.security?.aurralAccounts !== false;
-  const accountsAfter = updatedSettings.security?.aurralAccounts !== false;
   if (accountsBefore !== accountsAfter) {
     const { syncConnect } = await import("./connect/connectClient.ts");
     const synced = syncConnect({ deferTransportChange });
     if (!accountsAfter) await synced;
   }
   downloadClientRegistry.updateConfig(updatedSettings.integrations);
-  if (path.resolve(resolveDownloadRoot()) !== libraryFolder) scheduleLibraryScan();
+  const folderChanged = path.resolve(resolveDownloadRoot()) !== libraryFolder;
+  if (folderChanged) scheduleLibraryScan();
+  if (integrations?.slskd !== undefined || folderChanged) {
+    void import("./managedSlskd.ts")
+      .then(({ syncManagedSlskd }) => syncManagedSlskd())
+      .catch((error) => {
+        logger.warn("slskd", "Failed to sync managed slskd:", {
+          message: asAppError(error)?.message,
+        });
+      });
+  }
   try {
     const { refreshLibraryFileWatcher } = await import("./libraryFileWatcher.ts");
     await refreshLibraryFileWatcher();
@@ -479,6 +508,10 @@ export async function saveAppSettings(
   const reconciled = reconcileLocalNetworkBypassSetting().settings;
   if (localBypassWasEnabled && reconciled?.security?.localNetworkBypass?.enabled !== true) {
     websocketService.reconcileAuthState();
+  }
+  if (reconciled?.integrations?.slskd) {
+    const { password: _slskdPassword, ...publicSlskd } = reconciled.integrations.slskd;
+    reconciled.integrations = { ...reconciled.integrations, slskd: publicSlskd };
   }
   return { settings: reconciled };
 }

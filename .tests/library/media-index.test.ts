@@ -24,6 +24,7 @@ import {
   linkLibraryAlbumTrack,
   reconcileLibraryAlbums,
   removeLibraryTrackIfNoAvailableMedia,
+  storeLibraryAlbumTrackList,
   upsertLibraryAlbum,
   upsertLibraryArtist,
   upsertLibraryMediaFile,
@@ -39,12 +40,16 @@ import {
 } from "../../backend/services/libraryFileScanner.ts";
 import { scanConfiguredLibrary } from "../../backend/services/libraryIndexService.ts";
 import { classifyLibraryFileQuality } from "../../backend/services/qualityProfile.ts";
+import { writeAudioCover } from "../../backend/services/audioTags.ts";
 import { getQualityState } from "../../backend/services/qualityProfileModel.ts";
 import { libraryManager } from "../../backend/services/libraryManager.ts";
 import { downloadTracker } from "../../backend/services/downloadJobs/downloadTracker.ts";
 import { setLibraryManagement } from "../../backend/services/libraryManagementStore.ts";
 import { dbOps } from "../../backend/db/helpers/index.ts";
-import { clearMetadataProviderCaches } from "../../backend/services/providers/metadataProvider.ts";
+import {
+  clearMetadataProviderCaches,
+  getMetadataBaseUrl,
+} from "../../backend/services/providers/metadataProvider.ts";
 import { createMockHttpServer } from "../helpers/backendTestHarness.ts";
 import { writeFlacFixture as makeTrack } from "../helpers/flacFixture.ts";
 
@@ -195,7 +200,13 @@ test("root scans ignore empty root values instead of scanning the process direct
       syncSearch: false,
     });
 
-    assert.deepEqual(result, { filesSeen: 0, filesIndexed: 0, filesFailed: 0, changed: false });
+    assert.deepEqual(result, {
+      filesSeen: 0,
+      filesIndexed: 0,
+      filesFailed: 0,
+      rootsMissed: 0,
+      changed: false,
+    });
     assert.equal(
       requireValue(
         db
@@ -529,7 +540,7 @@ test("scanMusicRoot stores the duration of an Ogg file longer than music-metadat
   }
 });
 
-test("scanMusicRoot indexes a WMA file as playable and below the quality cutoff", async () => {
+test("scanMusicRoot indexes a WMA file as playable and below the quality cutoff, without its cover", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "aurral-library-wma-"));
   const source = `test-wma-${process.pid}`;
   const filePath = path.join(root, "Aurral Fixture/Playback Roadmap/01 First Step.wma");
@@ -540,6 +551,7 @@ test("scanMusicRoot indexes a WMA file as playable and below the quality cutoff"
       ...["-f", "lavfi", "-i", "sine=frequency=440:duration=2"],
       ...["-c:a", "wmav2", "-b:a", "192k", filePath],
     ]);
+    await writeAudioCover(filePath, new Uint8Array(4096).fill(7), "image/jpeg");
 
     await scanMusicRoot({ rootPath: root, source });
 
@@ -549,6 +561,22 @@ test("scanMusicRoot indexes a WMA file as playable and below the quality cutoff"
       getQualityState(classifyLibraryFileQuality(file), { cutoff: "mp3-128" }),
       "below-floor",
     );
+    const stored = db
+      .prepare<[string], { track: string | null; album: string | null; artist: string | null }>(
+        `SELECT json_type(track.metadata_json, '$.tags.picture') IS NOT NULL
+             OR json_type(track.metadata_json, '$.tags') IS NULL AS track,
+           json_type(album.metadata_json, '$.tags.picture') IS NOT NULL
+             OR json_type(album.metadata_json, '$.tags') IS NULL AS album,
+           json_type(artist.metadata_json, '$.tags.picture') IS NOT NULL
+             OR json_type(artist.metadata_json, '$.tags') IS NULL AS artist
+         FROM library_media_files AS media
+         JOIN library_tracks AS track ON track.id = media.track_id
+         JOIN library_albums AS album ON album.id = media.album_id
+         JOIN library_artists AS artist ON artist.id = album.artist_id
+         WHERE media.path = ?`,
+      )
+      .get(filePath);
+    assert.deepEqual(stored, { track: 0, album: 0, artist: 0 });
   } finally {
     deleteIndexedFile(source, filePath);
     await rm(root, { recursive: true, force: true });
@@ -1415,6 +1443,7 @@ test("an edition someone chooses stays the album's through rescans, and choosing
     assert.deepEqual(await libraryManager.setAlbumEdition(String(albumId), release(192)), {
       success: true,
       releaseMbid: release(192),
+      retag: { updated: 4, unchanged: [], failed: [] },
     });
     const chosen = [...have, ["Extra", "missing"]];
     assert.deepEqual(albumListing(`${title} (Deluxe)`), chosen);
@@ -1429,6 +1458,138 @@ test("an edition someone chooses stays the album's through rescans, and choosing
       (await libraryManager.setAlbumEdition(String(albumId), release(199))).statusCode,
       422,
     );
+  });
+});
+
+test("switching an album's edition updates shared track titles and order", async (t: import("vite-plus/test").TestContext) => {
+  const root = await mkdtemp(path.join(tmpdir(), "aurral-switch-edition-tracks-"));
+  const artist = `Switch Edition ${process.pid}`;
+  const title = `Switch ${process.pid}`;
+  const rec1 = uuid("c1c1c1c1", 1);
+  const rec2 = uuid("c1c1c1c1", 2);
+  const rec3 = uuid("c1c1c1c1", 3);
+  const release = (index: number) => uuid("bbbbbbbb", index);
+  const album = listedAlbum(
+    artist,
+    uuid("dddddddd", 20),
+    title,
+    200,
+    ["One", "Two", "Three"],
+    [
+      {
+        id: release(200),
+        titles: ["One", "Two", "Three"],
+        recordings: { One: rec1, Two: rec2, Three: rec3 },
+      },
+      {
+        id: release(202),
+        titles: ["One", "Two", "Three"],
+        recordings: { One: rec1, Two: rec2, Three: rec3 },
+      },
+      {
+        id: release(201),
+        title: `${title} (Alternate)`,
+        titles: ["Two (Repented)", "One (Repented)", "For Stevie"],
+        recordings: { "Two (Repented)": rec2, "One (Repented)": rec1, "For Stevie": rec3 },
+      },
+    ],
+  );
+  t.onTestFinished(async () => {
+    removeArtistsNamed(artist);
+    await rm(root, { recursive: true, force: true });
+  });
+  const scan = () => scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+  await withReleaseGroups({ [album.releaseGroup]: album.group }, async () => {
+    await makeTrack(path.join(root, artist, title, "01 One.flac"), {
+      ARTIST: artist,
+      ALBUMARTIST: artist,
+      ALBUM: title,
+      TITLE: "One",
+      TRACKNUMBER: "1",
+      MUSICBRAINZ_ALBUMID: release(200),
+      MUSICBRAINZ_RELEASEGROUPID: album.releaseGroup,
+      MUSICBRAINZ_TRACKID: rec1,
+    });
+    await makeTrack(path.join(root, artist, title, "02 Two.flac"), {
+      ARTIST: artist,
+      ALBUMARTIST: artist,
+      ALBUM: title,
+      TITLE: "Two",
+      TRACKNUMBER: "2",
+      MUSICBRAINZ_ALBUMID: release(200),
+      MUSICBRAINZ_RELEASEGROUPID: album.releaseGroup,
+      MUSICBRAINZ_TRACKID: rec2,
+    });
+    await scan();
+    const albumId = requireValue(
+      db
+        .prepare<[string], { id: number }>("SELECT id FROM library_albums WHERE title = ?")
+        .get(title),
+    ).id;
+    assert.deepEqual(albumListing(title), [
+      ["One", "have"],
+      ["Two", "have"],
+      ["Three", "missing"],
+    ]);
+
+    assert.deepEqual(await libraryManager.setAlbumEdition(String(albumId), release(201)), {
+      success: true,
+      releaseMbid: release(201),
+      retag: { updated: 2, unchanged: [], failed: [] },
+    });
+    const switched = [
+      ["Two (Repented)", "have"],
+      ["One (Repented)", "have"],
+      ["For Stevie", "missing"],
+    ];
+    assert.deepEqual(albumListing(`${title} (Alternate)`), switched);
+    await scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false, force: true });
+    assert.deepEqual(albumListing(`${title} (Alternate)`), switched);
+
+    const remasteredRec = uuid("c1c1c1c1", 9);
+    const swapped = listedAlbum(
+      artist,
+      uuid("dddddddd", 20),
+      title,
+      200,
+      ["One", "Two", "Three"],
+      [
+        {
+          id: release(203),
+          title: `${title} (Remastered Order)`,
+          titles: ["One (Repented)", "Two (Repented)", "For Stevie"],
+          recordings: {
+            "One (Repented)": rec1,
+            "Two (Repented)": remasteredRec,
+            "For Stevie": rec3,
+          },
+        },
+      ],
+    );
+    await withReleaseGroups({ [album.releaseGroup]: swapped.group }, async () => {
+      assert.deepEqual(await libraryManager.setAlbumEdition(String(albumId), release(203)), {
+        success: true,
+        releaseMbid: release(203),
+        retag: { updated: 1, unchanged: ["Two (Repented)"], failed: [] },
+      });
+      const positions = db
+        .prepare<[number], { title: string; track_number: number }>(
+          `SELECT track.title, link.track_number
+           FROM library_album_tracks AS link
+           JOIN library_tracks AS track ON track.id = link.track_id
+           WHERE link.album_id = ?
+           ORDER BY link.disc_number, link.track_number`,
+        )
+        .all(albumId);
+      assert.deepEqual(
+        positions.map((entry) => [entry.track_number, entry.title]),
+        [
+          [1, "One (Repented)"],
+          [2, "Two (Repented)"],
+          [3, "For Stevie"],
+        ],
+      );
+    });
   });
 });
 
@@ -1978,6 +2139,663 @@ test("a second file of a song, tagged with a recording its album's release does 
     assert.deepEqual(albumListing(title).sort(), listed);
     assert.deepEqual(filesOf("3 A.M."), am.toSorted());
   });
+});
+
+test("library cleanup does not fold a tagged recording into a different guest performance or mismatched length (#2435)", async (t) => {
+  const artistName = `Guest Conflict ${process.pid}`;
+  const listedMbid = "5d518114-cceb-4acb-8980-1e849364a6ac";
+  const debbieMbid = "69b15f2e-c29a-4048-ba6a-b136fefc8b82";
+  const artist = upsertLibraryArtist({
+    identityKey: `name:artist:guest-conflict-${process.pid}`,
+    name: artistName,
+    syncSearch: false,
+  });
+  t.onTestFinished(() => {
+    removeArtistsNamed(artistName);
+  });
+  const album = upsertLibraryAlbum({
+    identityKey: `release-group:guest-conflict-${process.pid}`,
+    artistId: artist.id,
+    title: "Reasonable Woman",
+    metadata: {
+      trackList: {
+        release: "57fe4456-4c1d-45f6-8100-6ac722fc4129",
+        rule: 3,
+        recordings: [listedMbid],
+      },
+    },
+    syncSearch: false,
+  });
+  const biancaTrack = upsertLibraryTrack({
+    identityKey: `recording:${listedMbid}`,
+    mbid: listedMbid,
+    title: "Immortal Queen",
+    artistName: "Sia feat. Chaka Khan & Bianca Costa",
+    metadata: { durationMs: 201000 },
+    syncSearch: false,
+  });
+  const debbieTrack = upsertLibraryTrack({
+    identityKey: `recording:${debbieMbid}`,
+    mbid: debbieMbid,
+    title: "Immortal Queen",
+    artistName: "Sia feat. Chaka Khan & Debbie Harry",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: album.id,
+    trackId: biancaTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: album.id,
+    trackId: debbieTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const filePath = `/tmp/guest-conflict-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: debbieTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: filePath,
+    format: "flac",
+    durationMs: 214595,
+    available: true,
+  });
+
+  reconcileLibraryAlbums();
+
+  const file = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(filePath);
+  assert.equal(file?.track_id, debbieTrack.id);
+
+  const regularRgMbid = uuid("f0f0f0f0", 301);
+  const regularReleaseId = uuid("f0f0f0f0", 302);
+  const regularListedMbid = uuid("f0f0f0f0", 303);
+  const regularFileMbid = uuid("f0f0f0f0", 304);
+  const regularAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${regularRgMbid}`,
+    releaseGroupMbid: regularRgMbid,
+    artistId: artist.id,
+    title: "Reasonable Woman (Structured Credits)",
+    syncSearch: false,
+  });
+  const regularFileTrack = upsertLibraryTrack({
+    identityKey: `recording:${regularFileMbid}`,
+    mbid: regularFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia feat. Chaka Khan & Debbie Harry",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: regularAlbum.id,
+    trackId: regularFileTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const regularFilePath = `/tmp/guest-conflict-credits-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: regularFileTrack.id,
+    albumId: regularAlbum.id,
+    source: "aurral",
+    path: regularFilePath,
+    format: "flac",
+    durationMs: 201000,
+    available: true,
+  });
+
+  storeLibraryAlbumTrackList(regularAlbum.id, {
+    release: {
+      id: regularReleaseId,
+      title: "Reasonable Woman (Structured Credits)",
+      tracks: [
+        {
+          id: regularListedMbid,
+          recordingId: regularListedMbid,
+          oldRecordingIds: [],
+          title: "Immortal Queen",
+          mediumNumber: 1,
+          trackNumber: 1,
+          trackPosition: 1,
+          durationMs: 201000,
+          artistId: null,
+          credits: [
+            { name: "Sia", mbid: null, joinPhrase: " feat. " },
+            { name: "Chaka Khan", mbid: null, joinPhrase: " & " },
+            { name: "Bianca Costa", mbid: null, joinPhrase: "" },
+          ],
+        },
+      ],
+    },
+  });
+  reconcileLibraryAlbums();
+
+  const regularFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(regularFilePath);
+  assert.equal(regularFile?.track_id, regularFileTrack.id);
+
+  const cachedRgMbid = uuid("f0f0f0f0", 311);
+  const cachedReleaseId = uuid("f0f0f0f0", 312);
+  const cachedListedMbid = uuid("f0f0f0f0", 313);
+  const cachedFileMbid = uuid("f0f0f0f0", 314);
+  const cachedAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${cachedRgMbid}`,
+    releaseGroupMbid: cachedRgMbid,
+    artistId: artist.id,
+    title: "Reasonable Woman (Cached Duration)",
+    metadata: {
+      trackList: {
+        release: cachedReleaseId,
+        recordings: [cachedListedMbid],
+      },
+    },
+    syncSearch: false,
+  });
+  const legacyFilelessTrack = upsertLibraryTrack({
+    identityKey: `recording:${cachedListedMbid}`,
+    mbid: cachedListedMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  const longTaggedTrack = upsertLibraryTrack({
+    identityKey: `recording:${cachedFileMbid}`,
+    mbid: cachedFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: cachedAlbum.id,
+    trackId: legacyFilelessTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: cachedAlbum.id,
+    trackId: longTaggedTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const cachedFilePath = `/tmp/guest-conflict-cached-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: longTaggedTrack.id,
+    albumId: cachedAlbum.id,
+    source: "aurral",
+    path: cachedFilePath,
+    format: "flac",
+    durationMs: 240000,
+    available: true,
+  });
+  const cacheKey = `${getMetadataBaseUrl()}/v1/album/${cachedRgMbid}:{}`;
+  await dbOps.setMetadataResponseAsync(cacheKey, {
+    value: {
+      id: cachedRgMbid,
+      title: "Reasonable Woman (Cached Duration)",
+      artistId: uuid("f0f0f0f0", 310),
+      artists: [{ id: uuid("f0f0f0f0", 310), name: "Sia" }],
+      releases: [
+        {
+          id: cachedReleaseId,
+          title: "Reasonable Woman (Cached Duration)",
+          tracks: [
+            {
+              id: cachedListedMbid,
+              recordingId: cachedListedMbid,
+              title: "Immortal Queen",
+              mediumNumber: 1,
+              trackPosition: 1,
+              durationMs: 201000,
+            },
+          ],
+        },
+      ],
+    },
+    freshUntil: Date.now() + 60_000,
+    staleUntil: Date.now() + 600_000,
+  });
+  t.onTestFinished(() => {
+    dbOps.deleteMetadataResponse(cacheKey);
+    clearMetadataProviderCaches();
+  });
+
+  reconcileLibraryAlbums();
+
+  const cachedFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(cachedFilePath);
+  assert.equal(cachedFile?.track_id, longTaggedTrack.id);
+
+  const legacyRgMbid = uuid("f0f0f0f0", 321);
+  const legacyReleaseId = uuid("f0f0f0f0", 322);
+  const legacyListedMbid = uuid("f0f0f0f0", 323);
+  const legacyFileMbid = uuid("f0f0f0f0", 324);
+  const legacyAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${legacyRgMbid}`,
+    releaseGroupMbid: legacyRgMbid,
+    artistId: artist.id,
+    title: "Reasonable Woman (Legacy Uncached)",
+    metadata: {
+      trackList: {
+        release: legacyReleaseId,
+        rule: 2,
+        recordings: [legacyListedMbid],
+      },
+    },
+    syncSearch: false,
+  });
+  const uncachedLegacyTrack = upsertLibraryTrack({
+    identityKey: `recording:${legacyListedMbid}`,
+    mbid: legacyListedMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  const uncachedFileTrack = upsertLibraryTrack({
+    identityKey: `recording:${legacyFileMbid}`,
+    mbid: legacyFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: legacyAlbum.id,
+    trackId: uncachedLegacyTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: legacyAlbum.id,
+    trackId: uncachedFileTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const legacyFilePath = `/tmp/guest-conflict-legacy-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: uncachedFileTrack.id,
+    albumId: legacyAlbum.id,
+    source: "aurral",
+    path: legacyFilePath,
+    format: "flac",
+    durationMs: 240000,
+    available: true,
+  });
+
+  reconcileLibraryAlbums();
+
+  const legacyFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(legacyFilePath);
+  assert.equal(legacyFile?.track_id, uncachedFileTrack.id);
+
+  const crossScriptRgMbid = uuid("f0f0f0f0", 331);
+  const crossScriptReleaseId = uuid("f0f0f0f0", 332);
+  const crossScriptListedMbid = uuid("f0f0f0f0", 333);
+  const crossScriptFileMbid = uuid("f0f0f0f0", 334);
+  const crossScriptAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${crossScriptRgMbid}`,
+    releaseGroupMbid: crossScriptRgMbid,
+    artistId: artist.id,
+    title: "Reasonable Woman (Cross-Script Guest)",
+    syncSearch: false,
+  });
+  const crossScriptFileTrack = upsertLibraryTrack({
+    identityKey: `recording:${crossScriptFileMbid}`,
+    mbid: crossScriptFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia feat. Debbie Harry",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: crossScriptAlbum.id,
+    trackId: crossScriptFileTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const crossScriptFilePath = `/tmp/guest-conflict-script-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: crossScriptFileTrack.id,
+    albumId: crossScriptAlbum.id,
+    source: "aurral",
+    path: crossScriptFilePath,
+    format: "flac",
+    durationMs: 201000,
+    available: true,
+  });
+  storeLibraryAlbumTrackList(crossScriptAlbum.id, {
+    release: {
+      id: crossScriptReleaseId,
+      title: "Reasonable Woman (Cross-Script Guest)",
+      tracks: [
+        {
+          id: crossScriptListedMbid,
+          recordingId: crossScriptListedMbid,
+          oldRecordingIds: [],
+          title: "Immortal Queen",
+          mediumNumber: 1,
+          trackNumber: 1,
+          trackPosition: 1,
+          durationMs: 201000,
+          artistId: null,
+          credits: [
+            { name: "Sia", mbid: null, joinPhrase: " feat. " },
+            { name: "ゲスト", mbid: null, joinPhrase: "" },
+          ],
+        },
+      ],
+    },
+  });
+  reconcileLibraryAlbums();
+  const crossScriptFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(crossScriptFilePath);
+  assert.equal(crossScriptFile?.track_id, crossScriptFileTrack.id);
+
+  const hyphenListedMbid = uuid("f0f0f0f0", 341);
+  const hyphenFileMbid = uuid("f0f0f0f0", 342);
+  const hyphenAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${uuid("f0f0f0f0", 340)}`,
+    artistId: artist.id,
+    title: "Reasonable Woman (Hyphenated Guest)",
+    metadata: {
+      trackList: {
+        release: uuid("f0f0f0f0", 343),
+        rule: 3,
+        recordings: [hyphenListedMbid],
+      },
+    },
+    syncSearch: false,
+  });
+  const djMaxTrack = upsertLibraryTrack({
+    identityKey: `recording:${hyphenListedMbid}`,
+    mbid: hyphenListedMbid,
+    title: "Immortal Queen feat. DJ-Max",
+    artistName: "Sia",
+    metadata: { durationMs: 201000 },
+    syncSearch: false,
+  });
+  const djNovaTrack = upsertLibraryTrack({
+    identityKey: `recording:${hyphenFileMbid}`,
+    mbid: hyphenFileMbid,
+    title: "Immortal Queen feat. DJ-Nova",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: hyphenAlbum.id,
+    trackId: djMaxTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: hyphenAlbum.id,
+    trackId: djNovaTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const hyphenFilePath = `/tmp/guest-conflict-hyphen-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: djNovaTrack.id,
+    albumId: hyphenAlbum.id,
+    source: "aurral",
+    path: hyphenFilePath,
+    format: "flac",
+    durationMs: 201000,
+    available: true,
+  });
+  reconcileLibraryAlbums();
+  const hyphenFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(hyphenFilePath);
+  assert.equal(hyphenFile?.track_id, djNovaTrack.id);
+
+  const emptyCachedRgMbid = uuid("f0f0f0f0", 351);
+  const emptyCachedReleaseId = uuid("f0f0f0f0", 352);
+  const emptyCachedListedMbid = uuid("f0f0f0f0", 353);
+  const emptyCachedFileMbid = uuid("f0f0f0f0", 354);
+  const emptyCachedAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${emptyCachedRgMbid}`,
+    releaseGroupMbid: emptyCachedRgMbid,
+    artistId: artist.id,
+    title: "Reasonable Woman (Empty Cache Row)",
+    metadata: {
+      trackList: {
+        release: emptyCachedReleaseId,
+        rule: 2,
+        recordings: [emptyCachedListedMbid],
+      },
+    },
+    syncSearch: false,
+  });
+  const emptyCachedListedTrack = upsertLibraryTrack({
+    identityKey: `recording:${emptyCachedListedMbid}`,
+    mbid: emptyCachedListedMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  const emptyCachedFileTrack = upsertLibraryTrack({
+    identityKey: `recording:${emptyCachedFileMbid}`,
+    mbid: emptyCachedFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: emptyCachedAlbum.id,
+    trackId: emptyCachedListedTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: emptyCachedAlbum.id,
+    trackId: emptyCachedFileTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const emptyCachedFilePath = `/tmp/guest-conflict-empty-cache-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: emptyCachedFileTrack.id,
+    albumId: emptyCachedAlbum.id,
+    source: "aurral",
+    path: emptyCachedFilePath,
+    format: "flac",
+    durationMs: 240000,
+    available: true,
+  });
+  const emptyCacheKey = `${getMetadataBaseUrl()}/v1/album/${emptyCachedRgMbid}:{}`;
+  await dbOps.setMetadataResponseAsync(emptyCacheKey, {
+    value: {
+      id: emptyCachedRgMbid,
+      title: "Reasonable Woman (Empty Cache Row)",
+      artistId: uuid("f0f0f0f0", 350),
+      artists: [{ id: uuid("f0f0f0f0", 350), name: "Sia" }],
+      releases: [
+        {
+          id: emptyCachedReleaseId,
+          title: "Reasonable Woman (Empty Cache Row)",
+          tracks: [
+            {
+              id: emptyCachedListedMbid,
+              recordingId: emptyCachedListedMbid,
+              title: "Immortal Queen",
+              mediumNumber: 1,
+              trackPosition: 1,
+            },
+          ],
+        },
+      ],
+    },
+    freshUntil: Date.now() + 60_000,
+    staleUntil: Date.now() + 600_000,
+  });
+  t.onTestFinished(() => {
+    dbOps.deleteMetadataResponse(emptyCacheKey);
+    clearMetadataProviderCaches();
+  });
+  reconcileLibraryAlbums();
+  const emptyCachedFile = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(emptyCachedFilePath);
+  assert.equal(emptyCachedFile?.track_id, emptyCachedFileTrack.id);
+
+  storeLibraryAlbumTrackList(emptyCachedAlbum.id, {
+    release: {
+      id: emptyCachedReleaseId,
+      title: "Reasonable Woman (Empty Cache Row)",
+      tracks: [
+        {
+          id: emptyCachedListedMbid,
+          recordingId: emptyCachedListedMbid,
+          oldRecordingIds: [],
+          title: "Immortal Queen",
+          mediumNumber: 1,
+          trackNumber: 1,
+          trackPosition: 1,
+          durationMs: null,
+          artistId: null,
+        },
+      ],
+    },
+  });
+  reconcileLibraryAlbums();
+  const emptyCachedAfterRefresh = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(emptyCachedFilePath);
+  assert.equal(emptyCachedAfterRefresh?.track_id, emptyCachedFileTrack.id);
+  const refreshedTrackList = db
+    .prepare<[number], { recordings: string; rule: number | null }>(
+      `SELECT json_extract(metadata_json, '$.trackList.recordings') AS recordings,
+              json_extract(metadata_json, '$.trackList.rule') AS rule
+       FROM library_albums WHERE id = ?`,
+    )
+    .get(emptyCachedAlbum.id);
+  assert.deepEqual(JSON.parse(refreshedTrackList?.recordings ?? "[]"), [emptyCachedListedMbid]);
+  assert.equal(refreshedTrackList?.rule, 2);
+
+  db.prepare("UPDATE library_tracks SET metadata_json = ? WHERE id = ?").run(
+    JSON.stringify({ durationMs: 200000, credits: ["Sia", "Chaka Khan", "Bianca Costa"] }),
+    emptyCachedListedTrack.id,
+  );
+  storeLibraryAlbumTrackList(emptyCachedAlbum.id, {
+    release: {
+      id: emptyCachedReleaseId,
+      title: "Reasonable Woman (Empty Cache Row)",
+      tracks: [
+        {
+          id: emptyCachedListedMbid,
+          recordingId: emptyCachedListedMbid,
+          oldRecordingIds: [],
+          title: "Immortal Queen",
+          mediumNumber: 1,
+          trackNumber: 1,
+          trackPosition: 1,
+          durationMs: null,
+          artistId: null,
+        },
+      ],
+    },
+  });
+  reconcileLibraryAlbums();
+  const storedEvidenceAfterRefresh = db
+    .prepare<[string], { track_id: number }>(
+      "SELECT track_id FROM library_media_files WHERE path = ?",
+    )
+    .get(emptyCachedFilePath);
+  assert.equal(storedEvidenceAfterRefresh?.track_id, emptyCachedFileTrack.id);
+
+  const featuringListedMbid = uuid("f0f0f0f0", 361);
+  const featuringFileMbid = uuid("f0f0f0f0", 362);
+  const featuringAlbum = upsertLibraryAlbum({
+    identityKey: `release-group:${uuid("f0f0f0f0", 360)}`,
+    artistId: artist.id,
+    title: "Reasonable Woman (Featuring Word)",
+    syncSearch: false,
+  });
+  const featuringFileTrack = upsertLibraryTrack({
+    identityKey: `recording:${featuringFileMbid}`,
+    mbid: featuringFileMbid,
+    title: "Immortal Queen",
+    artistName: "Sia featuring Chaka Khan",
+    syncSearch: false,
+  });
+  linkLibraryAlbumTrack({
+    albumId: featuringAlbum.id,
+    trackId: featuringFileTrack.id,
+    discNumber: 1,
+    trackNumber: 1,
+    syncSearch: false,
+  });
+  const featuringFilePath = `/tmp/guest-featuring-${process.pid}/01 - Immortal Queen.flac`;
+  upsertLibraryMediaFile({
+    trackId: featuringFileTrack.id,
+    albumId: featuringAlbum.id,
+    source: "aurral",
+    path: featuringFilePath,
+    format: "flac",
+    durationMs: 201000,
+    available: true,
+  });
+  storeLibraryAlbumTrackList(featuringAlbum.id, {
+    release: {
+      id: uuid("f0f0f0f0", 363),
+      title: "Reasonable Woman (Featuring Word)",
+      tracks: [
+        {
+          id: featuringListedMbid,
+          recordingId: featuringListedMbid,
+          oldRecordingIds: [],
+          title: "Immortal Queen",
+          mediumNumber: 1,
+          trackNumber: 1,
+          trackPosition: 1,
+          durationMs: 201000,
+          artistId: null,
+          credits: [
+            { name: "Sia", mbid: null, joinPhrase: " feat. " },
+            { name: "Chaka Khan", mbid: null, joinPhrase: "" },
+          ],
+        },
+      ],
+    },
+  });
+  const featuringRecordings = db
+    .prepare<[number], { recordings: string }>(
+      "SELECT json_extract(metadata_json, '$.trackList.recordings') AS recordings FROM library_albums WHERE id = ?",
+    )
+    .get(featuringAlbum.id);
+  assert.deepEqual(JSON.parse(featuringRecordings?.recordings ?? "[]"), [featuringFileMbid]);
 });
 
 test("an album lists its release group only when the group holds one of its files, by recording and title when the group is another artist's", async (t: import("vite-plus/test").TestContext) => {

@@ -5,6 +5,7 @@ import { signedInAs } from "../helpers/honoApp.ts";
 import hub, { type Bindings } from "../../hub/src/index.ts";
 import * as v from "valibot";
 import { approveLink, unlinkForAccount } from "../../hub/src/links.ts";
+import { approveServerSignIn } from "../../hub/src/signIn.ts";
 import { topPlaysSchema } from "../../hub/src/listening.ts";
 import { localHub } from "../../hub/testing.ts";
 
@@ -26,6 +27,7 @@ const [
   friends,
   playEvents,
   inbox,
+  { app },
 ] = await setupIsolatedBackend(
   "server-link",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -39,6 +41,7 @@ const [
   () => import("../../backend/services/hubFriends.ts"),
   () => import("../../backend/services/playEventService.ts"),
   () => import("../../backend/services/inboxService.ts"),
+  () => import("../../backend/app.ts"),
 );
 afterAll(async () => {
   await local.dispose();
@@ -300,6 +303,7 @@ test("linked users add each other as friends, and a failing aurral.org changes n
     title: "Nude",
     artist: "Radiohead",
     album: "In Rainbows",
+    albumMbid: "6E335887-60BA-38F0-95AF-FAE7774336BF",
   });
   const miasFriends = await friends.friendLists(mia.id);
   const at = miasFriends.state === "linked" ? (miasFriends.friends[0]?.lastPlayed?.at ?? 0) : 0;
@@ -308,7 +312,8 @@ test("linked users add each other as friends, and a failing aurral.org changes n
     title: "Nude",
     artist: "Radiohead",
     album: "In Rainbows",
-    artworkUrl: "/api/hub-link/friends/art?artist=Radiohead&album=In+Rainbows",
+    artworkUrl:
+      "/api/hub-link/friends/art?artist=Radiohead&album=In+Rainbows&mbid=6E335887-60BA-38F0-95AF-FAE7774336BF&track=Nude",
   };
   assert.deepEqual(miasFriends, {
     state: "linked",
@@ -551,4 +556,353 @@ test("sharing sends now playing and top plays, Off clears aurral.org, and relink
   await friends.shareListening(lee.id, true);
   assert.ok((await listening())?.top_plays);
   await revoked(1);
+});
+
+test("direct hub sign-in enables on new links, preserves legacy opt-out, verifies the live link and browser cookie, and sets recent auth", async () => {
+  const { resetHubSignInStateForTests } = await import("../../backend/services/hubSignIn.ts");
+  const { createSession, getSessionByToken } =
+    await import("../../backend/config/session-helpers.ts");
+  resetHubSignInStateForTests();
+
+  const anonApp = signedInAs(undefined).route("/", api);
+  const bootstrapUnlinked = (await (await anonApp.request("/health/bootstrap")).json()) as {
+    hubSignInEnabled?: boolean;
+  };
+  assert.equal(bootstrapUnlinked.hubSignInEnabled, false);
+
+  const pending = await link.startHubLink(lee);
+  await approve(pending.state === "pending" ? pending.code : "", "account-signin", "lee_signin");
+  const linked = await link.hubLinkStatus(lee.id);
+  assert.equal(linked.state, "linked");
+  assert.equal("allowSignIn" in linked ? linked.allowSignIn : null, true);
+
+  const bootstrapAfterLink = (await (await anonApp.request("/health/bootstrap")).json()) as {
+    hubSignInEnabled?: boolean;
+  };
+  assert.equal(bootstrapAfterLink.hubSignInEnabled, true);
+
+  // Legacy links created before link=sign-in stay opt-in until explicitly enabled.
+  db.prepare<[number]>("UPDATE hub_links SET allow_sign_in = 0 WHERE user_id = ?").run(lee.id);
+  const bootstrapLegacyOff = (await (await anonApp.request("/health/bootstrap")).json()) as {
+    hubSignInEnabled?: boolean;
+  };
+  assert.equal(bootstrapLegacyOff.hubSignInEnabled, false);
+
+  const enabled = await link.setHubLinkSignIn(lee.id, true);
+  assert.equal(enabled.state, "linked");
+  assert.equal("allowSignIn" in enabled ? enabled.allowSignIn : null, true);
+
+  const bootstrapAfter = (await (await anonApp.request("/health/bootstrap")).json()) as {
+    hubSignInEnabled?: boolean;
+  };
+  assert.equal(bootstrapAfter.hubSignInEnabled, true);
+
+  const leeSession = createSession(lee.id, null, null);
+  const authedBootstrap = (await (
+    await anonApp.request("/health/bootstrap", {
+      headers: { authorization: `Bearer ${leeSession.token}` },
+    })
+  ).json()) as { hubSignInEnabled?: boolean };
+  assert.equal("hubSignInEnabled" in authedBootstrap, false);
+
+  const loginStart = await anonApp.request("http://192.168.1.50:3009/auth/hub/login", {
+    headers: { host: "192.168.1.50:3009" },
+  });
+  assert.equal(loginStart.status, 302);
+  const txCookieHeader = loginStart.headers.get("set-cookie") ?? "";
+  assert.match(txCookieHeader, /^aurral_hub_transaction=/);
+  assert.doesNotMatch(txCookieHeader, /;\s*Secure/i);
+  const txCookie = txCookieHeader.split(";")[0] ?? "";
+
+  const hubUrl = new URL(loginStart.headers.get("location") ?? "");
+  assert.equal(hubUrl.origin, HUB);
+  assert.equal(hubUrl.pathname, "/sign-in");
+  const requestId = hubUrl.searchParams.get("request") ?? "";
+  const state = hubUrl.searchParams.get("state") ?? "";
+
+  const approved = await approveServerSignIn(hubEnv.DB, {
+    requestId,
+    accountId: "account-signin",
+  });
+  assert.ok(approved);
+
+  const wrongBrowser = await anonApp.request(
+    `/auth/hub/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(state)}`,
+    { headers: { cookie: "aurral_hub_transaction=wrong" } },
+  );
+  assert.equal(wrongBrowser.status, 302);
+  assert.match(wrongBrowser.headers.get("location") ?? "", /#error=/);
+
+  const loginStart2 = await anonApp.request("http://192.168.1.50:3009/auth/hub/login", {
+    headers: { host: "192.168.1.50:3009" },
+  });
+  const txCookie2 = (loginStart2.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+  const hubUrl2 = new URL(loginStart2.headers.get("location") ?? "");
+  const approved2 = await approveServerSignIn(hubEnv.DB, {
+    requestId: hubUrl2.searchParams.get("request") ?? "",
+    accountId: "account-signin",
+  });
+  assert.ok(approved2);
+
+  const callbackRes = await anonApp.request(
+    `/auth/hub/callback?code=${encodeURIComponent(approved2.code)}&state=${encodeURIComponent(hubUrl2.searchParams.get("state") ?? "")}`,
+    { headers: { cookie: txCookie2 } },
+  );
+  assert.equal(callbackRes.status, 302);
+  const completeHash = new URL(callbackRes.headers.get("location") ?? "", "http://local").hash;
+  const localCode = new URLSearchParams(completeHash.slice(1)).get("code") ?? "";
+  assert.ok(localCode);
+
+  const crossSite = await anonApp.request("/auth/hub/exchange", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      cookie: txCookie2,
+      "sec-fetch-site": "cross-site",
+    },
+    body: JSON.stringify({ code: localCode }),
+  });
+  assert.equal(crossSite.status, 403);
+
+  const exchanged = await anonApp.request("/auth/hub/exchange", {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: txCookie2 },
+    body: JSON.stringify({ code: localCode }),
+  });
+  assert.equal(exchanged.status, 200);
+  const body = (await exchanged.json()) as { token: string; user: { id: number } };
+  assert.equal(body.user.id, lee.id);
+  const session = getSessionByToken(body.token);
+  assert.ok(session && session.reauthenticatedAt > 0);
+
+  const linkId = await hubEnv.DB.prepare(
+    "SELECT id FROM links WHERE account_id = 'account-signin'",
+  ).first<string>("id");
+  await unlinkForAccount(hubEnv.DB, "account-signin", linkId ?? "");
+
+  const loginStart3 = await anonApp.request("http://192.168.1.50:3009/auth/hub/login", {
+    headers: { host: "192.168.1.50:3009" },
+  });
+  const txCookie3 = (loginStart3.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+  const hubUrl3 = new URL(loginStart3.headers.get("location") ?? "");
+  const approved3 = await approveServerSignIn(hubEnv.DB, {
+    requestId: hubUrl3.searchParams.get("request") ?? "",
+    accountId: "account-signin",
+  });
+  assert.ok(approved3);
+  const revokedCallback = await anonApp.request(
+    `/auth/hub/callback?code=${encodeURIComponent(approved3.code)}&state=${encodeURIComponent(hubUrl3.searchParams.get("state") ?? "")}`,
+    { headers: { cookie: txCookie3 } },
+  );
+  assert.match(revokedCallback.headers.get("location") ?? "", /unlinked/i);
+  assert.equal((await link.hubLinkStatus(lee.id)).state, "broken");
+  assert.ok(txCookie.length > 0);
+});
+
+test("desktop hub sign-in requires loopback returnTo, verifies state and verifier without cookies, and checks the live link", async () => {
+  const { resetHubSignInStateForTests } = await import("../../backend/services/hubSignIn.ts");
+  const { getSessionByToken } = await import("../../backend/config/session-helpers.ts");
+  resetHubSignInStateForTests();
+
+  const postJson = (path: string, body: unknown) =>
+    app.request(
+      `/api${path}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "aurral://app" },
+        body: JSON.stringify(body),
+      },
+      { incoming: { headers: {}, socket: { remoteAddress: "127.0.0.1" } } },
+    );
+
+  const beforeOptIn = await postJson("/auth/hub/desktop/start", {
+    returnTo: "http://127.0.0.1:43210/api/auth/hub/callback",
+  });
+  assert.equal(beforeOptIn.status, 403);
+  assert.equal(beforeOptIn.headers.get("access-control-allow-origin"), "aurral://app");
+
+  const pending = await link.startHubLink(lee);
+  await approve(
+    pending.state === "pending" ? pending.code : "",
+    "account-desktop-signin",
+    "lee_desktop",
+  );
+  await link.hubLinkStatus(lee.id);
+
+  for (const invalidReturnTo of [
+    "https://evil.example/api/auth/hub/callback",
+    "http://localhost:43210/api/auth/hub/callback",
+    "http://127.0.0.1/api/auth/hub/callback",
+    "http://127.0.0.1:43210/connect/callback",
+    "http://127.0.0.1:43210/api/auth/hub/callback?foo=1",
+  ]) {
+    const rejected = await postJson("/auth/hub/desktop/start", { returnTo: invalidReturnTo });
+    assert.equal(rejected.status, 400, `expected 400 for ${invalidReturnTo}`);
+  }
+
+  const startRes = await postJson("/auth/hub/desktop/start", {
+    returnTo: "http://127.0.0.1:43210/api/auth/hub/callback",
+  });
+  assert.equal(startRes.status, 200);
+  const started = (await startRes.json()) as { authUrl: string; state: string; verifier: string };
+  const authUrl = new URL(started.authUrl);
+  assert.equal(authUrl.origin, HUB);
+  assert.equal(authUrl.pathname, "/sign-in");
+  assert.equal(authUrl.searchParams.get("state"), started.state);
+
+  const approved1 = await approveServerSignIn(hubEnv.DB, {
+    requestId: authUrl.searchParams.get("request") ?? "",
+    accountId: "account-desktop-signin",
+  });
+  assert.ok(approved1);
+
+  const badVerifier = await postJson("/auth/hub/desktop/complete", {
+    code: approved1.code,
+    state: started.state,
+    verifier: "wrong-verifier",
+  });
+  assert.equal(badVerifier.status, 400);
+
+  const replayedAfterBadVerifier = await postJson("/auth/hub/desktop/complete", {
+    code: approved1.code,
+    state: started.state,
+    verifier: started.verifier,
+  });
+  assert.equal(replayedAfterBadVerifier.status, 400);
+
+  const startRes2 = await postJson("/auth/hub/desktop/start", {
+    returnTo: "http://127.0.0.1:43210/api/auth/hub/callback",
+  });
+  assert.equal(startRes2.status, 200);
+  const started2 = (await startRes2.json()) as { authUrl: string; state: string; verifier: string };
+  const authUrl2 = new URL(started2.authUrl);
+  const approved2 = await approveServerSignIn(hubEnv.DB, {
+    requestId: authUrl2.searchParams.get("request") ?? "",
+    accountId: "account-desktop-signin",
+  });
+  assert.ok(approved2);
+
+  const completed = await postJson("/auth/hub/desktop/complete", {
+    code: approved2.code,
+    state: started2.state,
+    verifier: started2.verifier,
+  });
+  assert.equal(completed.status, 200);
+  const body = (await completed.json()) as {
+    token: string;
+    user: { id: number; username: string };
+  };
+  assert.equal(body.user.id, lee.id);
+  assert.equal(body.user.username, lee.username);
+  const session = getSessionByToken(body.token);
+  assert.ok(session && session.reauthenticatedAt > 0);
+
+  const linkId = await hubEnv.DB.prepare(
+    "SELECT id FROM links WHERE account_id = 'account-desktop-signin'",
+  ).first<string>("id");
+  await unlinkForAccount(hubEnv.DB, "account-desktop-signin", linkId ?? "");
+
+  const startRes3 = await postJson("/auth/hub/desktop/start", {
+    returnTo: "http://127.0.0.1:43210/api/auth/hub/callback",
+  });
+  assert.equal(startRes3.status, 200);
+  const started3 = (await startRes3.json()) as { authUrl: string; state: string; verifier: string };
+  const authUrl3 = new URL(started3.authUrl);
+  const approved3 = await approveServerSignIn(hubEnv.DB, {
+    requestId: authUrl3.searchParams.get("request") ?? "",
+    accountId: "account-desktop-signin",
+  });
+  assert.ok(approved3);
+
+  const revokedComplete = await postJson("/auth/hub/desktop/complete", {
+    code: approved3.code,
+    state: started3.state,
+    verifier: started3.verifier,
+  });
+  assert.equal(revokedComplete.status, 403);
+  assert.equal((await link.hubLinkStatus(lee.id)).state, "broken");
+});
+
+test("duplicate aurral.org links are rejected on the second local user", async () => {
+  const first = await link.startHubLink(lee);
+  await approve(first.state === "pending" ? first.code : "", "account-dup", "dup_handle");
+  assert.equal((await link.hubLinkStatus(lee.id)).state, "linked");
+
+  const second = await link.startHubLink(admin);
+  await approve(second.state === "pending" ? second.code : "", "account-dup", "dup_handle");
+  const status = await link.hubLinkStatus(admin.id);
+  assert.equal(status.state, "none");
+  assert.equal("error" in status ? status.error : null, "duplicate_account");
+  await revoked(1);
+});
+
+test("an Aurral-only user cannot unlink, disable sign-in, or turn off aurral.org accounts until setting a local password", async () => {
+  const { saveAppSettings } = await import("../../backend/services/appSettings.ts");
+  const cloudAdmin = userOps.createUser("cloud_admin", "randomhash", "admin", null, false);
+  assert.ok(cloudAdmin);
+
+  const pending = await link.startHubLink(cloudAdmin);
+  await approve(pending.state === "pending" ? pending.code : "", "account-cloud", "cloud_only");
+  await link.hubLinkStatus(cloudAdmin.id);
+  await link.setHubLinkSignIn(cloudAdmin.id, true);
+
+  const status = await link.hubLinkStatus(cloudAdmin.id);
+  assert.equal(status.state, "linked");
+  assert.equal("canRemoveSignIn" in status ? status.canRemoveSignIn : null, false);
+
+  assert.throws(() => link.forgetHubLink(cloudAdmin.id), /Set a local password/);
+  await assert.rejects(link.setHubLinkSignIn(cloudAdmin.id, false), /Set a local password/);
+  await assert.rejects(link.startHubLink(cloudAdmin), /Set a local password/);
+
+  const settingsRes = await saveAppSettings(
+    { security: { aurralAccounts: false } },
+    { actingUserId: cloudAdmin.id },
+  );
+  assert.ok("error" in settingsRes);
+
+  userOps.updateUser(cloudAdmin.id, { hasLocalPassword: true });
+  const unlocked = await link.hubLinkStatus(cloudAdmin.id);
+  assert.equal("canRemoveSignIn" in unlocked ? unlocked.canRemoveSignIn : null, true);
+
+  const turnedOff = await link.setHubLinkSignIn(cloudAdmin.id, false);
+  assert.equal("allowSignIn" in turnedOff ? turnedOff.allowSignIn : null, false);
+  link.forgetHubLink(cloudAdmin.id);
+  userOps.deleteUser(cloudAdmin.id);
+});
+
+test("POST /api/hub-link requires recent authentication before starting a sign-in link", async () => {
+  const { createSession } = await import("../../backend/config/session-helpers.ts");
+  const { hashPassword } = await import("../../backend/services/passwordHash.ts");
+  const bypassUser = userOps.createUser("lan_admin", hashPassword("secret-pass-123"), "admin");
+  assert.ok(bypassUser);
+  const stale = createSession(lee.id, null, null, { reauthenticated: false });
+  const authed = signedInAs(userOps.getUserById(lee.id) || undefined).route("/", api);
+
+  const staleRes = await authed.request("/hub-link", {
+    method: "POST",
+    headers: { authorization: `Bearer ${stale.token}` },
+  });
+  assert.equal(staleRes.status, 401);
+  assert.equal(((await staleRes.json()) as { error?: string }).error, "reauth_required");
+
+  const bypassApp = signedInAs(userOps.getUserById(bypassUser.id) || undefined).route("/", api);
+  const bypassNoToken = await bypassApp.request("/hub-link", { method: "POST" });
+  assert.equal(bypassNoToken.status, 401);
+
+  const reauthRes = await bypassApp.request("/auth/reauth", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ currentPassword: "secret-pass-123" }),
+  });
+  assert.equal(reauthRes.status, 200);
+  const { token: mintedToken } = (await reauthRes.json()) as { token?: string };
+  assert.ok(mintedToken);
+
+  const freshRes = await bypassApp.request("/hub-link", {
+    method: "POST",
+    headers: { authorization: `Bearer ${mintedToken}` },
+  });
+  assert.equal(freshRes.status, 200);
+  assert.equal(((await freshRes.json()) as { state?: string }).state, "pending");
+  userOps.deleteUser(bypassUser.id);
 });

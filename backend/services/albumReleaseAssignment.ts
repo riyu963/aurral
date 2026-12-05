@@ -1,11 +1,12 @@
 import path from "node:path";
 import fs from "node:fs/promises";
-import { parseFile } from "music-metadata";
+import { parseFile } from "./musicMetadata.ts";
 import { checkAudioIntegrity } from "./audioIntegrity.ts";
 import {
   downloadedFileEvidence,
   validateDownloadedTrackFile,
 } from "./trackMatching/postDownloadValidator.ts";
+import { resolveListingFileIsrcs } from "./trackMatching/isrcRecording.ts";
 import { mapRequest, trackRequestFor, type ReleaseManifest } from "./releaseManifest.ts";
 import { judgeRelease } from "./trackMatching/releaseJudge.ts";
 
@@ -51,10 +52,38 @@ export async function assignDownloadedAlbumFiles({
     rejected: jobs.map((job) => ({ jobId: job.id, reason, filePath: null })),
     unreadableCount,
   });
-  const verdict = judgeRelease(manifest, { files: readable.map((entry) => entry.evidence) });
-  if (!verified && unreadableCount) return failedRelease("The album contains unreadable audio");
-  if (!verified && verdict.kind !== "exact") return failedRelease(verdict.reason);
+  const files = await resolveListingFileIsrcs(
+    readable.map((entry) => entry.evidence),
+    manifest,
+  );
+  const verdict = judgeRelease(manifest, { files });
   const { wanted } = mapRequest(manifest, jobs);
+  const allWantedMatched =
+    wanted.size > 0 &&
+    [...wanted.keys()].every((trackIndex) => verdict.fileForTrack[trackIndex] != null);
+  const albumConfirmed =
+    verdict.assignment.pairs.length >= Math.min(2, manifest.tracks.length) ||
+    [...wanted.keys()].every((trackIndex) => {
+      const fileIndex = verdict.fileForTrack[trackIndex];
+      const file = fileIndex != null ? files[fileIndex] : null;
+      const track = manifest.tracks[trackIndex];
+      const expectedIds = new Set(
+        [track?.recordingMbid, ...(track?.recordingMbidAliases ?? [])].filter(Boolean),
+      );
+      if (expectedIds.size === 0) return false;
+      return Boolean(
+        (file?.recordingMbid && expectedIds.has(file.recordingMbid)) ||
+        (file?.isrcRecordingMbid && expectedIds.has(file.isrcRecordingMbid)),
+      );
+    });
+  if (!verified && unreadableCount) return failedRelease("The album contains unreadable audio");
+  if (
+    !verified &&
+    verdict.kind !== "exact" &&
+    !(verdict.reason === "missing-tracks" && allWantedMatched && albumConfirmed)
+  ) {
+    return failedRelease(verdict.reason);
+  }
   const accepted = [];
   const rejected = [];
   for (const pair of verdict.assignment.pairs) {
@@ -77,6 +106,7 @@ export async function assignDownloadedAlbumFiles({
         strict: true,
         release: manifest,
         albumImport: true,
+        isrcRecordingMbid: files[pair.fileIndex]?.isrcRecordingMbid ?? null,
       },
     });
     if (validation.valid) {

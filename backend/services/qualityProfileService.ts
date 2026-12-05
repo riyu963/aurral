@@ -1,11 +1,15 @@
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import path from "path";
-import { parseFile } from "music-metadata";
+import { parseFile } from "./musicMetadata.ts";
 import { db } from "../config/db-sqlite.ts";
 import type { LibraryMediaFilesRow } from "../db/rows.ts";
 import { indexUnmonitoredJobs } from "./unmonitoredJobs.ts";
 import { getEnabledDownloadSources, upgradeSourceIds } from "./downloadSourceService.ts";
-import { downloadTracker } from "./downloadJobs/downloadTracker.ts";
+import {
+  downloadTracker,
+  type DownloadJob,
+  type DownloadJobState,
+} from "./downloadJobs/downloadTracker.ts";
 import { isPlaylistOwnerActive } from "./downloadJobs/playlistOwnerStatus.ts";
 import { isPipelinePayloadActive } from "./downloadJobs/downloadCancellation.ts";
 import {
@@ -44,7 +48,9 @@ async function readQuality(filePath: string) {
   return classifyAudioQuality(parsed, filePath);
 }
 
-export async function classifyQualityJob(job: QualityJob | null | undefined) {
+export async function classifyQualityJob(
+  job: (DownloadJobState & Pick<DownloadJob, "upgradeForJobId">) | null | undefined,
+) {
   if (job?.status !== "done" || job.upgradeForJobId) {
     return null;
   }
@@ -62,19 +68,17 @@ export async function classifyQualityJob(job: QualityJob | null | undefined) {
     };
   }
   const checkedAt = Date.now();
-  for (const linked of downloadTracker.getDoneByFinalPath(filePath)) {
-    downloadTracker.updateQuality(linked.id, { ...quality, checkedAt });
-  }
+  downloadTracker.updateQualityByPath(filePath, { ...quality, checkedAt });
   return quality;
 }
+
+const listCompletedTracks = () =>
+  downloadTracker.getDoneSummaries().filter((job) => !job.upgradeForJobId);
 
 export async function reclassifyQualityJobs({ enqueue = false }: { enqueue?: boolean } = {}) {
   const seen = new Set();
   let classified = 0;
-  for (const job of downloadTracker.getAll()) {
-    if (job?.status !== "done" || job.upgradeForJobId) {
-      continue;
-    }
+  for (const job of listCompletedTracks()) {
     const filePath = path.resolve(job.finalPath);
     if (seen.has(filePath)) continue;
     seen.add(filePath);
@@ -92,7 +96,7 @@ function hasUpgradeSource() {
 
 function upgradeBlocker(
   job: QualityJob | null | undefined,
-  isUnmonitored = indexUnmonitoredJobs(),
+  isUnmonitored = indexUnmonitoredJobs(job ? [job] : []),
 ) {
   if (!job?.id || job.status !== "done" || !isAurralOwnedPath(job.finalPath)) return "ineligible";
   if (getQualityState({ tier: job.qualityTier }, getQualityProfile()) === "preferred")
@@ -109,7 +113,7 @@ function upgradeBlocker(
 // Returns what adding the upgrade of a done track needs, or why it has none.
 async function prepareQualityUpgrade(
   job: QualityJob | null | undefined,
-  isUnmonitored = indexUnmonitoredJobs(),
+  isUnmonitored = indexUnmonitoredJobs(job ? [job] : []),
 ) {
   if (!job?.id || job.status !== "done" || !isAurralOwnedPath(job.finalPath)) {
     return { status: "ineligible" };
@@ -126,9 +130,10 @@ async function addUpgradesAtOnce(
   { aheadOfWaiting = false }: { aheadOfWaiting?: boolean } = {},
 ) {
   const queuedIds: string[] = [];
-  const isUnmonitored = indexUnmonitoredJobs();
-  const statuses = prepared.map(({ sourceJobId }) => {
-    const source = downloadTracker.getJob(sourceJobId);
+  const sources = prepared.map(({ sourceJobId }) => downloadTracker.getJob(sourceJobId));
+  const isUnmonitored = indexUnmonitoredJobs(sources);
+  const statuses = prepared.map(({ sourceJobId }, index) => {
+    const source = sources[index];
     const blocker = upgradeBlocker(source, isUnmonitored);
     if (blocker) return blocker;
     const upgradeJobId = downloadTracker.addUpgradeJob(source);
@@ -154,12 +159,7 @@ export async function queueQualityUpgrade(job: QualityJob | null | undefined) {
 // Monitored Library tracks whose file Aurral did not download have no job
 // yet. Each one below the cutoff gets the Library job an upgrade replaces.
 function listLibraryUpgradeCandidates(profile: QualityProfile) {
-  const jobPaths = new Set(
-    downloadTracker
-      .getAll()
-      .filter((job: QualityJob) => job.status === "done" && !job.upgradeForJobId)
-      .map((job: QualityJob) => path.resolve(job.finalPath!)),
-  );
+  const jobPaths = new Set(listCompletedTracks().map((job) => path.resolve(job.finalPath)));
   const candidates = [];
   const readOnlyRoots = readOnlyFolderPaths();
   for (const file of db
@@ -207,19 +207,25 @@ async function listUpgradeCandidatesByAlbum({
     albums.set(albumKey, [...(albums.get(albumKey) || []), candidate]);
   const seen = new Set();
   const readOnlyRoots = readOnlyFolderPaths();
-  for (const job of downloadTracker.getAll()) {
-    if (job.status !== "done" || job.upgradeForJobId) continue;
+  const unclassifiedPaths = downloadTracker.getUnclassifiedDonePaths();
+  for (const job of listCompletedTracks()) {
     if (owners && !owners.has(job.playlistType)) continue;
     if (!isPlaylistOwnerActive(job.playlistId || job.playlistType)) continue;
     const filePath = path.resolve(job.finalPath);
     if (seen.has(filePath)) continue;
-    seen.add(filePath);
     if (!isAurralOwnedPath(filePath, readOnlyRoots) || isUnmonitored(job)) continue;
+    seen.add(filePath);
     collect(job.albumMbid || `job:${job.id}`, {
       owner: job.playlistType,
       add: async () => {
-        if (!job.qualityCheckedAt) await classifyQualityJob(job);
-        const current = downloadTracker.getJob(job.id);
+        let current = downloadTracker.getJob(job.id);
+        if (!current?.qualityCheckedAt || unclassifiedPaths.has(filePath)) {
+          if (!downloadTracker.syncQualityForPath(filePath)) {
+            await classifyQualityJob(job);
+          }
+          current = downloadTracker.getJob(job.id);
+          unclassifiedPaths.delete(filePath);
+        }
         if (getQualityState({ tier: current?.qualityTier }, profile) === "preferred") return {};
         if (!force && Number(current?.qualityUpgradeCheckedAt || 0) > dueBefore) return {};
         return prepareQualityUpgrade(current, isUnmonitored);

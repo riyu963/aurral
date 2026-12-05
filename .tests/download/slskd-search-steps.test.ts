@@ -165,6 +165,52 @@ test("a Soulseek search that slskd keeps queued past five minutes waits for it t
   assert.match(candidateFile(ran.candidates[0]), /Queued Album\\01 - Song\.flac$/);
 });
 
+test("a Soulseek search slskd never starts is deleted after fifteen minutes and the job says why", async (t) => {
+  const settings = dbOps.getSettings();
+  dbOps.updateSettings({
+    ...settings,
+    integrations: { ...settings.integrations, ytdlp: { enabled: false } },
+  });
+  t.onTestFinished(() => dbOps.updateSettings(settings));
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+  const { created } = mockSearch(t, []);
+  vi.spyOn(client, "getSearch").mockImplementation(async () => ({
+    state: "Queued",
+    responses: [],
+  }));
+  const deleted = vi.spyOn(client, "deleteSearch").mockImplementation(async () => true);
+  const jobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Stuck Band", trackName: "Song", albumName: "Stuck Album", durationMs: 200000 },
+    "library",
+  );
+
+  const started = await processPipelinePayload({ phase: "search", source: "slskd", jobId });
+  assert.ok(isStepFrom(started, "slskd"));
+  assert.ok(started.searchQueries!.length > 1);
+  const queuedAt = Date.now();
+  let next: Awaited<ReturnType<typeof processPipelinePayload>> = started;
+  let steps = 0;
+  while (isStepFrom(next, "slskd") && next.phase === "search" && steps < 1000) {
+    assert.ok(next.delaySeconds != null);
+    if (next.activeSearch?.queued) assert.equal(next.delaySeconds, 2);
+    if (next.activeSearch) assert.equal(next.activeSearch.id, "search-1");
+    vi.advanceTimersByTime(next.delaySeconds * 1000);
+    next = await processPipelinePayload(next);
+    steps += 1;
+  }
+  assert.equal(next, null);
+  assert.equal(
+    trackedJob(downloadTracker, jobId).error,
+    "Soulseek: slskd didn't start the search within 15 minutes",
+  );
+  const heldFor = Date.now() - queuedAt;
+  assert.ok(heldFor >= 15 * 60 * 1000, `gave up after ${heldFor}ms`);
+  assert.ok(heldFor < 16 * 60 * 1000, `held the search slot for ${heldFor}ms`);
+  assert.equal(created.mock.calls.length, 1);
+  assert.ok(deleted.mock.calls.some(([id]) => id === "search-1"));
+});
+
 test("a Soulseek search that starts running just before its monitor is rebuilt keeps its results", async (t) => {
   vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
   const responses = folderResponses("Late Band", "Late Album", ["Song"]);
@@ -303,7 +349,10 @@ test("a search step that stopped the downloads worker twice gives up on that sou
 
 test("a running search keeps going after a restart lost the queries before it", async (t) => {
   const responses = folderResponses("Kept Band", "Kept Album", ["Kept Song"]);
-  const { created } = mockSearch(t, [{ state: "Completed, Succeeded", fileCount: 3, responses }]);
+  const { created } = mockSearch(t, [
+    { state: "Completed, Succeeded", fileCount: 3, responses },
+    { state: "Completed, Succeeded", fileCount: 0, responses: [] },
+  ]);
   const jobId = createTrackedJob(
     downloadTracker,
     { artistName: "Kept Band", trackName: "Kept Song", durationMs: 200000 },
@@ -329,6 +378,34 @@ test("a running search keeps going after a restart lost the queries before it", 
   assert.equal(created.mock.calls.length, 0);
   assert.ok(next.candidates != null);
   assert.match(candidateFile(next.candidates[0]), /Kept Album\\01 - Kept Song\.flac$/);
+
+  // Results that expired from the cache, as when many tracks wait their turn,
+  // are not searched again, so every search reaches its last query.
+  const emptyJobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Kept Band", trackName: "Rare Song", durationMs: 200000 },
+    "library",
+  );
+  const onward = await processPipelinePayload({
+    phase: "search",
+    source: "slskd",
+    jobId: emptyJobId,
+    searchQueries: ["kept band rare song lost", "kept band rare song running", "rare song next"],
+    searchQueryIndex: 1,
+    searchIds: ["lost-search", "rare-running-search"],
+    activeSearch: {
+      id: "rare-running-search",
+      query: "kept band rare song running",
+      startedAt: Date.now(),
+    },
+  });
+
+  assert.ok(isStepFrom(onward, "slskd"));
+  assert.equal(onward.searchQueryIndex, 2);
+  assert.deepEqual(
+    created.mock.calls.map(([query]) => query),
+    ["rare song next"],
+  );
 });
 
 async function startSoulseek(t: import("vite-plus/test").TestContext) {
@@ -582,7 +659,7 @@ async function startUpgradeSearch(artistName: string) {
     jobId: upgradeId,
     upgradeForJobId: doneId,
   });
-  return { upgradeId, searching };
+  return { doneId, upgradeId, searching };
 }
 
 function trackedSlskdSearchIds() {
@@ -595,10 +672,10 @@ function trackedSlskdSearchIds() {
     .map((row) => row.work_id);
 }
 
-test("a restart that drops an upgrade deletes the upgrade's running search from slskd", async (t) => {
+test("a restart that drops an orphaned upgrade deletes the upgrade's running search from slskd", async (t) => {
   const soulseek = await startSoulseek(t);
   soulseek.loggedIn = true;
-  const { upgradeId, searching } = await startUpgradeSearch("Restart Band");
+  const { doneId, upgradeId, searching } = await startUpgradeSearch("Restart Band");
   assert.ok(isStepFrom(searching, "slskd"));
   const searchId = searching.activeSearch!.id;
   const trackedSearches = () =>
@@ -614,6 +691,7 @@ test("a restart that drops an upgrade deletes the upgrade's running search from 
   assert.equal(trackedSearches(), 1);
 
   downloadTracker.resetDownloadingToPending();
+  downloadTracker.removeJob(doneId);
   const restarted = new DownloadTracker();
   assert.equal(restarted.getJob(upgradeId), null);
 
@@ -626,7 +704,7 @@ test("a restart that drops an upgrade deletes the upgrade's running search from 
 test("after a restart Aurral resumes downloads first, then deletes only its slskd searches whose jobs no longer exist", async (t) => {
   const soulseek = await startSoulseek(t);
   soulseek.loggedIn = true;
-  const { searching: dropped } = await startUpgradeSearch("Orphan Band");
+  const { doneId: orphanSourceId, searching: dropped } = await startUpgradeSearch("Orphan Band");
   vi.advanceTimersByTime(5000);
   const liveId = createTrackedJob(
     downloadTracker,
@@ -643,6 +721,7 @@ test("after a restart Aurral resumes downloads first, then deletes only its slsk
   assert.equal(soulseek.searches.length, 2);
 
   downloadTracker.resetDownloadingToPending();
+  downloadTracker.removeJob(orphanSourceId);
   new DownloadTracker();
   const workerStarts = vi.spyOn(downloadWorker, "start").mockImplementation(async () => {});
   const heldDelete = new Promise<(status: number) => void>((resolve) => {
@@ -714,3 +793,115 @@ for (const phase of ["search", "download"]) {
     assert.equal(transferHistoryCount(), 0);
   });
 }
+
+test("Soulseek reports closest found length vs expected length when results are rejected only for duration (#2322)", async (t) => {
+  const settings = dbOps.getSettings();
+  dbOps.updateSettings({
+    ...settings,
+    integrations: {
+      slskd: { enabled: true, url: "http://127.0.0.1:9" },
+    },
+  });
+  t.onTestFinished(() => dbOps.updateSettings(settings));
+  const wrongLengthResponses = [
+    {
+      username: "peer-1",
+      hasFreeUploadSlot: true,
+      uploadSpeed: 500000,
+      files: [
+        {
+          filename: "Music\\David Guetta\\Switch\\01 - Switch.flac",
+          size: 30000000,
+          length: 189,
+        },
+        {
+          filename: "Music\\David Guetta\\Switch\\02 - Switch.flac",
+          size: 20000000,
+          length: 120,
+        },
+      ],
+    },
+  ];
+  vi.spyOn(client, "createSearch").mockImplementation(async (query, options) => {
+    const id = `len-${Math.random()}`;
+    options?.onSearchCreated?.(id);
+    return { id, searchText: query };
+  });
+  vi.spyOn(client, "getSearch").mockResolvedValue({
+    state: "Completed, Succeeded",
+    fileCount: 2,
+    responses: wrongLengthResponses,
+  });
+  vi.spyOn(client, "deleteSearch").mockResolvedValue(true);
+  vi.spyOn(client, "cleanupAfterRun").mockResolvedValue({
+    searchesRemoved: 0,
+    transfersRemoved: 0,
+    downloadsRemoved: false,
+    cleanedSearchIds: [],
+  });
+
+  const jobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "David Guetta",
+      trackName: "Switch",
+      albumName: "Switch",
+      durationMs: 240_000,
+    },
+    "library",
+  );
+  let step: PipelinePayload | null = { phase: "search", source: "slskd", jobId };
+  for (let count = 0; count < 20 && step; count++) {
+    step = await processPipelinePayload(step);
+  }
+  const job = trackedJob(downloadTracker, jobId);
+  assert.equal(job.status, "failed");
+  assert.match(String(job.error), /closest length 03:09, expected 04:00/);
+
+  const deniedJobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "David Guetta",
+      trackName: "Switch",
+      albumName: "Switch",
+      durationMs: 240_000,
+    },
+    "library",
+  );
+  downloadTracker.recordDeniedSource(
+    deniedJobId,
+    "slskd",
+    "peer-1\0music\\david guetta\\switch\\01 - switch.flac",
+  );
+  let deniedStep: PipelinePayload | null = { phase: "search", source: "slskd", jobId: deniedJobId };
+  for (let count = 0; count < 20 && deniedStep; count++) {
+    deniedStep = await processPipelinePayload(deniedStep);
+  }
+  const deniedJob = trackedJob(downloadTracker, deniedJobId);
+  assert.equal(deniedJob.status, "failed");
+  assert.match(String(deniedJob.error), /closest length 02:00, expected 04:00/);
+
+  const { evaluateTrackCandidates, formatNoSuitableResultsReason } =
+    await import("../../backend/services/trackMatching/index.ts");
+  const ytEval = await evaluateTrackCandidates({
+    source: "ytdlp",
+    context: {
+      artistName: "David Guetta",
+      trackName: "Switch",
+      albumName: "Switch",
+      durationMs: 240_000,
+    },
+    candidates: [
+      {
+        id: "yt-1",
+        title: "David Guetta - Switch (Official Audio)",
+        uploader: "David Guetta",
+        durationSec: 189,
+      },
+    ],
+  });
+  assert.equal(
+    formatNoSuitableResultsReason("No suitable search results", ytEval, 240_000),
+    "No suitable search results (closest length 03:09, expected 04:00)",
+  );
+});

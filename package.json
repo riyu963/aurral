@@ -15,7 +15,8 @@
   "type": "module",
   "scripts": {
     "build": "pnpm --filter aurral-frontend run build",
-    "start": "node --max-semi-space-size=4 --env-file=backend/.env backend/server.ts",
+    "build:backend": "node scripts/build-backend.mts",
+    "start": "node --max-semi-space-size=4 --optimize-for-size --env-file=backend/.env backend/server.ts",
     "check": "vp check && node frontend/scripts/lint-ui-css.mts && node scripts/db-types.mts --check && node scripts/lint-any.mts",
     "lint": "vp lint && node frontend/scripts/lint-ui-css.mts",
     "typecheck": "vp check --no-fmt --no-lint",
@@ -24,6 +25,7 @@
     "format": "vp fmt",
     "test": "vp test run --project unit",
     "test:integration": "vp test run --project integration",
+    "test:oracles": "vitest run --config vitest.oracle.config.ts",
     "perf": "node scripts/perf.mts",
     "perf:baseline": "node scripts/perf.mts baseline",
     "dev": "node scripts/dev.mts",
@@ -38,11 +40,9 @@
     "prepare": "vp config",
     "db:types": "node scripts/db-types.mts"
   },
-  "dependencies": {
-    "undici": "^8.13.0"
-  },
   "devDependencies": {
     "@hono/node-server": "^2.1.11",
+    "@tanstack/oracles": "^0.0.1",
     "@types/bcrypt": "^6.0.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.5",
@@ -54,6 +54,7 @@
     "ajv": "^8.20.0",
     "bcrypt": "^6.0.0",
     "better-sqlite3": "^13.2.0",
+    "fast-check": "^4.11.0",
     "hono": "^4.13.23",
     "libxml2-wasm": "^0.7.2",
     "music-metadata": "^13.0.1",
@@ -63,7 +64,8 @@
     "valibot": "^1.5.0",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
     "vite-plus": "1.8.0",
-    "ws": "^8.22.0"
+    "vitest": "^4.1.12",
+    "ws": "^8.23.0"
   },
   "engines": {
     "node": "26.13.x"

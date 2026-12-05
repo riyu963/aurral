@@ -1,20 +1,22 @@
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { CONNECT_SLUG_PATTERN } from "../../../../../lib/connectTokens.ts";
 import { ConfirmModal } from "../../../components/ConfirmModal";
 import { DotLoader } from "../../../components/DotLoader";
-import PillToggle from "../../../components/PillToggle";
 import { ExternalLink } from "../../../components/icons";
 import { useHubLink } from "../../../components/PlayerFriends";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../contexts/ToastContext";
 import { SettingsLink } from "../../../navigation/settingsRoute";
 import { queryKeys } from "../../../queryClient.ts";
+import { connectStatusQueryOptions } from "../../../queryOptions.ts";
 import { connectClient } from "../../../utils/api/clients/connect.ts";
 import { readApiError } from "../../../utils/api/errors.ts";
+import { onThisComputer } from "../../../utils/desktop.ts";
 import { HOSTED } from "../../../utils/server.ts";
-import { ConnectAddressRow } from "../components/ConnectAddressRow";
+import { AddressRow } from "../components/AddressRow";
+import { useMyIdentities } from "../components/ConnectedAccountsSection";
 import { HubLinkStartRow } from "../components/HubLinkGroup";
 import { SettingsCommitInput, SettingsInput } from "../components/SettingsField";
 import {
@@ -42,9 +44,6 @@ const SLUG_ERROR_CODES = new Set([
   "slug_taken",
 ]);
 
-const HUB_SIGN_IN_HELP =
-  "People here who link their aurral.org account can sign in on music.aurral.org without a password.";
-
 const normalizeSlugInput = (value: string) => value.trim().toLowerCase();
 
 const hostOfUrl = (url: string | null, slug: string | null, domain: string) => {
@@ -56,22 +55,7 @@ const hostOfUrl = (url: string | null, slug: string | null, domain: string) => {
   return slug ? `${slug}.${domain}` : domain;
 };
 
-export function useConnectNeedsAttention({ enabled = true }: { enabled?: boolean } = {}) {
-  const query = useQuery({
-    queryKey: queryKeys.connectStatus,
-    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
-    enabled,
-    staleTime: 60_000,
-  });
-  const data = query.data;
-  return Boolean(
-    data?.enabled &&
-    (!data.available ||
-      data.state === "subscription_required" ||
-      data.state === "replaced" ||
-      data.state === "error"),
-  );
-}
+export { useConnectNeedsAttention } from "../settingsIndicators";
 
 function connectErrorInfo(error: unknown) {
   const failure = readApiError(error);
@@ -112,12 +96,13 @@ function SetupIntro() {
   );
 }
 
-function useConnectAccount(userId: number | undefined) {
+function useConnectAccount(userId: number | undefined, polling = false) {
   return useQuery({
     queryKey: queryKeys.connectAccount(userId),
     queryFn: ({ signal }) => parseResponse(connectClient.account.$get({}, { init: { signal } })),
     enabled: userId != null,
     refetchOnWindowFocus: "always",
+    refetchInterval: polling ? 3000 : false,
   });
 }
 
@@ -134,30 +119,37 @@ function SetupConnect({
 }) {
   const formId = useId();
   const { showSuccess } = useToast();
-  const [name, setName] = useState(status.name || "Home Server");
+  const [name, setName] = useState(
+    status.name || (onThisComputer ? "This computer" : "Home Server"),
+  );
   const [slug, setSlug] = useState(status.slug || handle.replace(/_/g, "-"));
-  const [allowHubSignIn, setAllowHubSignIn] = useState(true);
+  const [slugEdited, setSlugEdited] = useState(false);
+  const [customizing, setCustomizing] = useState(false);
+  const [awaitingCheckout, setAwaitingCheckout] = useState(false);
   const [slugError, setSlugError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const autoStartedRef = useRef(false);
 
-  const accountQuery = useConnectAccount(userId);
+  const accountQuery = useConnectAccount(userId, awaitingCheckout);
+  const { refetch: refetchAccount } = accountQuery;
+  const suggestedSlug = accountQuery.data?.account?.suggestedSlug ?? null;
+  const effectiveSlug = !slugEdited && !status.slug && suggestedSlug ? suggestedSlug : slug;
 
   const enable = useMutation({
-    mutationFn: (payload: {
-      name: string;
-      slug: string;
-      allowHubSignIn: boolean;
-      startTrial: boolean;
-    }) => parseResponse(connectClient.enable.$post({ json: payload })),
+    mutationFn: (payload: { name: string; slug: string; startTrial: boolean }) =>
+      parseResponse(connectClient.enable.$post({ json: payload })),
     onSuccess: (next) => {
       setSlugError(null);
       setFormError(null);
+      setAwaitingCheckout(false);
       onEnabled(next);
       showSuccess("Aurral Connect is on");
     },
     onError: (error) => {
+      setAwaitingCheckout(false);
       const info = connectErrorInfo(error);
       if (info.isSlugError) {
+        setCustomizing(true);
         setSlugError(info.message);
         setFormError(null);
       } else {
@@ -166,18 +158,60 @@ function SetupConnect({
     },
   });
 
+  const loadingAccount = accountQuery.isPending;
+  const accountUnavailable = !loadingAccount && !accountQuery.data?.account;
   const entitlement = accountQuery.data?.account?.entitlement ?? null;
   const serverCount = accountQuery.data?.account?.serverCount ?? 0;
   const alreadySubscribed = entitlement?.active === true;
   const trialAvailable = entitlement ? entitlement.trialAvailable : true;
-  const normalizedSlug = normalizeSlugInput(slug);
+  const normalizedSlug = normalizeSlugInput(effectiveSlug);
   const slugValid = CONNECT_SLUG_PATTERN.test(normalizedSlug);
-  const canSubmit = name.trim().length > 0 && slugValid && !enable.isPending;
-  const mustSubscribe = !alreadySubscribed && !trialAvailable;
+  const canSubmit =
+    !loadingAccount &&
+    !accountUnavailable &&
+    name.trim().length > 0 &&
+    slugValid &&
+    !enable.isPending;
+  const mustSubscribe =
+    !loadingAccount && !accountUnavailable && !alreadySubscribed && !trialAvailable;
+  const showFields = customizing || Boolean(slugError) || !slugValid;
+
+  useEffect(() => {
+    if (!awaitingCheckout) return undefined;
+    const onFocus = () => {
+      void refetchAccount();
+    };
+    const deadline = window.setTimeout(() => setAwaitingCheckout(false), 5 * 60_000);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearTimeout(deadline);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [awaitingCheckout, refetchAccount]);
+
+  useEffect(() => {
+    if (
+      !awaitingCheckout ||
+      !alreadySubscribed ||
+      autoStartedRef.current ||
+      !canSubmit ||
+      enable.isPending
+    ) {
+      return;
+    }
+    autoStartedRef.current = true;
+    setAwaitingCheckout(false);
+    enable.mutate({
+      name: name.trim(),
+      slug: normalizedSlug,
+      startTrial: false,
+    });
+  }, [alreadySubscribed, awaitingCheckout, canSubmit, enable, name, normalizedSlug]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!slugValid) {
+      setCustomizing(true);
       setSlugError(`Use ${SLUG_HELP}`);
       return;
     }
@@ -186,7 +220,6 @@ function SetupConnect({
     enable.mutate({
       name: name.trim(),
       slug: normalizedSlug,
-      allowHubSignIn,
       startTrial: !alreadySubscribed && trialAvailable,
     });
   };
@@ -195,64 +228,83 @@ function SetupConnect({
   const ctaNote = alreadySubscribed
     ? `Linked as @${handle}${entitlement ? `\u00A0·\u00A0${serverCount} of ${entitlement.maxServers} servers used` : ""}`
     : mustSubscribe
-      ? `$5/month or $50/year. Come back here once you've subscribed. ${linkedAs}`
+      ? awaitingCheckout
+        ? "Waiting for your subscription on aurral.org. Come back here once checkout finishes."
+        : `$5/month or $50/year. Come back here once you've subscribed. ${linkedAs}`
       : `No card needed. Then $5/month or $50/year to keep it. ${linkedAs}`;
 
   return (
-    <SettingsGroup title="Set up Aurral Connect" note={<SetupIntro />}>
+    <SettingsGroup title="Listen away from home" note={<SetupIntro />}>
       <form onSubmit={handleSubmit}>
-        <SettingsRow
-          label="Server name"
-          htmlFor={`${formId}-name`}
-          help="Shown when you pick a server on music.aurral.org."
-        >
-          <SettingsInput
-            id={`${formId}-name`}
-            type="text"
-            maxLength={64}
-            autoComplete="off"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-        </SettingsRow>
-        <SettingsRow
-          label="Address"
-          htmlFor={`${formId}-slug`}
-          help={
-            slugError ??
-            (normalizedSlug
-              ? `Your server will be at https://${normalizedSlug}.${status.connectDomain}.`
-              : SLUG_HELP)
-          }
-          tone={slugError ? "error" : "default"}
-        >
-          <SettingsInput
-            id={`${formId}-slug`}
-            type="text"
-            maxLength={32}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            suffix={`.${status.connectDomain}`}
-            value={slug}
-            onChange={(event) => {
-              setSlug(event.target.value);
-              if (slugError) setSlugError(null);
-            }}
-          />
-        </SettingsRow>
-        <SettingsRow
-          label="Sign in with aurral.org"
-          htmlFor={`${formId}-hub-signin`}
-          help={HUB_SIGN_IN_HELP}
-        >
-          <PillToggle
-            id={`${formId}-hub-signin`}
-            checked={allowHubSignIn}
-            aria-label="Sign in with aurral.org"
-            onChange={(event) => setAllowHubSignIn(event.target.checked)}
-          />
-        </SettingsRow>
+        {showFields ? (
+          <>
+            <SettingsRow
+              label="Server name"
+              htmlFor={`${formId}-name`}
+              help="Shown when you pick a server on music.aurral.org and Aurral Desktop."
+            >
+              <SettingsInput
+                id={`${formId}-name`}
+                type="text"
+                maxLength={64}
+                autoComplete="off"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </SettingsRow>
+            <SettingsRow
+              label="Address"
+              htmlFor={`${formId}-slug`}
+              help={
+                slugError ??
+                (normalizedSlug
+                  ? `Your server will be at https://${normalizedSlug}.${status.connectDomain}.`
+                  : SLUG_HELP)
+              }
+              tone={slugError ? "error" : "default"}
+            >
+              <SettingsInput
+                id={`${formId}-slug`}
+                type="text"
+                maxLength={32}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                suffix={`.${status.connectDomain}`}
+                value={effectiveSlug}
+                onChange={(event) => {
+                  setSlugEdited(true);
+                  setSlug(event.target.value);
+                  if (slugError) setSlugError(null);
+                }}
+              />
+            </SettingsRow>
+          </>
+        ) : (
+          <SettingsRow
+            label={name.trim() || "This computer"}
+            help={`https://${normalizedSlug}.${status.connectDomain}`}
+          >
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setSlug(effectiveSlug);
+                setCustomizing(true);
+              }}
+            >
+              Customize
+            </button>
+          </SettingsRow>
+        )}
+        {accountUnavailable ? (
+          <SettingsNote tone="error">
+            Couldn&apos;t reach aurral.org to check your account.{" "}
+            <button type="button" className="settings-link" onClick={() => void refetchAccount()}>
+              Try again
+            </button>
+          </SettingsNote>
+        ) : null}
         {formError ? (
           <SettingsNote tone="error">
             {formError}{" "}
@@ -273,21 +325,41 @@ function SetupConnect({
               target="_blank"
               rel="noopener noreferrer"
               className="btn btn-primary btn-sm"
+              onClick={() => {
+                autoStartedRef.current = false;
+                setAwaitingCheckout(true);
+              }}
             >
               Subscribe on aurral.org
               <ExternalLink aria-hidden="true" />
             </a>
           ) : (
             <button type="submit" className="btn btn-primary btn-sm" disabled={!canSubmit}>
-              {enable.isPending ? <DotLoader size="xs" label={null} /> : null}
+              {enable.isPending || loadingAccount ? <DotLoader size="xs" label={null} /> : null}
               {enable.isPending
                 ? "Turning on…"
-                : alreadySubscribed
-                  ? "Turn on Aurral Connect"
-                  : "Start 14-day free trial"}
+                : loadingAccount
+                  ? "Checking account…"
+                  : alreadySubscribed
+                    ? "Turn on Aurral Connect"
+                    : "Start 14-day free trial"}
             </button>
           )}
-          <span className="settings-group__note">{ctaNote}</span>
+          <span className="settings-group__note">
+            {ctaNote}
+            {awaitingCheckout && !enable.isPending && !alreadySubscribed ? (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className="settings-link"
+                  onClick={() => setAwaitingCheckout(false)}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : null}
+          </span>
         </SettingsActions>
       </form>
     </SettingsGroup>
@@ -306,7 +378,10 @@ function ActiveConnect({
   onUpdated: (next: ConnectStatus) => void;
 }) {
   const formId = useId();
+  const { user } = useAuth();
+  const identities = useMyIdentities();
   const accountQuery = useConnectAccount(userId);
+  const hasLocalPassword = identities.data?.hasLocalPassword !== false;
   const planStatus = accountQuery.data?.account?.entitlement.status;
   const paidPlan = planStatus === "active" || planStatus === "past_due";
   const { showSuccess, showError } = useToast();
@@ -350,7 +425,7 @@ function ActiveConnect({
   });
 
   const disable = useMutation({
-    mutationFn: () => parseResponse(connectClient.disable.$post()),
+    mutationFn: () => parseResponse(connectClient.disable.$post({ query: {} })),
     onSuccess: (next) => {
       setConfirmTurnOff(false);
       onUpdated(next);
@@ -466,24 +541,50 @@ function ActiveConnect({
           />
         )}
 
-        {status.connectUrl ? <ConnectAddressRow connectUrl={status.connectUrl} /> : null}
+        {status.connectUrl ? (
+          <AddressRow label="Connect address" address={status.connectUrl} />
+        ) : null}
       </SettingsGroup>
 
       {status.state === "online" ? (
         <SettingsGroup title="Where to use it">
           <SettingsRow
-            label="In a browser"
-            help={`Open ${appHost} and enter this address${
-              status.allowHubSignIn ? ", or choose Sign in with aurral.org" : ""
-            }.`}
+            label="In a browser or Aurral Desktop"
+            help={
+              status.allowHubSignIn
+                ? `Open ${appHost} or Aurral Desktop and sign in with Aurral, or enter this address.`
+                : `Open ${appHost} or Aurral Desktop and enter this address.`
+            }
           />
-          <SettingsRow
-            label="Subsonic apps"
-            help="Use this address with your username and password, not an API key."
-          />
+          {!identities.isPending && !hasLocalPassword ? (
+            <SettingsRow
+              label="Subsonic apps"
+              help={
+                user?.username
+                  ? `Set a local password to connect Subsonic apps like Amperfy, Symfonium, or Feishin (username: ${user.username}).`
+                  : "Set a local password to connect Subsonic apps like Amperfy, Symfonium, or Feishin."
+              }
+            >
+              <SettingsLink to="profile" className="btn btn-primary btn-sm">
+                Set password
+              </SettingsLink>
+            </SettingsRow>
+          ) : user?.username ? (
+            <AddressRow
+              label="Subsonic apps"
+              address={user.username}
+              copyLabel="Copy username"
+              help="Use the Connect address above with this username and your password, not an API key."
+            />
+          ) : (
+            <SettingsRow
+              label="Subsonic apps"
+              help="Use this address with your username and password, not an API key."
+            />
+          )}
           <SettingsRow
             label="People on this server"
-            help="Send them this address. They sign in with their username and password, at no extra cost."
+            help="Send them this address. They sign in with their username and password, or with a linked Aurral account, at no extra cost."
           />
         </SettingsGroup>
       ) : null}
@@ -544,23 +645,21 @@ function ActiveConnect({
             }}
           />
         </SettingsRow>
-        <SettingsRow
-          label="Sign in with aurral.org"
-          htmlFor={`${formId}-hub-signin`}
-          help={HUB_SIGN_IN_HELP}
-        >
-          <PillToggle
-            id={`${formId}-hub-signin`}
-            checked={
-              update.isPending && update.variables.allowHubSignIn !== undefined
-                ? update.variables.allowHubSignIn
-                : status.allowHubSignIn
-            }
-            disabled={update.isPending}
-            aria-label="Sign in with aurral.org"
-            onChange={(event) => update.mutate({ allowHubSignIn: event.target.checked })}
-          />
-        </SettingsRow>
+        {!status.allowHubSignIn ? (
+          <SettingsRow
+            label="Sign in with Aurral"
+            help="Off from an earlier setting. Allow linked Aurral accounts to sign in on music.aurral.org and Aurral Desktop."
+          >
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={update.isPending}
+              onClick={() => update.mutate({ allowHubSignIn: true })}
+            >
+              Enable
+            </button>
+          </SettingsRow>
+        ) : null}
       </SettingsGroup>
 
       <SettingsGroup>
@@ -616,8 +715,7 @@ export function ConnectSection() {
   const queryClient = useQueryClient();
   const hubLink = useHubLink();
   const statusQuery = useQuery({
-    queryKey: queryKeys.connectStatus,
-    queryFn: ({ signal }) => parseResponse(connectClient.$get({}, { init: { signal } })),
+    ...connectStatusQueryOptions,
     refetchInterval: (query) =>
       query.state.data?.enabled && RETRYING_STATES.has(query.state.data.state)
         ? STATUS_POLL_MS

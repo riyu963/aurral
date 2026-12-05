@@ -208,6 +208,9 @@ beforeAll(async () => {
     });
   dbOps.setJSONSetting("readOnlyFolders", [fixtureRoot]);
   await scanFixtureRoot();
+  const flowSongPath = path.join(isolatedState.baseDir, ".flow-media", "Flow Song.flac");
+  await mkdir(path.dirname(flowSongPath), { recursive: true });
+  await writeFile(flowSongPath, "0123456789");
   await rm(unavailablePath);
   await scanFixtureRoot();
 
@@ -224,7 +227,7 @@ beforeAll(async () => {
     flow.id,
   );
   assert.ok(jobId != null);
-  downloadTracker.setDone(jobId, fixturePath);
+  downloadTracker.setDone(jobId, flowSongPath);
   const libraryTrack = <T extends { artistName: string; trackName: string; albumName: string }>(
     track: T,
     finalPath: string | null,
@@ -248,7 +251,7 @@ beforeAll(async () => {
           trackName: "Flow Song",
           durationMs: 1000,
         },
-        fixturePath,
+        flowSongPath,
       ),
     ],
   });
@@ -1445,7 +1448,7 @@ test("gives a playlist a new cover id when its cover changes", async () => {
   setPlaylistArtworkState(decodeURIComponent(before.id.slice("flow:".length)), {
     mode: "upload",
     artistKey: null,
-    template: null,
+    color: null,
     sourceUrl: null,
     fallbackSignature: null,
   });
@@ -2011,6 +2014,86 @@ test("streams library files with full and range responses", async () => {
     { headers: { Range: "bytes=99-" } },
   );
   assert.equal(unsatisfiable.response.status, 416);
+});
+
+test("each album copy of a recording streams its own file and records plays on the recording", async () => {
+  const original = requireFixture(
+    responseJson(await request("search3", { query: "Canonical Song" })).searchResult3.song[0],
+  );
+  const key = decodeURIComponent(original.id.slice("song:".length));
+  const copyPath = path.join(fixtureRoot, "Canonical Artist", "Best Of", "07 Canonical Song.flac");
+  await mkdir(path.dirname(copyPath), { recursive: true });
+  await writeFile(copyPath, "compilation");
+  await writeFile(copyPath.replace(/flac$/, "lrc"), "compilation words");
+  const now = Date.now();
+  const track = requireFixture(
+    db
+      .prepare<[string], { id: number }>("SELECT id FROM library_tracks WHERE identity_key = ?")
+      .get(key),
+  );
+  const album = requireFixture(
+    db
+      .prepare<[number, number], { id: number }>(
+        `INSERT INTO library_albums (identity_key, artist_id, title, created_at, updated_at)
+         SELECT 'canonical:best-of', artist_id, 'Best Of', ?, ? FROM library_albums
+         WHERE title = 'Canonical Album' RETURNING id`,
+      )
+      .get(now, now),
+  );
+  try {
+    db.prepare(
+      `INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at)
+       VALUES (?, ?, 1, 7, ?)`,
+    ).run(album.id, track.id, now);
+    db.prepare(
+      `INSERT INTO library_media_files
+         (track_id, album_id, source, path, format, available, created_at, updated_at)
+       VALUES (?, ?, 'readonly', ?, 'flac', 1, ?, ?)`,
+    ).run(track.id, album.id, copyPath, now, now);
+    const albumId = "album:canonical:best-of";
+    const copy = requireFixture(
+      responseJson(await request("getAlbum", { id: albumId })).album.song[0],
+    );
+    assert.equal(copy.id, `album-song:${album.id}:${key}`);
+    assert.deepEqual(responseJson(await request("getMusicDirectory", { id: albumId })).directory, {
+      id: albumId,
+      name: "Best Of",
+      child: [copy],
+    });
+    for (const [song, body, albumName] of [
+      [original, "0123456789", "Canonical Album"],
+      [copy, "compilation", "Best Of"],
+    ] as const) {
+      for (const id of [song.id, encodeURIComponent(song.id)]) {
+        assert.equal((await request("stream", { id })).body, body);
+        assert.equal((await request("download", { id })).body, body);
+        assert.deepEqual(responseJson(await request("getSong", { id })).song, song);
+        assert.equal(song.album, albumName);
+      }
+    }
+    assert.deepEqual(
+      responseJson(await request("getLyricsBySongId", { id: copy.id })).lyricsList
+        .structuredLyrics[0]?.line,
+      [{ value: "compilation words" }],
+    );
+    const scrobbled = { id: [original.id, copy.id], submission: "true" };
+    assert.equal(responseJson(await request("scrobble", scrobbled)).status, "ok");
+    assert.deepEqual(
+      db
+        .prepare("SELECT track_id, album FROM play_events WHERE source = 'subsonic' ORDER BY id")
+        .all(),
+      [
+        { track_id: original.id, album: "Canonical Album" },
+        { track_id: original.id, album: "Best Of" },
+      ],
+    );
+  } finally {
+    db.prepare("DELETE FROM play_events").run();
+    db.prepare("DELETE FROM library_media_files WHERE path = ?").run(copyPath);
+    db.prepare("DELETE FROM library_album_tracks WHERE album_id = ?").run(album.id);
+    db.prepare("DELETE FROM library_albums WHERE id = ?").run(album.id);
+    await rm(path.dirname(copyPath), { recursive: true, force: true });
+  }
 });
 
 test("streams library files through the authenticated native route", async () => {

@@ -31,7 +31,7 @@ import {
 import { selectAlbumRelease } from "./providers/metadataRanking.ts";
 import type { NormalizedAlbum } from "./providers/metadataMappers.ts";
 import { mapWithConcurrency } from "./discovery/helpers.ts";
-import { isVariousArtistsCredit } from "../../lib/artistCredit.ts";
+import { COMBINED_ARTIST_CREDIT_PATTERN, isVariousArtistsCredit } from "../../lib/artistCredit.ts";
 import { flowPlaylistConfig } from "./playlists/flowPlaylistConfig.ts";
 import { removePlaylistTracksWithoutDownloads } from "./playlists/trackRemoval.ts";
 import { rebuildLibrarySearchIndex } from "./librarySearchIndex.ts";
@@ -63,6 +63,7 @@ type FolderScan = {
   filesSeen?: number;
   filesIndexed?: number;
   filesFailed?: number;
+  rootsMissed?: number;
   changed?: boolean;
   removed?: number;
 };
@@ -137,6 +138,7 @@ async function syncLibraryFlowFiles(
   force: boolean,
   changedPaths: string[] | null,
   changedFiles: Set<string>,
+  searchState: { synced: boolean },
 ): Promise<FolderScan> {
   const targeted = Array.isArray(changedPaths);
   const matchesScope = targeted ? createPathScopeMatcher(changedPaths) : () => true;
@@ -147,8 +149,9 @@ async function syncLibraryFlowFiles(
     filePaths: flowPaths,
     force: force || targeted,
     metadataEnricher: (_metadata, filePath) => jobMetadataByPath.get(path.resolve(filePath)),
-    syncSearch: targeted,
+    syncSearch: targeted ? true : "auto",
     changedFiles,
+    searchState,
   });
   const included = new Set(flowPaths);
   const removedPaths = [...getLibraryMediaPaths("flow")].filter(
@@ -169,26 +172,29 @@ async function canonicalizeArtistNames(
     if (Array.isArray(paths) && !paths.some((rootPath) => isPathWithin(rootPath, filePath)))
       continue;
     const artistMbid = String(metadata?.artistMbid || "").trim();
-    const artistName = String(metadata?.artistName || "").trim();
-    if (!artistMbid || !/[;,×!]/.test(artistName) || candidates.has(artistMbid)) continue;
+    if (!artistMbid || candidates.has(artistMbid)) continue;
     candidates.add(artistMbid);
   }
 
+  let changed = false;
   for (const artistMbid of candidates) {
     const existing = db
-      .prepare<[string], Pick<LibraryArtistsRow, "id">>(
-        "SELECT id FROM library_artists WHERE mbid = ?",
+      .prepare<[string], Pick<LibraryArtistsRow, "id" | "identity_key" | "name">>(
+        "SELECT id, identity_key, name FROM library_artists WHERE mbid = ?",
       )
       .get(artistMbid);
-    if (!existing) continue;
+    if (!existing || !COMBINED_ARTIST_CREDIT_PATTERN.test(existing.name)) continue;
     const artistName = await musicbrainzGetArtistNameByMbid(artistMbid).catch(() => null);
-    if (!artistName) continue;
+    if (!artistName || artistName === existing.name) continue;
     upsertLibraryArtist({
-      identityKey: `mbid:${artistMbid}`,
+      identityKey: existing.identity_key,
       mbid: artistMbid,
       name: artistName,
+      overwriteName: true,
     });
+    changed = true;
   }
+  return changed;
 }
 
 function logProviderUnavailable(message: string, error: unknown) {
@@ -266,7 +272,12 @@ async function completeLibraryTrackLists() {
       metadata = album.filesChanged
         ? await getAlbumByMbid(album.releaseGroupMbid, { withFallbackReleases: true })
         : await getCachedAlbumByMbid(album.releaseGroupMbid);
-      if (!metadata && !album.filesChanged) return;
+      if (
+        !album.filesChanged &&
+        (!metadata || !metadata.releases.some((release) => release.tracks.length > 0))
+      ) {
+        return;
+      }
     } catch (error) {
       const failure = asAppError(error);
       if (failure?.response?.status !== 404) {
@@ -318,12 +329,14 @@ async function scanReadOnlyFolders(
     force,
     isExcluded,
     changedFiles,
+    searchState,
   }: {
     within: string | null;
     changedPaths: string[] | null;
     force: boolean;
     isExcluded: ReturnType<typeof createLibraryScanExclusion>;
     changedFiles: Set<string>;
+    searchState: { synced: boolean };
   },
 ): Promise<FolderScan> {
   const scanned = within ? roots.filter((root) => isPathWithin(within, root)) : roots;
@@ -334,9 +347,10 @@ async function scanReadOnlyFolders(
           changedPaths,
           force,
           source: "readonly",
-          syncSearch: Array.isArray(changedPaths),
+          syncSearch: Array.isArray(changedPaths) ? true : "auto",
           isExcluded,
           changedFiles,
+          searchState,
         })
       : skippedScan();
   if (Array.isArray(changedPaths) || within) return scan;
@@ -377,6 +391,7 @@ export async function scanConfiguredLibrary({
   let artistsResolved = false;
   let albumsMatched = false;
   let tracksListed = false;
+  const searchState = { synced: true };
   const readOnlyRoots = readOnlyFolderPaths();
   const folders = { downloadRoot: musicRoot, readOnlyRoots };
   try {
@@ -390,9 +405,10 @@ export async function scanConfiguredLibrary({
             force,
             metadataEnricher: (_metadata, filePath) =>
               jobMetadataByPath.get(path.resolve(filePath)),
-            syncSearch: targeted,
+            syncSearch: targeted ? true : "auto",
             isExcluded: createLibraryScanExclusion("aurral", folders),
             changedFiles,
+            searchState,
           });
     if (!targeted || localPaths.length > 0) {
       flow = await syncLibraryFlowFiles(
@@ -401,10 +417,13 @@ export async function scanConfiguredLibrary({
         force,
         targeted ? localPaths : null,
         changedFiles,
+        searchState,
       );
     }
     if (!targeted || localPaths.length > 0) {
-      await canonicalizeArtistNames(jobMetadataByPath, targeted ? localPaths : null);
+      artistsResolved =
+        (await canonicalizeArtistNames(jobMetadataByPath, targeted ? localPaths : null)) ||
+        artistsResolved;
     }
     try {
       readOnly = await scanReadOnlyFolders(readOnlyRoots, {
@@ -413,6 +432,7 @@ export async function scanConfiguredLibrary({
         force,
         isExcluded: createLibraryScanExclusion("readonly", folders),
         changedFiles,
+        searchState,
       });
     } catch (error) {
       scanFailed = true;
@@ -422,7 +442,7 @@ export async function scanConfiguredLibrary({
       });
       readOnly = { ...skippedScan(), skipped: false, error: failure?.message || String(error) };
     }
-    artistsResolved = await resolveUnmatchedLibraryArtists();
+    artistsResolved = (await resolveUnmatchedLibraryArtists()) || artistsResolved;
     albumsMatched = await matchUntaggedLibraryAlbums(force);
     tracksListed = await completeLibraryTrackLists();
     if (tracksListed) reconcileLibraryAlbums();
@@ -446,13 +466,7 @@ export async function scanConfiguredLibrary({
       readOnly?.changed ||
       flow?.changed
     ) {
-      if (
-        !targeted ||
-        scanFailed ||
-        artistsResolved ||
-        (flow?.removed !== undefined && flow.removed > 0)
-      )
-        rebuildLibrarySearchIndex();
+      if (scanFailed || !searchState.synced) rebuildLibrarySearchIndex();
       if (!targeted) rebuildLibraryGenreStats();
     }
   }

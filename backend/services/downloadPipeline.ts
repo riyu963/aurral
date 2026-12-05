@@ -54,11 +54,12 @@ import {
   processSourcePipelinePayload,
   type SourcePayload,
 } from "./download/sourcePipeline.ts";
-import { nativeDownloadSource } from "./download/nativeSources.ts";
+import { contractSource, nativeDownloadSource } from "./download/nativeSources.ts";
 import { isNzbSource } from "./usenetClientCommon.ts";
 import { removeLegacyUsenetDownload } from "./usenetSource.ts";
 import { removeLegacyDeemixDownload } from "./deemixSource.ts";
-import { recordTrackJobFailed } from "./aurralHistoryService.ts";
+import { recordTrackJobFailed, recordTrackJobWaiting } from "./aurralHistoryService.ts";
+import { SourceBusyError, type DownloadSource } from "./download/downloadSource.ts";
 import { finalizeQualityUpgradeFailure } from "./qualityUpgradeOutcome.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
 
@@ -66,16 +67,24 @@ import { recordDownloadHistory } from "./downloadHistory.ts";
 // priority order and hands the step to that source's adapter. Every source
 // shares the download-pipeline queue.
 const slskdClient = getDownloadClient("slskd");
+const BUSY_SOURCE_WAIT_LIMIT_MS = 6 * 60 * 60 * 1000;
 
 type SlskdStepPayload = Parameters<typeof processSlskdPipelinePayload>[0];
 type SourceError = { source: string; message: string };
 
 export type PipelinePayload = PipelineStep &
-  ({ source?: null } | { source: "share" } | SlskdStepPayload | SourcePayload) & {
+  (
+    | { source?: null }
+    | { source: "share" }
+    | { source: "friend-library" }
+    | SlskdStepPayload
+    | SourcePayload
+  ) & {
     exhaustedSources?: string[];
     sourceErrors?: SourceError[];
     releaseWaits?: number | null;
     upgradeWaits?: number;
+    busySince?: number | null;
     delaySeconds?: number;
     workerExits?: number;
   };
@@ -170,7 +179,7 @@ async function parkHeldForReview(payload: PipelinePayload, job: DownloadJob | nu
   downloadTracker.updateDownloadMetadata(job.id, held.metadata || {});
   const parked = blockPipelineJobForReview({
     downloadTracker,
-    job,
+    job: downloadTracker.getJob(job.id) ?? job,
     validation: { blocked: true, reason: held.reason },
     sourcePath: held.sourcePath,
   });
@@ -261,6 +270,7 @@ const sourceSearchReset = () => ({
   queueUuids: null,
   pendingId: null,
   downloadedPath: null,
+  nzbId: null,
   workerExits: 0,
 });
 
@@ -369,6 +379,59 @@ async function failOrTryNextSource(
   if (await parkHeldForReview(payload, job)) return null;
   await failJob(job, summarizeSourceErrors(payload, message));
   return null;
+}
+
+// A source that asks for a break, like YouTube at its hourly limit, is tried
+// after every other source and then waited for. A track that only this source
+// can find keeps its search slot, so a long queue pauses instead of every
+// track in it waiting at once.
+async function waitForBusySource(
+  payload: PipelinePayload,
+  source: DownloadSource,
+  error: SourceBusyError,
+) {
+  await discardSourceWork(payload);
+  const job = downloadTracker.getJob(payload.jobId);
+  if (!job || !isPipelinePayloadActive(payload)) return null;
+  const exhausted = {
+    ...payload,
+    exhaustedSources: [...new Set([...(payload.exhaustedSources ?? []), source.id])],
+  };
+  const next =
+    payload.manualSelection === true ? exhausted : buildNextSourcePayload(exhausted, null, null);
+  if (next && next.source !== source.id) {
+    logger.info("downloads", "Trying next download source", {
+      jobId: job.id,
+      busySource: source.id,
+      nextSource: next.source,
+      reason: error.message,
+    });
+    downloadTracker.clearSlskdDispatched(job.id);
+    return next;
+  }
+  if (payload.quickSearch === true)
+    return searchByReleaseAfterQuickSearch({ ...exhausted, source: null }, job, null);
+  const since = payload.busySince || Date.now();
+  if (!next || Date.now() - since >= BUSY_SOURCE_WAIT_LIMIT_MS) {
+    return failOrTryNextSource(
+      { ...payload, busySince: null },
+      job,
+      `${error.message}. Aurral stopped waiting after ${BUSY_SOURCE_WAIT_LIMIT_MS / 3_600_000} hours`,
+    );
+  }
+  if (!payload.busySince)
+    logger.info("downloads", "Waiting for a busy download source", {
+      jobId: job.id,
+      source: source.id,
+      reason: error.message,
+    });
+  recordTrackJobWaiting(job, `${error.message}. Aurral continues by itself.`);
+  return {
+    ...next,
+    phase: next.phase === "search" && next.triedSources?.length ? "waiting" : next.phase,
+    busySince: since,
+    delaySeconds: Math.max(1, Math.ceil((error.retryAt - Date.now()) / 1000)),
+  };
 }
 
 // An album step that failed on every retry removes its work, blocks a
@@ -529,6 +592,16 @@ export async function processPipelinePayload(payload: PipelinePayload) {
 async function processSourcePayload(payload: PipelinePayload): Promise<PipelinePayload | null> {
   if (!isPipelinePayloadActive(payload)) {
     await discardSlskdSearch(payload);
+    // An import that stopped after its leading track landed runs again with no
+    // attempt left to import for, so it only lets go of its download.
+    const source = contractSource(payload.source);
+    if (
+      source &&
+      payload.albumGrab === true &&
+      payload.phase === "finalize" &&
+      downloadTracker.getJob(payload.jobId)?.status === "done"
+    )
+      await discardContractSourceWork(payload, source, { imported: true });
     return null;
   }
   if ((payload.workerExits ?? 0) >= MAX_WORKER_EXITS) {
@@ -543,6 +616,10 @@ async function processSourcePayload(payload: PipelinePayload): Promise<PipelineP
   const inactiveOwner = deferForInactiveOwner(payload, currentJob);
   if (inactiveOwner) return inactiveOwner;
   if (payload.source === "share") return processShareDownload(payload);
+  if (payload.source === "friend-library") {
+    const { processFriendLibraryDownload } = await import("./friendLibraries/friendCopy.ts");
+    return processFriendLibraryDownload(payload);
+  }
   if (!isAnyDownloadSourceConfigured()) {
     const job = downloadTracker.getJob(payload.jobId);
     if (job) {
@@ -567,8 +644,9 @@ async function processSourcePayload(payload: PipelinePayload): Promise<PipelineP
         delaySeconds: UPGRADE_WAIT_SECONDS,
       };
     }
-    if (payload.phase === "waiting") payload = { ...payload, phase: "search", delaySeconds: 0 };
   }
+  if (payload.phase === "waiting") payload = { ...payload, phase: "search", delaySeconds: 0 };
+  if (payload.busySince) payload = { ...payload, delaySeconds: 0 };
   if (!payload.source) {
     const nextPayload = buildNextSourcePayload(payload, null, null);
     if (!nextPayload && payload.albumGrab === true) {
@@ -616,7 +694,12 @@ async function processSourcePayload(payload: PipelinePayload): Promise<PipelineP
         ? failOrTryNextSource(payload, job, `${getSourceLabel(native.id)} is not configured`)
         : null;
     }
-    return processSourcePipelinePayload(payload, native, { failOrTryNextSource });
+    try {
+      return await processSourcePipelinePayload(payload, native, { failOrTryNextSource });
+    } catch (error) {
+      if (error instanceof SourceBusyError) return waitForBusySource(payload, native, error);
+      throw error;
+    }
   }
   if (source !== "slskd") {
     const job = downloadTracker.getJob(jobId);

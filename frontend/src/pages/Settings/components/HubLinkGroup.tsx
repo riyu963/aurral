@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { ConfirmModal } from "../../../components/ConfirmModal";
@@ -7,10 +7,10 @@ import { FriendsDialog } from "../../../components/PlayerFriends";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useToast } from "../../../contexts/ToastContext";
 import { queryKeys } from "../../../queryClient.ts";
-import { authClient } from "../../../utils/api/clients/auth.ts";
 import { hubLinkClient } from "../../../utils/api/clients/hubLink.ts";
 import { readApiError } from "../../../utils/api/errors.ts";
-import { SettingsGroup, SettingsRow } from "../SettingsLayout";
+import { isReauthRequiredError, promptReauth } from "../../../utils/reauth.ts";
+import { SettingsGroup, SettingsNote, SettingsRow } from "../SettingsLayout";
 
 type HubLink = InferResponseType<typeof hubLinkClient.$get, 200>;
 
@@ -32,19 +32,44 @@ function useHubLinkStatus() {
     queryFn: ({ signal }) => parseResponse(hubLinkClient.$get({}, { init: { signal } })),
     refetchInterval: (query) => (query.state.data?.state === "pending" ? POLL_MS : false),
   });
+
+  const duplicateError =
+    status.data && "error" in status.data && status.data.error === "duplicate_account";
+  useEffect(() => {
+    if (duplicateError) {
+      showError("That aurral.org account is already linked to another user on this server.");
+    }
+  }, [duplicateError, showError]);
+
   const settle = (next: HubLink) => {
     queryClient.setQueryData(queryKey, next);
     void queryClient.invalidateQueries({ queryKey: queryKeys.friends(user?.id) });
   };
   const start = useMutation({
-    mutationFn: () => parseResponse(hubLinkClient.$post()),
-    onSuccess: settle,
-    onError: (error) => showError(readApiError(error).error || "Couldn't reach aurral.org."),
+    mutationFn: async () => {
+      try {
+        return await parseResponse(hubLinkClient.$post());
+      } catch (err) {
+        if (!isReauthRequiredError(err)) throw err;
+        if (!(await promptReauth())) return null;
+        return parseResponse(hubLinkClient.$post());
+      }
+    },
+    onSuccess: (next) => {
+      if (next) settle(next);
+    },
+    onError: (error) => {
+      const apiErr = readApiError(error);
+      showError(apiErr.message || apiErr.error || "Couldn't reach aurral.org.");
+    },
   });
   const cancel = useMutation({
     mutationFn: () => parseResponse(hubLinkClient.$delete()),
     onSuccess: settle,
-    onError: (error) => showError(readApiError(error).error || "Couldn't cancel."),
+    onError: (error) => {
+      const apiErr = readApiError(error);
+      showError(apiErr.message || apiErr.error || "Couldn't cancel.");
+    },
   });
   return { status, settle, start, cancel, queryKey };
 }
@@ -110,16 +135,29 @@ export function HubLinkGroup() {
   const [confirmUnlink, setConfirmUnlink] = useState(false);
   const [managingFriends, setManagingFriends] = useState(false);
   const { status, settle, start, queryKey } = useHubLinkStatus();
-  const sessions = useQuery({
-    queryKey: queryKeys.mySessions(user?.id),
-    queryFn: ({ signal }) => parseResponse(authClient.sessions.$get({}, { init: { signal } })),
-    enabled: user?.id != null,
-  });
   const share = useMutation({
     mutationFn: (shared: boolean) =>
       parseResponse(hubLinkClient.sharing.$put({ json: { shared } })),
     onSuccess: (next) => queryClient.setQueryData(queryKey, next),
     onError: (error) => showError(readApiError(error).error || "Couldn't reach aurral.org."),
+  });
+  const enableSignIn = useMutation({
+    mutationFn: async () => {
+      try {
+        return await parseResponse(hubLinkClient["sign-in"].$put({ json: { allowSignIn: true } }));
+      } catch (err) {
+        if (!isReauthRequiredError(err)) throw err;
+        if (!(await promptReauth())) return null;
+        return parseResponse(hubLinkClient["sign-in"].$put({ json: { allowSignIn: true } }));
+      }
+    },
+    onSuccess: (next) => {
+      if (next) queryClient.setQueryData(queryKey, next);
+    },
+    onError: (error) => {
+      const apiErr = readApiError(error);
+      showError(apiErr.message || apiErr.error || "Couldn't update sign-in setting.");
+    },
   });
   const unlink = useMutation({
     mutationFn: (_handle: string | null) => parseResponse(hubLinkClient.$delete()),
@@ -130,7 +168,10 @@ export function HubLinkGroup() {
       setConfirmUnlink(false);
       if (handle) showSuccess(`Unlinked @${handle}.`);
     },
-    onError: (error) => showError(readApiError(error).error || "Couldn't unlink."),
+    onError: (error) => {
+      const apiErr = readApiError(error);
+      showError(apiErr.message || apiErr.error || "Couldn't unlink.");
+    },
   });
 
   const link = status.data;
@@ -138,16 +179,13 @@ export function HubLinkGroup() {
   const linked = link.state === "linked" || link.state === "broken";
   if (!link.available && !linked) return null;
   const host = new URL(link.origin).host;
+  const signInRequired = link.state === "linked" && link.allowSignIn && !link.canRemoveSignIn;
 
   return (
     <SettingsGroup title="aurral.org account">
       <HubLinkStartRow
         label="Not linked"
-        help={`Free and optional. Add friends on other servers and publish playlists.${
-          sessions.data?.hubSignIn
-            ? " You can also use it to sign in to this server on music.aurral.org."
-            : ""
-        }`}
+        help="Free and optional. Lets you sign in to this server with your Aurral account, add friends, and publish playlists."
       />
       {linked ? (
         <SettingsRow
@@ -180,11 +218,32 @@ export function HubLinkGroup() {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
+              disabled={signInRequired}
               onClick={() => setConfirmUnlink(true)}
             >
               Unlink
             </button>
           </>
+        </SettingsRow>
+      ) : null}
+      {signInRequired ? (
+        <SettingsNote tone="warning">
+          Set a password before unlinking. It&apos;s how you&apos;ll sign in here after.
+        </SettingsNote>
+      ) : null}
+      {link.state === "linked" && link.available && !link.allowSignIn ? (
+        <SettingsRow
+          label="Sign in to this server"
+          help={`Off from an earlier link. Allow @${link.handle} to sign in to this server without a password.`}
+        >
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={enableSignIn.isPending}
+            onClick={() => enableSignIn.mutate()}
+          >
+            Allow sign-in
+          </button>
         </SettingsRow>
       ) : null}
       {link.state === "linked" && link.available ? (

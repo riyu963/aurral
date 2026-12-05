@@ -11,7 +11,7 @@ import { lookupArtistInLibrary } from "../../../utils/api/endpoints/library.ts";
 import { queryClient, queryKeys } from "../../../queryClient.ts";
 import { useWebSocketChannel } from "../../../hooks/useWebSocket.ts";
 import { getApiErrorMessage } from "../../../utils/api/errors.ts";
-import { allReleaseTypes, emptyArtistShape } from "../constants";
+import { emptyArtistShape } from "../constants";
 import type { ArtistCoverImage } from "../utils";
 
 export type ArtistDetails = Partial<ArtistDetailsResponse>;
@@ -19,11 +19,13 @@ export type LibraryLookup = Awaited<ReturnType<typeof lookupArtistInLibrary>>;
 export type LibraryAlbums = LibraryLookup["albums"];
 export type LibraryAlbumEntry = LibraryAlbums[number];
 export type OwnedAlbum = LibraryLookup["ownedAlbums"][number];
+export type OwnedTrack = LibraryLookup["ownedTracks"][number];
 
 const APPEARS_ON_PAGE_SIZE = 24;
 const SIMILAR_ARTIST_LIMIT = 10;
 const EMPTY_LIBRARY_ALBUMS: LibraryAlbums = [];
 const EMPTY_OWNED_ALBUMS: OwnedAlbum[] = [];
+const EMPTY_OWNED_TRACKS: OwnedTrack[] = [];
 const EMPTY_SIMILAR_ARTISTS: never[] = [];
 
 const artistCoverImagesOf = (
@@ -46,7 +48,7 @@ export function useArtistDetails(
 
   const detailsQuery = useQuery({
     queryKey: queryKeys.artistDetails(mbid, {
-      releaseTypes: allReleaseTypes,
+      mode: "discography",
       appearsOnLimit: APPEARS_ON_PAGE_SIZE,
     }),
     queryFn: mbid
@@ -57,7 +59,7 @@ export function useArtistDetails(
                 param,
                 query: {
                   artistName: artistNameFromNav || undefined,
-                  releaseTypes: allReleaseTypes.join(","),
+                  mode: "discography",
                   appearsOnLimit: String(APPEARS_ON_PAGE_SIZE),
                 },
               },
@@ -216,10 +218,12 @@ export function useArtistDetails(
     topTracks: details?.topTracks,
     existsInLibrary: lookup?.exists ?? inLibrary === true,
     loadingLibrary: libraryQuery.isPending && inLibrary === undefined,
+    loadingLibraryLookup: libraryQuery.isPending,
     libraryArtist,
     libraryArtistId: lookup?.libraryArtistId ?? null,
     libraryAlbums: lookup?.exists ? lookup.albums : EMPTY_LIBRARY_ALBUMS,
     ownedAlbums: lookup?.ownedAlbums ?? EMPTY_OWNED_ALBUMS,
+    ownedTracks: lookup?.ownedTracks ?? EMPTY_OWNED_TRACKS,
     refreshLibrary: () => queryClient.invalidateQueries({ queryKey: lookupKey, exact: true }),
   };
 }

@@ -6,7 +6,8 @@ import { getArtistRecordId } from "../utils/artistTaste";
 import Tooltip from "./Tooltip";
 import RouteLink from "./RouteLink";
 import type { ArtistFeedbackAction } from "../utils/artistTaste";
-import { artworkHoverTint } from "../utils/imageColors.ts";
+import { artworkHoverTint } from "../utils/artworkHoverTint.ts";
+import { getArtistCardPath } from "../utils/searchNavigation";
 
 type SearchArtistLifeSpan = {
   begin?: string | null;
@@ -18,6 +19,9 @@ type SearchArtist = {
   id?: string | number | null;
   mbid?: string | null;
   foreignArtistId?: string | null;
+  source?: string | null;
+  libraryId?: string | null;
+  hasMbid?: boolean | null;
   name?: string | null;
   image?: string | null;
   imageUrl?: string | null;
@@ -110,7 +114,7 @@ export function SearchArtistCard({
     artistImage: artist.image || artist.imageUrl || undefined,
     inLibrary: isInLibrary,
   };
-  const artistPath = `/artist/${artistId}`;
+  const artistPath = getArtistCardPath(artist);
 
   const cover = (
     <div

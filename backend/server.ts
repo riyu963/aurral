@@ -17,6 +17,7 @@ import { syncSchedules } from "./services/jobs/schedules.ts";
 import { initializeAppRuntime } from "./services/appRuntime.ts";
 import { registerShutdownHandler, shutdownJobWorkers } from "./services/jobs/worker.ts";
 import { stopConnect, syncConnect } from "./services/connect/connectClient.ts";
+import { stopManagedSlskd, syncManagedSlskd } from "./services/managedSlskd.ts";
 import { stopShareListener, syncShareListener } from "./services/shareLinks/shareListener.ts";
 import { stopAllPlugins } from "./services/plugins/pluginHost.ts";
 import { refreshInstalledPlugins } from "./services/plugins/pluginService.ts";
@@ -58,6 +59,13 @@ if (process.env.OIDC_ENABLED === "true" && !isOidcEnabled()) {
   );
 }
 
+if (process.env.OIDC_ONLY === "true" && !isOidcEnabled()) {
+  logger.warn(
+    "system",
+    "OIDC_ONLY is on but OIDC is not fully configured, so password sign-in stays on.",
+  );
+}
+
 const httpServer = createServer(getRequestListener(app.fetch, { overrideGlobalObjects: false }));
 websocketService.initialize(httpServer);
 
@@ -65,13 +73,13 @@ const stopPlaylistStatusBroadcasts = startPlaylistStatusBroadcasts();
 
 let shuttingDown = false;
 
-const gracefulShutdown = async (signal: NodeJS.Signals) => {
+const gracefulShutdown = async (signal: NodeJS.Signals | "disconnect") => {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info("system", `Received ${signal}, shutting down...`);
   stopPlaylistStatusBroadcasts();
   stopAllPlugins();
-  await shutdownJobWorkers({ timeoutMs: 5000 });
+  await Promise.all([shutdownJobWorkers({ timeoutMs: 5000 }), stopManagedSlskd()]);
   await stopConnect();
   await stopShareListener();
   await new Promise<void>((resolve) => {
@@ -90,6 +98,9 @@ process.once("SIGTERM", () => {
 process.once("SIGINT", () => {
   void gracefulShutdown("SIGINT");
 });
+process.once("disconnect", () => {
+  void gracefulShutdown("disconnect");
+});
 
 try {
   const moved = movePlaylistFiles();
@@ -100,13 +111,15 @@ try {
   });
 }
 
-httpServer.listen(PORT, async () => {
+httpServer.listen({ port: Number(PORT), host: process.env.AURRAL_HOST || undefined }, async () => {
+  process.send?.({ type: "aurral:ready" });
   logger.info("system", `Server running on port ${PORT}`);
   warnAboutConfigDeprecations();
   syncSchedules();
   initializeAppRuntime();
   void syncConnect();
   void syncShareListener();
+  void syncManagedSlskd();
   refreshInstalledPlugins().catch((error) =>
     logger.warn("system", "Couldn't read the plugins folder", {
       message: asAppError(error)?.message,

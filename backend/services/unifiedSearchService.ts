@@ -1,3 +1,4 @@
+import { resolveTrackPerformer } from "../../lib/artistCredit.ts";
 import { hasPermission } from "./auth.ts";
 import type { RequestUser } from "../middleware/requestUser.ts";
 import createCache from "./apiClients/simpleCache.ts";
@@ -7,6 +8,7 @@ import { buildCustomArtworkUrl, getCustomArtworkMap } from "./customArtworkServi
 import { selectBestArtistImage } from "./imageRanking.ts";
 import { buildLibraryArtworkUrl, getLibraryArtworkVersions } from "./libraryArtwork.ts";
 import {
+  getLibraryAlbumIdsByReference,
   getLibraryArtistMbids,
   getLibrarySearchPage,
   getLibraryTrackOwnershipBatch,
@@ -84,6 +86,8 @@ export type TrackSearchResult = {
   streamPath: string | null;
   trackMbid?: string | null;
   artistMbid?: string | null;
+  artistMbids?: string[];
+  libraryArtistId?: string | null;
   releaseYear?: string | null;
   durationMs?: number | null;
   coverUrl?: string | null;
@@ -276,12 +280,16 @@ async function searchCatalog(text: string, signal: AbortSignal | undefined) {
 
 function withLibraryState(catalog: Catalog, limit: number): Catalog {
   const artists = catalog.artists.slice(0, limit);
+  const albums = catalog.albums.slice(0, limit);
   const tracks = catalog.tracks.slice(0, limit);
   const ownedArtists = getLibraryArtistMbids({
     source: "all",
     availableOnly: false,
     mbids: [...artists, catalog.top].flatMap((item) => (item?.type === "artist" ? [item.id] : [])),
   });
+  const ownedAlbums = getLibraryAlbumIdsByReference(
+    [...albums, catalog.top].flatMap((item) => (item?.type === "album" ? [item.id] : [])),
+  );
   const songs = catalog.top?.type === "track" ? [...tracks, catalog.top] : tracks;
   const ownedSongs = getLibraryTrackOwnershipBatch(
     songs.map((song) => ({
@@ -293,6 +301,7 @@ function withLibraryState(catalog: Catalog, limit: number): Catalog {
   const ownedSongKeys = new Set(songs.filter((_, index) => ownedSongs[index]).map((s) => s.key));
   const mark = <T extends UnifiedSearchItem | null>(item: T): T =>
     (item?.type === "artist" && ownedArtists.has(item.id)) ||
+    (item?.type === "album" && Boolean(item.id && ownedAlbums.has(item.id))) ||
     (item?.type === "track" && ownedSongKeys.has(item.key))
       ? { ...item, inLibrary: true }
       : item;
@@ -305,7 +314,7 @@ function withLibraryState(catalog: Catalog, limit: number): Catalog {
   return {
     top: mark(top),
     artists: artists.map(mark),
-    albums: withCoverUrls(catalog.albums.slice(0, limit), listed),
+    albums: withCoverUrls(albums, listed).map(mark),
     tracks: tracks.map(mark),
   };
 }
@@ -544,18 +553,28 @@ export function searchLibrary(
       ?.map((entry) => albumsById.get(String(entry.albumId)))
       .find((entry) => entry !== undefined);
     const details = album ? describeAlbum(album) : null;
+    const performer = resolveTrackPerformer(track, details);
+    const artistMbid = performer.mbid;
+    const libraryArtistId =
+      track.libraryArtistId != null
+        ? String(track.libraryArtistId)
+        : !track.artistMbid && performer.inheritedAlbumArtist && album
+          ? String(album.artistId)
+          : null;
     return {
       type: "track",
       source: "library",
       id: String(track.id),
       key: `library-track:${track.id}`,
       title: track.title,
-      artistName: details?.artistName || track.artistName || "Unknown Artist",
+      artistName: track.artistName || details?.artistName || "Unknown Artist",
       albumTitle: details?.title || null,
       albumMbid: details?.releaseGroupMbid || null,
       libraryAlbumId: details?.libraryId || null,
       trackMbid: track.mbid || null,
-      artistMbid: details?.artistMbid || null,
+      artistMbid,
+      ...(track.artistMbids?.length && { artistMbids: track.artistMbids }),
+      ...(libraryArtistId && { libraryArtistId }),
       durationMs: track.files?.find((file) => Number(file.durationMs) > 0)?.durationMs ?? null,
       releaseYear: String(details?.releaseDate || "").match(/^\d{4}/)?.[0] || null,
       coverUrl: album ? albumCover(album.id) : null,

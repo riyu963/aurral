@@ -181,19 +181,67 @@ export async function getEntitlement(
   };
 }
 
+function baseSlugFromHandle(handle: string | null): string {
+  const cleaned = (handle ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-")
+    .slice(0, 26)
+    .replace(/-+$/, "");
+  return cleaned.length >= 3 ? cleaned : "home";
+}
+
+async function suggestConnectSlug(
+  db: D1Database,
+  claimant: SlugClaimant,
+  now: number,
+): Promise<string | null> {
+  const handle = await handleOf(db, claimant.ownerAccountId);
+  const base = baseSlugFromHandle(handle);
+  const candidates = [base, `${base}-2`, `${base}-3`, `${base}-4`, `${base}-5`];
+  const rows = (
+    await db
+      .prepare(
+        "SELECT slug, instance_id, released_at, released_by FROM connect_slugs WHERE slug IN (?, ?, ?, ?, ?)",
+      )
+      .bind(...candidates)
+      .all<SlugRow & { slug: string }>()
+  ).results;
+  const bySlug = new Map(rows.map((row) => [row.slug, row]));
+  for (const candidate of candidates) {
+    if (
+      checkSlug(candidate) === null &&
+      !isSlugHeld(bySlug.get(candidate) ?? null, claimant, now)
+    ) {
+      return candidate;
+    }
+  }
+  const suffix = toBase64Url(crypto.getRandomValues(new Uint8Array(4)))
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .slice(0, 5);
+  const fallback = `${base.slice(0, 22).replace(/-+$/, "") || "home"}-${suffix || "home"}`;
+  return checkSlug(fallback) === null ? fallback : null;
+}
+
 export async function getConnectAccountSummary(
   db: D1Database,
   accountId: string,
+  instanceId?: string,
   now = Date.now(),
 ) {
-  const [entitlement, count] = await Promise.all([
+  const [entitlement, count, suggestedSlug] = await Promise.all([
     getEntitlement(db, accountId, now),
     db
       .prepare("SELECT COUNT(*) AS count FROM connect_servers WHERE owner_account_id = ?")
       .bind(accountId)
       .first<number>("count"),
+    instanceId
+      ? suggestConnectSlug(db, { instanceId, ownerAccountId: accountId }, now)
+      : Promise.resolve(null),
   ]);
-  return { entitlement, serverCount: count ?? 0 };
+  return { entitlement, serverCount: count ?? 0, suggestedSlug };
 }
 
 function normalizeBillingInterval(value: string | null | undefined): PolarBillingInterval | null {
@@ -1019,16 +1067,26 @@ export async function exchangeConnectAuthCode(
   return { token, expiresAt, accountId: row.account_id };
 }
 
+export async function resolveConnectClientSession(
+  db: D1Database,
+  token: string,
+  now = Date.now(),
+): Promise<{ accountId: string; createdAt: number } | null> {
+  const row = await db
+    .prepare(
+      "SELECT account_id, created_at FROM connect_client_tokens WHERE token_hash = ? AND expires_at > ?",
+    )
+    .bind(await sha256Hex(token), now)
+    .first<{ account_id: string; created_at: number }>();
+  return row ? { accountId: row.account_id, createdAt: row.created_at } : null;
+}
+
 export async function resolveConnectClientAccount(
   db: D1Database,
   token: string,
   now = Date.now(),
 ): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT account_id FROM connect_client_tokens WHERE token_hash = ? AND expires_at > ?")
-    .bind(await sha256Hex(token), now)
-    .first<string>("account_id");
-  return row ?? null;
+  return (await resolveConnectClientSession(db, token, now))?.accountId ?? null;
 }
 
 export async function revokeConnectClientToken(db: D1Database, token: string) {
@@ -1064,9 +1122,10 @@ export async function discoverConnectServers(
   params: { accountId: string; connectDomain: string; now?: number },
 ) {
   const now = params.now ?? Date.now();
-  const [handle, entitlement, rows] = await Promise.all([
+  const [handle, entitlement, hasLink, rows] = await Promise.all([
     handleOf(db, params.accountId),
     getEntitlement(db, params.accountId, now),
+    db.prepare("SELECT 1 FROM links WHERE account_id = ? LIMIT 1").bind(params.accountId).first(),
     db
       .prepare(
         `SELECT s.instance_id, s.owner_account_id, s.name, s.lan_hints, s.online, s.last_seen_at,
@@ -1131,6 +1190,7 @@ export async function discoverConnectServers(
   return {
     account: { id: params.accountId, handle },
     entitlement,
+    hasLinkedServers: Boolean(hasLink),
     servers,
   };
 }
@@ -1143,6 +1203,7 @@ export async function issueConnectAssertion(
     signingKey: string | undefined;
     hubOrigin: string;
     connectDomain: string;
+    authTimeMs?: number;
     now?: number;
   },
 ) {
@@ -1188,6 +1249,10 @@ export async function issueConnectAssertion(
 
   const iat = Math.floor(now / 1000);
   const exp = Math.floor((now + CONNECT_ASSERTION_TTL_MS) / 1000);
+  const authTime =
+    params.authTimeMs !== undefined && Number.isFinite(params.authTimeMs) && params.authTimeMs > 0
+      ? Math.floor(params.authTimeMs / 1000)
+      : undefined;
   const token = await signConnectToken(params.signingKey, {
     typ: "aurral-connect-auth" as const,
     iss: params.hubOrigin,
@@ -1197,6 +1262,7 @@ export async function issueConnectAssertion(
     jti: crypto.randomUUID(),
     iat,
     exp,
+    ...(authTime !== undefined && { auth_time: authTime }),
   });
   return {
     ok: true as const,

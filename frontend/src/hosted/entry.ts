@@ -1,12 +1,17 @@
-import { hostedBuildPath } from "../../../lib/hostedBuild.ts";
+import { API_VERSION } from "../../../lib/apiContract.ts";
+import { DESKTOP_API_FEATURE } from "../../../lib/desktop.ts";
+import { desktop, onThisComputer, whenLocalServerSettles } from "../utils/desktop.ts";
 import {
   activeServer,
+  forgetActiveServer,
   hostOf,
   normalizeAddress,
   reloadWhenServerChanges,
+  setActiveServerAddress,
 } from "../utils/server.ts";
 import { checkServer } from "./checkServer.ts";
 import { connectAddressFromHash } from "./connectAuth.ts";
+import { resolveServerConnection } from "./lanPreference.ts";
 import type { HostedScreen } from "./screens.tsx";
 
 const show = (screen: HostedScreen) =>
@@ -39,22 +44,8 @@ const connectCallbackScreen = (): HostedScreen => {
   return { kind: "connectCallback", code, state };
 };
 
-const loadBuild = async (version: string) => {
-  const response = await fetch(hostedBuildPath(version));
-  if (!response.ok) return false;
-  const page = new DOMParser().parseFromString(await response.text(), "text/html");
-  document.documentElement.dataset.aurralBuild = version;
-  for (const source of page.head.querySelectorAll(
-    'link[rel="stylesheet"], link[rel="modulepreload"], script[type="module"]',
-  )) {
-    const node = document.createElement(source.tagName);
-    for (const { name, value } of source.attributes) node.setAttribute(name, value);
-    document.head.append(node);
-  }
-  return true;
-};
-
 const start = async () => {
+  if (desktop) document.documentElement.dataset.desktop = desktop.platform;
   if (window.location.pathname === "/pair") {
     window.addEventListener("hashchange", () => window.location.reload(), { once: true });
     return show(pairScreen());
@@ -66,30 +57,61 @@ const start = async () => {
   if (linkedAddress && linkedAddress !== activeServer?.address) {
     return show({ kind: "connect", address: linkedAddress });
   }
-  if (window.location.pathname === "/connect" || !activeServer) return show({ kind: "connect" });
-  const { address, name } = activeServer;
-  const server = await checkServer(address).catch(() => null);
-  if (!server) {
+  if (window.location.pathname === "/connect" || !activeServer) {
+    return show({ kind: desktop ? "choose" : "connect" });
+  }
+  if (desktop && onThisComputer) {
+    const state = await desktop.invoke("server:state");
+    if (state.status === "off") return forgetActiveServer();
+    if (state.status === "failed") return show({ kind: "localFailed", failure: state });
+    if (state.status === "starting") {
+      void show({ kind: "localStarting" });
+      await whenLocalServerSettles(desktop, "server:state");
+      return window.location.reload();
+    }
+  }
+  const resolved = await resolveServerConnection(
+    activeServer,
+    (target, timeoutMs) => checkServer(target, timeoutMs).catch(() => null),
+    { allowLan: Boolean(desktop) },
+  );
+  if (!resolved) {
+    const displayAddress = activeServer.connectUrl ?? activeServer.address;
     return show({
       kind: "unreachable",
-      address,
-      name,
-      isConnect: Boolean(name) || hostOf(address).endsWith(".aurral.dev"),
+      address: displayAddress,
+      name: activeServer.name,
+      isConnect:
+        Boolean(activeServer.connectUrl || activeServer.name) ||
+        hostOf(displayAddress).endsWith(".aurral.dev"),
     });
   }
-  if (server.onboardingRequired || !server.authRequired) {
+  if (resolved.address !== activeServer.address) {
+    setActiveServerAddress(resolved.address);
+  }
+  const { address, server } = resolved;
+  if (desktop && !server.features.includes(DESKTOP_API_FEATURE)) {
+    return show({
+      kind: "unsupported",
+      address,
+      version: server.version,
+      reason: "server_too_old",
+    });
+  }
+  if (server.apiVersion !== API_VERSION) {
+    return show({
+      kind: "unsupported",
+      address,
+      version: server.version,
+      reason: server.apiVersion < API_VERSION ? "server_too_old" : "client_too_old",
+    });
+  }
+  const setUpHere = onThisComputer && server.onboardingRequired;
+  if (!setUpHere && (server.onboardingRequired || !server.authRequired)) {
     return show({ kind: "ownAddress", address, setup: server.onboardingRequired });
   }
-  if (server.version === import.meta.env.VITE_APP_VERSION) {
-    reloadWhenServerChanges();
-    return import("../main.tsx");
-  }
-  const loaded =
-    !document.documentElement.dataset.aurralBuild &&
-    (await loadBuild(server.version).catch(() => false));
-  if (!loaded) {
-    return show({ kind: "unsupported", address, version: server.version });
-  }
+  reloadWhenServerChanges();
+  return import("../main.tsx");
 };
 
 void start();

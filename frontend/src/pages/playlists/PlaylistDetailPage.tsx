@@ -1,5 +1,5 @@
 import { usePlaylistArtwork } from "../../hooks/usePlaylistArtwork.ts";
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { Clock, LogOut, Pencil, RefreshCw, Share, Trash2, Users } from "../../components/icons";
@@ -22,16 +22,23 @@ import { useAuth } from "../../contexts/AuthContext";
 import { useToast } from "../../contexts/ToastContext";
 import { useDocumentTitle } from "../../hooks/useDocumentTitle";
 import { queryClient, queryKeys } from "../../queryClient.ts";
-import { pluginImportListsQueryOptions } from "../../queryOptions.ts";
+import { pluginImportListsQueryOptions } from "../../utils/playlistQueryOptions.ts";
 import { parseResponse, type InferRequestType } from "hono/client";
 import { staticPlaylistsClient } from "../../utils/api/clients/staticPlaylists.ts";
 import { getApiErrorMessage } from "../../utils/api/errors.ts";
-import { ConfirmModal } from "../../components/ConfirmModal.tsx";
 import { PlaylistArtworkThumb } from "../../components/PlaylistArtworkThumb.tsx";
 import { getStaticPlaylistTrackCount } from "../../utils/playlistStats";
-import { PlaylistEditModal } from "./PlaylistEditModal.tsx";
-import { PlaylistMembersModal } from "./PlaylistMembersModal.tsx";
 import { PlaylistTracks } from "./PlaylistTracks.tsx";
+
+const ConfirmModal = lazy(() =>
+  import("../../components/ConfirmModal.tsx").then((m) => ({ default: m.ConfirmModal })),
+);
+const PlaylistEditModal = lazy(() =>
+  import("./PlaylistEditModal.tsx").then((m) => ({ default: m.PlaylistEditModal })),
+);
+const PlaylistMembersModal = lazy(() =>
+  import("./PlaylistMembersModal.tsx").then((m) => ({ default: m.PlaylistMembersModal })),
+);
 import { joinMeta, PlaylistTrackCount } from "./components/PlaylistTrackCount.tsx";
 import { usePlaylistTrackPlayback } from "./components/playlistTrackComponents.tsx";
 import {
@@ -82,6 +89,9 @@ export default function PlaylistDetailPage() {
   const { status, loading, error, fetchStatus, getPlaylistStats, staticPlaylists } =
     usePlaylistStatus();
   const playlist = staticPlaylists.find((entry) => entry.id === playlistId) || null;
+  usePlaylistTracks(playlistId, {
+    pollAvailability: playlist?.showTrackAvailability === true,
+  });
   useDocumentTitle(playlist?.name || "Playlist");
 
   if (!playlist) {
@@ -129,7 +139,7 @@ export default function PlaylistDetailPage() {
 
 function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: PlaylistDetailProps) {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, hasPermission } = useAuth();
   const { showSuccess, showError } = useToast();
   const { artworkUrlFor } = usePlaylistArtwork();
   const share = useShareAction();
@@ -158,12 +168,14 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
   const playback = usePlaylistTrackPlayback({ tracks, playbackSource });
   const [editOpen, setEditOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteTracks, setDeleteTracks] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const canManage = user?.role === "admin" || playlist.ownerUserId === user?.id;
+  const canDeleteTracks = hasPermission("deleteTrack") || hasPermission("deleteAlbum");
 
   const importSource = playlist.importSource || null;
   const fromPlugin = importSource?.provider.startsWith("plugin:") === true;
@@ -218,7 +230,10 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
     setDeleting(true);
     try {
       const result = await parseResponse(
-        sharedPlaylist.$delete({ param: { playlistId: encodeURIComponent(playlist.id) } }),
+        sharedPlaylist.$delete({
+          param: { playlistId: encodeURIComponent(playlist.id) },
+          query: deleteTracks ? { deleteTracks: "true" } : {},
+        }),
       );
       showSuccess(
         result?.queued ? `Removal of ${playlist.name} queued` : `Deleted ${playlist.name}`,
@@ -231,6 +246,7 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
       );
       setDeleting(false);
       setConfirmDelete(false);
+      setDeleteTracks(false);
     }
   };
 
@@ -335,8 +351,8 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
         await fetchStatus();
       },
       keepRemovedTracks
-        ? "Removed tracks will stay in the library"
-        : "Removed tracks will be deleted when unshared",
+        ? "Tracks removed on sync will stay in the library"
+        : "Tracks removed on sync will be deleted when unshared",
       "Failed to update removed-track setting",
     );
 
@@ -406,7 +422,7 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
               },
               optionMenuItem({
                 id: "keep-removed",
-                label: `Keep tracks ${providerLabel} removes`,
+                label: "Keep tracks removed on sync",
                 checked: importSource?.keepRemovedTracks !== false,
                 onSelect: () => updateKeepRemoved(importSource?.keepRemovedTracks === false),
               }),
@@ -432,7 +448,10 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
           icon: Trash2,
           danger: true,
           separatorBefore: true,
-          onSelect: () => setConfirmDelete(true),
+          onSelect: () => {
+            setDeleteTracks(false);
+            setConfirmDelete(true);
+          },
         },
       ]
     : [
@@ -502,10 +521,12 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
               label={playlist.name}
               contextMenu={false}
               items={[
+                ...playback.queueMenuItems,
                 {
                   id: "share",
                   label: "Share playlist",
                   icon: Share,
+                  separatorBefore: true,
                   onSelect: () =>
                     share(
                       { kind: "playlist", playlistId: playlist.id, title: playlist.name },
@@ -534,46 +555,86 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
 
       {publicPlaylist.modal}
       {editOpen ? (
-        <PlaylistEditModal
-          entry={playlist}
-          title="Edit playlist"
-          onClose={() => setEditOpen(false)}
-          onRename={handleRename}
-        />
+        <Suspense fallback={null}>
+          <PlaylistEditModal
+            entry={playlist}
+            title="Edit playlist"
+            onClose={() => setEditOpen(false)}
+            onRename={handleRename}
+          />
+        </Suspense>
       ) : null}
       {membersOpen ? (
-        <PlaylistMembersModal
-          playlist={playlist}
-          userId={user?.id ?? null}
-          canManage={canManage}
-          onChanged={fetchStatus}
-          onLeave={() => {
-            setMembersOpen(false);
-            setConfirmLeave(true);
-          }}
-          onClose={() => setMembersOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <PlaylistMembersModal
+            playlist={playlist}
+            userId={user?.id ?? null}
+            canManage={canManage}
+            onChanged={fetchStatus}
+            onLeave={() => {
+              setMembersOpen(false);
+              setConfirmLeave(true);
+            }}
+            onClose={() => setMembersOpen(false)}
+          />
+        </Suspense>
       ) : null}
-      <ConfirmModal
-        open={confirmLeave}
-        title={`Leave ${playlist.name}?`}
-        body={`${owner || "The owner"} can add you back.`}
-        confirmLabel="Leave playlist"
-        busyLabel="Leaving…"
-        busy={leaving}
-        onCancel={() => setConfirmLeave(false)}
-        onConfirm={handleLeave}
-      />
-      <ConfirmModal
-        open={confirmDelete}
-        title={`Delete ${playlist.name}?`}
-        body="Its tracks stay in your Library."
-        confirmLabel="Delete playlist"
-        busyLabel="Deleting…"
-        busy={deleting}
-        onCancel={() => setConfirmDelete(false)}
-        onConfirm={handleDelete}
-      />
+      {confirmLeave ? (
+        <Suspense fallback={null}>
+          <ConfirmModal
+            open
+            title={`Leave ${playlist.name}?`}
+            body={`${owner || "The owner"} can add you back.`}
+            confirmLabel="Leave playlist"
+            busyLabel="Leaving…"
+            busy={leaving}
+            onCancel={() => setConfirmLeave(false)}
+            onConfirm={handleLeave}
+          />
+        </Suspense>
+      ) : null}
+      {confirmDelete ? (
+        <Suspense fallback={null}>
+          <ConfirmModal
+            open
+            title={`Delete ${playlist.name}?`}
+            body={
+              deleteTracks
+                ? "Removes this playlist and deletes tracks downloaded for it. Tracks already in your Library, starred, or in other playlists stay."
+                : "Its tracks stay in your Library."
+            }
+            confirmLabel="Delete playlist"
+            busyLabel="Deleting…"
+            busy={deleting}
+            onCancel={() => {
+              setConfirmDelete(false);
+              setDeleteTracks(false);
+            }}
+            onConfirm={handleDelete}
+          >
+            {canDeleteTracks && totalTracks > 0 ? (
+              <div>
+                <label className="artist-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={deleteTracks}
+                    onChange={(event) => setDeleteTracks(event.target.checked)}
+                    disabled={deleting}
+                    className="artist-checkbox"
+                  />
+                  <div>
+                    <span className="artist-card-title">Also delete downloaded tracks</span>
+                    <p className="artist-modal__subcopy">
+                      Removes files downloaded for this playlist that aren&apos;t starred or in
+                      other playlists.
+                    </p>
+                  </div>
+                </label>
+              </div>
+            ) : null}
+          </ConfirmModal>
+        </Suspense>
+      ) : null}
     </CollectionPage>
   );
 }

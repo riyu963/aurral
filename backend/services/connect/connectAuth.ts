@@ -8,12 +8,15 @@ import { createSession } from "../../config/session-helpers.ts";
 import { userOps } from "../../db/helpers/index.ts";
 import { buildPermissions } from "../auth.ts";
 import { findUserIdByHubAccountId, hubLinksEnabled, hubRequest } from "../hubLink.ts";
+import { isOidcOnly } from "../oidcAuth.ts";
 import { getShareInstance, SHARE_ORIGIN } from "../shareLinks/store.ts";
 import { getConnectConfig } from "./connectStore.ts";
 
 const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_MIN_REFRESH_MS = 30 * 1000;
 const MAX_TRACKED_JTIS = 5000;
+const RECENT_AUTH_MS = 15 * 60 * 1000;
+const AUTH_TIME_SKEW_MS = 30 * 1000;
 
 let cachedKeys: { origin: string; fetchedAt: number; keys: ConnectPublicJwk[] } | null = null;
 const usedJtis = new Map<string, number>();
@@ -81,16 +84,23 @@ async function fetchConnectKeys(origin: string, force = false): Promise<ConnectP
   return parsed.keys;
 }
 
+export async function fetchHubConnectKeys(
+  origin: string,
+  force = false,
+): Promise<ConnectPublicJwk[]> {
+  return fetchConnectKeys(origin, force);
+}
+
 export async function exchangeConnectAssertion(
   assertion: string,
   meta: { ip: string | null; userAgent: string | null },
 ) {
   const config = getConnectConfig();
-  if (!config.enabled || !config.allowHubSignIn || !hubLinksEnabled()) {
+  if (!config.enabled || !config.allowHubSignIn || !hubLinksEnabled() || isOidcOnly()) {
     throw new ConnectAuthError(
       403,
       "connect_sign_in_disabled",
-      "Sign in with aurral.org is turned off on this server.",
+      "Sign in with Aurral is turned off on this server.",
     );
   }
 
@@ -151,7 +161,15 @@ export async function exchangeConnectAssertion(
     );
   }
 
-  const session = createSession(user.id, meta.ip, meta.userAgent, { reauthenticated: false });
+  const authTimeMs = typeof verified.auth_time === "number" ? verified.auth_time * 1000 : null;
+  const reauthenticatedAt =
+    authTimeMs !== null &&
+    authTimeMs <= now + AUTH_TIME_SKEW_MS &&
+    now - authTimeMs <= RECENT_AUTH_MS
+      ? Math.min(authTimeMs, now)
+      : 0;
+
+  const session = createSession(user.id, meta.ip, meta.userAgent, { reauthenticatedAt });
   return {
     token: session.token,
     expiresAt: session.expiresAt,

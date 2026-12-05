@@ -12,7 +12,7 @@ import TooltipButton from "./TooltipButton";
 import { useSubmenuPanelPosition } from "./LibraryItemMenu";
 import Tooltip from "./Tooltip";
 import type { StaticPlaylist } from "../utils/playlistStats.ts";
-import { playlistsContainingQueryOptions } from "../queryOptions.ts";
+import { playlistsContainingQueryOptions } from "../utils/playlistQueryOptions.ts";
 import { useHiddenPlaylistTracks } from "../contexts/PlaylistBulkActions.ts";
 
 export type SharedPlaylist = StaticPlaylist;
@@ -394,10 +394,8 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
     const menuRef = useRef<HTMLDivElement>(null);
     const panelRef = useRef<HTMLDivElement>(null);
     const buttonRef = useRef<HTMLButtonElement>(null);
-    const { isAlbumDownloading, isTrackDownloading } = useActiveDownloads();
-    const downloading =
-      Boolean(onAddToLibrary) &&
-      (isTrackDownloading(track) || isAlbumDownloading(track?.albumMbid));
+    const { isTrackDownloading } = useActiveDownloads();
+    const downloading = Boolean(onAddToLibrary) && isTrackDownloading(track);
 
     useEffect(() => {
       if (!open) return undefined;

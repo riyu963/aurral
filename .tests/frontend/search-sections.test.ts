@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 
 import {
   buildSearchSections,
+  getAlbumCardLink,
+  getArtistCardPath,
   getTrackAlbumLink,
   getTrackArtistLink,
   type SearchItem,
 } from "../../frontend/src/utils/searchNavigation.ts";
-import { getSearchAlbumState } from "../../frontend/src/pages/searchPageUtils.ts";
+import { dedupeAlbums, getSearchAlbumState } from "../../frontend/src/pages/searchPageUtils.ts";
+import { isSearchAlbum } from "../../frontend/src/components/SearchAlbumResults.tsx";
+import { hasUnifiedResults } from "../../frontend/src/pages/SearchUnifiedResults.tsx";
 
 const libraryAlbum = {
   type: "album",
@@ -166,5 +170,131 @@ describe("song artist and album links", () => {
     },
   ])("$song.source album opens $to", ({ song, to }) => {
     assert.equal(getTrackAlbumLink(song)?.to, to);
+  });
+});
+
+describe("album and artist card links", () => {
+  const ownedAlbum = { ...libraryAlbum, libraryId: "7" };
+  const catalogCopy = { ...catalogAlbum("rg-ok", "OK Computer"), artistMbid: "a-rh" };
+  const ownedArtist = { type: "artist", source: "library", libraryId: "4", name: "Radiohead" };
+
+  test.each([
+    { name: "a Library album with no artist MBID", album: ownedAlbum, to: "/album/rg-ok" },
+    {
+      name: "a Library album with no MusicBrainz IDs at all",
+      album: {
+        ...ownedAlbum,
+        id: null,
+        artistMbid: null,
+        libraryId: "42",
+        key: "library-album:42",
+        title: "Local Tape",
+      },
+      to: "/album/42",
+    },
+    {
+      name: "a Library album with no artist MBID that the catalog also found",
+      album: buildSearchSections<SearchItem>({
+        library: { albums: [{ ...ownedAlbum, artistMbid: null }] },
+        catalog: { albums: [catalogCopy] },
+      }).albums[0],
+      to: "/album/rg-ok",
+    },
+    {
+      name: "a Library album with an artist MBID",
+      album: { ...ownedAlbum, artistMbid: "a-rh" },
+      to: "/album/rg-ok",
+      releaseGroup: "rg-ok",
+    },
+    {
+      name: "a catalog album",
+      album: catalogCopy,
+      to: "/album/rg-ok",
+      releaseGroup: "rg-ok",
+    },
+    {
+      name: "a catalog album with no artist MBID",
+      album: catalogAlbum("rg-ok", "OK Computer"),
+      to: undefined,
+    },
+  ])("$name opens $to", ({ album, to, releaseGroup }) => {
+    assert.ok(album);
+    const link = getAlbumCardLink(album);
+    assert.equal(link?.to, to);
+    const state = link?.state;
+    assert.equal(
+      state && "focusReleaseGroup" in state ? state.focusReleaseGroup.id : undefined,
+      releaseGroup,
+    );
+  });
+
+  test.each([
+    {
+      name: "a Library artist with no MBID",
+      artist: { ...ownedArtist, id: "4", hasMbid: false },
+      to: "/library/artist/4",
+    },
+    {
+      name: "a Library artist with an MBID",
+      artist: { ...ownedArtist, id: "a-rh", hasMbid: true },
+      to: "/artist/a-rh",
+    },
+    {
+      name: "a catalog artist",
+      artist: { id: "a-rh", type: "artist", source: "metadata", hasMbid: true },
+      to: "/artist/a-rh",
+    },
+    {
+      name: "a tag search artist",
+      artist: { id: "a-rh", type: "artist" },
+      to: "/artist/a-rh",
+    },
+  ])("$name opens $to", ({ artist, to }) => {
+    assert.equal(getArtistCardPath(artist), to);
+  });
+});
+
+describe("Library albums without MusicBrainz IDs", () => {
+  const localAlbum = (libraryId: string, title: string): SearchItem => ({
+    type: "album",
+    source: "library",
+    id: null,
+    libraryId,
+    key: `library-album:${libraryId}`,
+    title,
+    artistName: "Local Artist",
+    artistMbid: null,
+    status: "available",
+    inLibrary: true,
+  });
+
+  test("pass isSearchAlbum, dedupe by libraryId, and stay distinct in buildSearchSections", () => {
+    const first = localAlbum("42", "Live (1999)");
+    const second = localAlbum("43", "Live (2001)");
+    assert.equal(isSearchAlbum(first), true);
+    assert.equal(isSearchAlbum({ id: null, title: "Missing id" }), false);
+    assert.equal(isSearchAlbum({ id: "", title: "Empty id" }), false);
+
+    assert.deepEqual(
+      dedupeAlbums([first, { ...first }, second]).map((album) => album.libraryId),
+      ["42", "43"],
+    );
+
+    const sections = buildSearchSections<SearchItem>({
+      library: { albums: [first, second] },
+      catalog: null,
+    });
+    assert.deepEqual(
+      sections.albums.filter(isSearchAlbum).map((album) => album.libraryId),
+      ["42", "43"],
+    );
+    assert.equal(hasUnifiedResults(sections, "all"), true);
+    assert.equal(hasUnifiedResults(sections, "albums"), true);
+
+    const unrenderable = buildSearchSections<SearchItem>({
+      library: { albums: [{ type: "album", source: "metadata", id: null, title: "Broken" }] },
+      catalog: null,
+    });
+    assert.equal(hasUnifiedResults(unrenderable, "albums"), false);
   });
 });

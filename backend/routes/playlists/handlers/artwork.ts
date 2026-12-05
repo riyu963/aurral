@@ -14,15 +14,13 @@ import { hasPermission, isAuthRequiredByConfig } from "../../../services/auth.ts
 import { requireStreamAuth } from "../../../middleware/guards.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { asAppError } from "../../../../lib/errors.ts";
-import { sendFile } from "../../../services/fileResponses.ts";
-import { sendViaNode } from "../../shared/sendViaNode.ts";
 import { sendImageFile } from "../../shared/sendImageFile.ts";
 import { getArtworkContentTypeForExtension } from "../../../services/playlistArtworkGenerator.ts";
 import { getPlaylistArtworkState } from "../../../services/playlistArtworkState.ts";
-import { PLAYLIST_COVER_TEMPLATES } from "../../../services/playlistCoverTemplates.ts";
+import { isPlaylistCoverColor } from "../../../services/playlistCoverTemplates.ts";
+import { canAccessPlaylistType } from "../../../services/downloadJobs/jobAccess.ts";
 import {
   canAccessJobThroughPlaylist,
-  canAccessPlaylistType,
   canManagePlaylistType,
   ownerOnly,
   requirePlaylistAccess,
@@ -89,6 +87,11 @@ const trackArtworkQuery = validate("query", v.object({ playlistId: v.optional(v.
 
 const coverStyle = v.picklist(["artist", "simple"], "Choose artist or simple cover art");
 
+const coverColor = v.pipe(
+  v.number(),
+  v.check((color) => isPlaylistCoverColor(color), "Invalid cover color"),
+);
+
 const coverPick = {
   style: coverStyle,
   artistKey: v.optional(
@@ -98,7 +101,7 @@ const coverPick = {
     ),
     null,
   ),
-  template: v.picklist(PLAYLIST_COVER_TEMPLATES, "Invalid cover choice"),
+  color: coverColor,
 };
 
 const badRequest = <E extends AppEnv>(c: Context<E>, error: unknown, fallback: string) =>
@@ -168,7 +171,14 @@ export default new Hono<AppEnv>()
     "/artwork/:playlistId/preview",
     requireStreamAuth,
     requirePlaylistAccessIfSignedIn,
-    validate("query", v.object({ ...coverPick, title: v.optional(v.string()) })),
+    validate(
+      "query",
+      v.object({
+        ...coverPick,
+        color: v.pipe(v.string(), v.transform(Number), coverColor),
+        title: v.optional(v.string()),
+      }),
+    ),
     async (c) => {
       const playlistId = c.req.param("playlistId");
       if (!canAccessPlaylistType(c.var.user, playlistId)) {
@@ -249,20 +259,24 @@ export default new Hono<AppEnv>()
       }
     },
   )
-  .get("/track-artwork/:jobId", async (c) => {
-    if (!c.var.user && isAuthRequiredByConfig()) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-    const jobId = c.req.param("jobId");
-    const artwork = getAccessibleJob(c) && getCustomArtwork("playlist-track", jobId);
-    if (!artwork) return c.json({ error: "Artwork not found" }, 404);
-    c.header("Cache-Control", "private, max-age=31536000, immutable");
-    const sent = await sendViaNode(c, sendFile, artwork.filePath, {
-      contentType: artwork.contentType,
-      dotfiles: "deny",
-    });
-    return sent || c.json({ error: "Artwork not found" }, 404);
-  })
+  .get(
+    "/track-artwork/:jobId",
+    validate("query", v.object({ w: v.optional(v.string()) })),
+    async (c) => {
+      if (!c.var.user && isAuthRequiredByConfig()) {
+        return c.json({ error: "Unauthorized" }, 401);
+      }
+      const jobId = c.req.param("jobId");
+      const artwork = getAccessibleJob(c) && getCustomArtwork("playlist-track", jobId);
+      if (!artwork) return c.json({ error: "Artwork not found" }, 404);
+      c.header("Cache-Control", "private, max-age=31536000, immutable");
+      const sent = await sendImageFile(c, artwork.filePath, Number(c.req.valid("query").w), {
+        contentType: artwork.contentType,
+        dotfiles: "deny",
+      });
+      return sent || c.json({ error: "Artwork not found" }, 404);
+    },
+  )
   .put(
     "/track-artwork/:jobId",
     requirePlaylistAccess,

@@ -19,7 +19,7 @@ Each provider import has a sync schedule. Choose **None** for a fixed tracklist.
 
 A sync reads the provider playlist again. Aurral removes the tracks that are gone and queues the new tracks.
 
-By default, a track that the provider removes leaves the Aurral playlist, but its file stays in the Library. To delete the file instead, turn off **Keep tracks Spotify removes** (named for the playlist's source) during the import or in the playlist menu. Aurral then deletes the file if this playlist downloaded it and nothing else wants it: no other playlist has the track, nobody favorited it, and nobody added it to the Library directly. It never deletes Lidarr files or other external files. The setting applies to future syncs.
+By default, a track that the provider removes leaves the Aurral playlist, but its file stays in the Library. To delete the file instead, turn off **Keep tracks removed on sync** during the import or in the playlist menu. Aurral then deletes the file if this playlist downloaded it and nothing else wants it: no other playlist has the track, nobody favorited it, and nobody added it to the Library directly. It never deletes Lidarr files or other external files. The setting applies to future syncs.
 
 ## Import from Spotify
 
@@ -142,6 +142,7 @@ Aurral queues each track as a separate job:
 
 One file can belong to several playlists. Aurral does not download a track again when a usable file exists.
 
+- A playlist uses the song from any album in your Library, such as a best-of or a compilation. It does not use a live version, a remix, or another recording in its place.
 - Reuse does not change the track order. A track that you already have keeps its place while the missing tracks download.
 - If you add a flow track to a static playlist, Aurral moves its file into the Library, so the flow keeps playing it and a refresh does not delete it.
 

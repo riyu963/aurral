@@ -45,7 +45,12 @@ import {
   startConnectListener,
   type ConnectListenerHandle,
 } from "./connectListener.ts";
-import { detectLanHints, getConnectConfig, setConnectConfig } from "./connectStore.ts";
+import {
+  detectLanHints,
+  getConnectConfig,
+  setActiveConnectInstanceId,
+  setConnectConfig,
+} from "./connectStore.ts";
 
 declare function clearTimeout(timeout: NodeJS.Timeout | string | number | null | undefined): void;
 
@@ -562,10 +567,13 @@ async function applyConnectState() {
       await current.close();
     }
     runtimeState = "off";
+    setActiveConnectInstanceId(null);
     lastError = null;
     void reconcileShareTunnel();
     return;
   }
+
+  setActiveConnectInstanceId(getShareInstance().id);
 
   if (!listener) {
     listener = await startConnectListener();
@@ -587,6 +595,7 @@ async function applyConnectState() {
     if (ticket.kind === "not_enabled") {
       setConnectConfig({ enabled: false, allowHubSignIn: false });
       runtimeState = "off";
+      setActiveConnectInstanceId(null);
       lastError = null;
       void reconcileShareTunnel();
       return;
@@ -668,6 +677,7 @@ export async function stopConnect() {
     await current.close();
   }
   runtimeState = "off";
+  setActiveConnectInstanceId(null);
   void reconcileShareTunnel();
 }
 
@@ -687,6 +697,7 @@ const connectAccountSchema = v.object({
     trialAvailable: v.boolean(),
   }),
   serverCount: v.number(),
+  suggestedSlug: v.optional(v.nullable(v.string()), null),
 });
 
 export function getConnectStatus() {
@@ -926,17 +937,34 @@ export async function updateConnect(
 
 export async function disableConnect(
   userId: number,
-  options: { deferTransportChange?: boolean } = {},
+  options: { deferTransportChange?: boolean; requireHubConfirm?: boolean } = {},
 ) {
   const link = linkedLink(userId);
   const config = getConnectConfig();
-  if (link && config.enabled) {
-    const { id: instanceId } = getShareInstance();
-    await hubRequest(
-      link.origin,
-      `/v1/connect/servers/${encodeURIComponent(instanceId)}`,
-      authorized(link, "DELETE"),
-    ).catch(() => null);
+  if (config.enabled) {
+    if (!link) {
+      if (options.requireHubConfirm) {
+        throw new ConnectServiceError(
+          409,
+          "link_required",
+          "Turn off Aurral Connect before removing this server.",
+        );
+      }
+    } else {
+      const { id: instanceId } = getShareInstance();
+      const response = await hubRequest(
+        link.origin,
+        `/v1/connect/servers/${encodeURIComponent(instanceId)}`,
+        authorized(link, "DELETE"),
+      ).catch(() => null);
+      if (options.requireHubConfirm && (!response || !response.ok)) {
+        throw new ConnectServiceError(
+          502,
+          "hub_unreachable",
+          "Couldn't turn off Aurral Connect on aurral.org. Check your connection and try again.",
+        );
+      }
+    }
   }
   clearDeferredTransport();
   setConnectConfig({ enabled: false, allowHubSignIn: false });

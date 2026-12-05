@@ -3,6 +3,7 @@ import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import fs from "fs/promises";
 import path from "path";
+import * as v from "valibot";
 
 import {
   setupIsolatedBackend,
@@ -19,6 +20,9 @@ const [
   playlistConfigModule,
   playlistManagerModule,
   libraryStore,
+  { getScheduledLibraryScanJobId, noteLibraryScanned },
+  { libraryScanQueue },
+  { parseJobPayload },
 ] = await setupIsolatedBackend(
   "file-reuse",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -28,6 +32,9 @@ const [
   () => import("../../backend/services/playlists/flowPlaylistConfig.ts"),
   () => import("../../backend/services/playlists/playlistManager.ts"),
   () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/libraryScanWorker.ts"),
+  () => import("../../backend/services/jobs/queues.ts"),
+  () => import("../../backend/services/jobs/queue.ts"),
 );
 
 const { downloadTracker } = trackerModule;
@@ -369,6 +376,13 @@ test("repairJobsUnderRemovedPlaylistDir requeues other playlists that reused a d
   const jobId = createTrackedJob(downloadTracker, track, "active-playlist");
   assert.ok(jobId != null);
   downloadTracker.setDone(jobId, reusedPath, track.albumName);
+  const borrower = flowPlaylistConfig.createStaticPlaylist({
+    name: "Borrower",
+    tracks: [{ ...track, canonicalJobId: jobId }],
+  });
+  const playlistSync = vi
+    .spyOn(playlistManager, "requestPlaylistSync")
+    .mockImplementation(() => null);
   const scheduleScanLibrary = vi
     .spyOn(playlistManager, "scheduleScanLibrary")
     .mockImplementation(() => 1);
@@ -382,6 +396,7 @@ test("repairJobsUnderRemovedPlaylistDir requeues other playlists that reused a d
   assert.equal(downloadTracker.getJob(jobId)?.status, "pending");
   assert.equal(downloadTracker.getJob(jobId)?.finalPath, null);
   assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  assert.deepEqual(playlistSync.mock.calls, [[["active-playlist", borrower.id]]]);
 });
 
 test("repairOrphanedPlaylistTrackPaths finds removed playlist ids from missing file paths", async () => {
@@ -402,6 +417,14 @@ test("repairOrphanedPlaylistTrackPaths finds removed playlist ids from missing f
   const jobId = createTrackedJob(downloadTracker, track, "active-playlist");
   assert.ok(jobId != null);
   downloadTracker.setDone(jobId, reusedPath, track.albumName);
+  const activeFlow = flowPlaylistConfig.createFlow({ name: "Active", size: 10 });
+  const activeJobId = createTrackedJob(downloadTracker, track, activeFlow.id);
+  assert.ok(activeJobId != null);
+  downloadTracker.setDone(
+    activeJobId,
+    path.join(downloadRoot, "_flows", activeFlow.id, "Missing.mp3"),
+    track.albumName,
+  );
 
   const result = await repairOrphanedPlaylistTrackPaths({
     downloadRoot,
@@ -437,6 +460,108 @@ test("repairReusableTrackLinks requeues missing completed tracks and refreshes p
   assert.equal(scheduleScanLibrary.mock.calls.length, 0);
 });
 
+test("repairReusableTrackLinks checks every finished track in turn and starts over", async () => {
+  const filePath = path.join(isolatedState.baseDir, "present.flac");
+  await fs.writeFile(filePath, "audio");
+  const jobIds: string[] = [];
+  for (const trackName of ["One", "Two", "Three"]) {
+    const jobId = createTrackedJob(downloadTracker, { artistName: "Band", trackName }, "library");
+    assert.ok(jobId != null);
+    downloadTracker.setDone(jobId, filePath, "Album");
+    jobIds.push(jobId);
+  }
+  const [first, second, third] = jobIds.sort();
+  const setCreatedAt = db.prepare("UPDATE download_jobs SET created_at = ? WHERE id = ?");
+  for (const [index, jobId] of [third, second, first].entries()) setCreatedAt.run(index, jobId);
+  createTrackedJob(downloadTracker, { artistName: "Band", trackName: "Waiting" }, "library");
+
+  const cursors = [];
+  let cursor = 0;
+  for (let run = 0; run < 3; run += 1) {
+    const result = await repairReusableTrackLinks({ downloadRoot, batchSize: 2, cursor });
+    assert.equal(result.total, 3);
+    cursor = result.nextCursor;
+    cursors.push(cursor);
+  }
+
+  assert.deepEqual(cursors, [2, 1, 0]);
+
+  await fs.rm(filePath);
+  const sweepMissing = () =>
+    repairReusableTrackLinks({
+      downloadRoot,
+      batchSize: 3,
+      cursor: 1,
+      resolveSource: async () => ({ source: null, reason: "No source" }),
+    });
+  await sweepMissing();
+  noteLibraryScanned({
+    includeReadOnly: true,
+    changedPaths: null,
+    startedAt: Date.now() + 1000,
+  });
+  await sweepMissing();
+  const queued = db
+    .prepare("SELECT id FROM download_jobs WHERE status = 'pending' ORDER BY queue_rank")
+    .pluck()
+    .all()
+    .filter((jobId) => jobIds.includes(String(jobId)));
+  assert.deepEqual(queued, [second, third, first]);
+});
+
+test("repairReusableTrackLinks downloads a missing Library file again only once a scan of every folder cannot find it", async () => {
+  const addJob = (trackName: string) => {
+    const jobId = createTrackedJob(downloadTracker, { artistName: "Band", trackName }, "library");
+    downloadTracker.setDone(jobId, path.join(downloadRoot, "Band", `${trackName}.flac`), "Album");
+    return jobId;
+  };
+  const moved = addJob("Moved");
+  const deleted = addJob("Deleted");
+  const movedPath = path.join(isolatedState.baseDir, "moved.flac");
+  await fs.writeFile(movedPath, "audio");
+  let indexed = false;
+  const sweep = (batchSize = 50) =>
+    repairReusableTrackLinks({
+      downloadRoot,
+      batchSize,
+      resolveSource: async (track) =>
+        indexed && track.trackName === "Moved"
+          ? {
+              source: { sourceType: "readonly", sourcePath: movedPath, albumName: "Album" },
+              reason: null,
+            }
+          : { source: null, reason: "No source" },
+    });
+
+  const before = Date.now();
+  const first = await sweep();
+  assert.deepEqual([first.repaired, first.requeued], [0, 0]);
+  const scanJob = libraryScanQueue.getJob(getScheduledLibraryScanJobId() ?? 0);
+  assert.deepEqual(parseJobPayload(scanJob?.payload), {
+    force: false,
+    includeReadOnly: true,
+    changedPaths: null,
+  });
+
+  const later = Date.now() + 1000;
+  for (const scan of [
+    { includeReadOnly: true, changedPaths: null, startedAt: before - 1000 },
+    { includeReadOnly: true, changedPaths: [movedPath], startedAt: later },
+    { includeReadOnly: false, changedPaths: null, startedAt: later },
+  ]) {
+    noteLibraryScanned(scan);
+    assert.equal((await sweep()).requeued, 0);
+  }
+
+  indexed = true;
+  noteLibraryScanned({ includeReadOnly: true, changedPaths: null, startedAt: later });
+  const last = await sweep(1);
+  assert.deepEqual([last.repaired, last.requeued], [1, 1]);
+  assert.equal(trackedJob(downloadTracker, moved).finalPath, movedPath);
+  assert.equal(trackedJob(downloadTracker, deleted).status, "pending");
+  assert.deepEqual(dbOps.getJSONSetting("missingDownloadsSince", v.unknown()), {});
+});
+
 test("repairReusableTrackLinks scans after repairing a library track", async () => {
   const track = {
     artistName: "Portishead",
@@ -458,6 +583,13 @@ test("repairReusableTrackLinks scans after repairing a library track", async () 
   const jobId = createTrackedJob(downloadTracker, track, "library");
   assert.ok(jobId != null);
   downloadTracker.setDone(jobId, missingPath, track.albumName);
+  const borrower = flowPlaylistConfig.createStaticPlaylist({
+    name: "Borrower",
+    tracks: [{ ...track, canonicalJobId: jobId }],
+  });
+  const playlistSync = vi
+    .spyOn(playlistManager, "requestPlaylistSync")
+    .mockImplementation(() => null);
   const scheduleScanLibrary = vi
     .spyOn(playlistManager, "scheduleScanLibrary")
     .mockImplementation(() => 1);
@@ -474,6 +606,7 @@ test("repairReusableTrackLinks scans after repairing a library track", async () 
   assert.equal(downloadTracker.getJob(jobId)?.finalPath, sourcePath);
   assert.equal(downloadTracker.getJob(jobId)?.qualityTier, "flac-standard");
   assert.equal(scheduleScanLibrary.mock.calls.length, 1);
+  assert.deepEqual(playlistSync.mock.calls, [[["library", borrower.id]]]);
 });
 
 test("reuseTrackForPlaylist path-shares flow files until refresh relocates them", async () => {
@@ -969,6 +1102,17 @@ test("jobs follow the Library files a scan changed", async () => {
   const offline = doneJob("Elite", "elite", offlinePath);
   const deleted = doneJob("Rx Queen", "rx-queen", deletedPath);
   const promoted = doneJob("Knife Prty", "knife-prty", promotedPath);
+  const borrower = flowPlaylistConfig.createStaticPlaylist({
+    name: "Borrower",
+    tracks: [
+      { artistName: "Deftones", trackName: "Knife Prty", canonicalJobId: promoted },
+      { artistName: "Deftones", trackName: "Feiticeira", canonicalJobId: replaced },
+    ],
+  });
+  flowPlaylistConfig.createStaticPlaylist({
+    name: "Bystander",
+    tracks: [{ artistName: "Deftones", trackName: "Elite", canonicalJobId: offline }],
+  });
   const playlistSync = vi
     .spyOn(playlistManager, "requestPlaylistSync")
     .mockImplementation(() => null);
@@ -994,7 +1138,7 @@ test("jobs follow the Library files a scan changed", async () => {
     [promotedJob.finalPath, promotedJob.externalPath, promotedJob.qualityTier],
     [readOnlyPath, readOnlyPath, "flac-standard"],
   );
-  assert.deepEqual(playlistSync.mock.calls, [[["library"]]]);
+  assert.deepEqual(playlistSync.mock.calls, [[["library", borrower.id]]]);
 
   await fs.writeFile(importedPath, "audio");
   addTrack("rx-queen", "Rx Queen", importedPath, lossless);
@@ -1003,5 +1147,502 @@ test("jobs follow the Library files a scan changed", async () => {
   const deletedJob = trackedJob(downloadTracker, deleted);
   assert.equal(deletedJob.finalPath, importedPath);
   assert.equal(deletedJob.qualityTier, "flac-standard");
-  assert.deepEqual(playlistSync.mock.calls, [[["library"]], [["library"]]]);
+  assert.deepEqual(playlistSync.mock.calls, [[["library", borrower.id]], [["library"]]]);
+});
+
+test("tracks in read-only Various Artists compilations are reused for playlists, album requests, and repairs (#2441)", async () => {
+  const roRoot = path.join(isolatedState.baseDir, "readonly-va");
+  const compFile = path.join(roRoot, "Various Artists", "IOTDXI", "110-blawan-bohla-bnp.mp3");
+  await fs.mkdir(path.dirname(compFile), { recursive: true });
+  await fs.writeFile(compFile, "audio");
+  dbOps.setJSONSetting("readOnlyFolders", [roRoot]);
+
+  const va = libraryStore.upsertLibraryArtist({
+    identityKey: "mbid:89ad4ac3-39f7-470e-963a-56509c546377",
+    mbid: "89ad4ac3-39f7-470e-963a-56509c546377",
+    name: "Various Artists",
+  });
+  const compAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:aaaaaaaa-1111-4111-8111-111111111111",
+    releaseGroupMbid: "aaaaaaaa-1111-4111-8111-111111111111",
+    artistId: va.id,
+    title: "IOTDXI",
+    albumArtist: "Various Artists",
+  });
+  const blawanTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:f9b8b07e-14ec-4034-ba50-a89cf4a5a0dd",
+    mbid: "f9b8b07e-14ec-4034-ba50-a89cf4a5a0dd",
+    title: "Bohla",
+    artistName: "Blawan",
+    artistMbid: "c27d4389-390e-497c-9a41-dd446ace742c",
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: compAlbum.id,
+    trackId: blawanTrack.id,
+    trackNumber: 10,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: blawanTrack.id,
+    albumId: compAlbum.id,
+    source: "readonly",
+    path: compFile,
+    format: "mp3",
+    available: true,
+  });
+
+  const jobInput = {
+    artistName: "Blawan",
+    artistMbid: "c27d4389-390e-497c-9a41-dd446ace742c",
+    trackName: "Bohla",
+    trackMbid: "f9b8b07e-14ec-4034-ba50-a89cf4a5a0dd",
+    albumName: "IOTDXI",
+    albumMbid: "aaaaaaaa-1111-4111-8111-111111111111",
+  };
+
+  const sameAlbumReuse = await reuseModule.resolveReusableTrackSource(jobInput, {
+    targetPlaylistType: "library",
+    anyAlbum: false,
+  });
+  assert.equal(sameAlbumReuse.source?.sourceType, "readonly");
+  assert.equal(sameAlbumReuse.source?.sourcePath, path.resolve(compFile));
+  assert.equal(sameAlbumReuse.source?.albumMetadata, undefined);
+
+  const repairReuse = await reuseModule.resolveRepairTrackSource(jobInput, {
+    targetPlaylistType: "library",
+  });
+  assert.equal(repairReuse.source?.sourceType, "readonly");
+  assert.equal(repairReuse.source?.sourcePath, path.resolve(compFile));
+
+  const differentAlbumStrict = await reuseModule.resolveReusableTrackSource(
+    {
+      ...jobInput,
+      albumName: "Wet Will Always Dry",
+      albumMbid: "bbbbbbbb-2222-4222-8222-222222222222",
+    },
+    {
+      targetPlaylistType: "library",
+      anyAlbum: false,
+    },
+  );
+  assert.equal(differentAlbumStrict.source, null);
+
+  const differentAlbumPlaylist = await reuseModule.resolveReusableTrackSource(
+    {
+      ...jobInput,
+      albumName: "Wet Will Always Dry",
+      albumMbid: "bbbbbbbb-2222-4222-8222-222222222222",
+    },
+    {
+      targetPlaylistType: "library",
+      anyAlbum: true,
+    },
+  );
+  assert.equal(differentAlbumPlaylist.source?.sourcePath, path.resolve(compFile));
+  assert.equal(
+    differentAlbumPlaylist.source?.albumMetadata?.artistMbid,
+    "c27d4389-390e-497c-9a41-dd446ace742c",
+  );
+
+  const blawan = libraryStore.upsertLibraryArtist({
+    identityKey: "mbid:c27d4389-390e-497c-9a41-dd446ace742c",
+    mbid: "c27d4389-390e-497c-9a41-dd446ace742c",
+    name: "Blawan",
+  });
+  const ownAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:cccccccc-3333-4333-8333-333333333333",
+    releaseGroupMbid: "cccccccc-3333-4333-8333-333333333333",
+    artistId: blawan.id,
+    title: "Other Album",
+  });
+  const ownFile = path.join(downloadRoot, "Blawan", "Other Album", "Bohla.flac");
+  await fs.mkdir(path.dirname(ownFile), { recursive: true });
+  await fs.writeFile(ownFile, "audio");
+  libraryStore.linkLibraryAlbumTrack({ albumId: ownAlbum.id, trackId: blawanTrack.id });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: blawanTrack.id,
+    albumId: ownAlbum.id,
+    source: "aurral",
+    path: ownFile,
+    format: "flac",
+    available: true,
+  });
+
+  const nonLibrarySameAlbumOnly = await reuseModule.resolveReusableTrackSource(
+    {
+      ...jobInput,
+      albumName: "Wet Will Always Dry",
+      albumMbid: "bbbbbbbb-2222-4222-8222-222222222222",
+    },
+    {
+      targetPlaylistType: "static-playlist",
+      anyAlbum: false,
+    },
+  );
+  assert.equal(nonLibrarySameAlbumOnly.source, null);
+
+  const wrongDiscRequest = {
+    artistName: "Blawan",
+    artistMbid: "c27d4389-390e-497c-9a41-dd446ace742c",
+    trackName: "Bohla",
+    albumName: "IOTDXI",
+    albumMbid: "aaaaaaaa-1111-4111-8111-111111111111",
+    discNumber: 2,
+    trackNumber: 1,
+    requestGroupId: "iotdxi-request",
+  };
+  assert.equal(
+    (
+      await reuseModule.resolveReusableTrackSource(wrongDiscRequest, {
+        targetPlaylistType: "library",
+        anyAlbum: false,
+      })
+    ).source,
+    null,
+  );
+  assert.equal(
+    (
+      await reuseModule.resolveRepairTrackSource(wrongDiscRequest, {
+        targetPlaylistType: "library",
+        anyAlbum: false,
+      })
+    ).source,
+    null,
+  );
+
+  const untaggedCompTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "name:blawan:iotdxi:1:11:untagged cut",
+    title: "Untagged Cut",
+    artistName: "Blawan",
+  });
+  const untaggedCompFile = path.join(roRoot, "Various Artists", "IOTDXI", "11-untagged-cut.mp3");
+  await fs.writeFile(untaggedCompFile, "audio");
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: compAlbum.id,
+    trackId: untaggedCompTrack.id,
+    trackNumber: 11,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: untaggedCompTrack.id,
+    albumId: compAlbum.id,
+    source: "readonly",
+    path: untaggedCompFile,
+    format: "mp3",
+    available: true,
+  });
+  const taggedRequest = {
+    artistName: "Blawan",
+    artistMbid: "c27d4389-390e-497c-9a41-dd446ace742c",
+    trackName: "Untagged Cut",
+    trackMbid: "11111111-1111-4111-8111-111111111111",
+    albumName: "IOTDXI",
+    albumMbid: "aaaaaaaa-1111-4111-8111-111111111111",
+    discNumber: 1,
+    trackNumber: 11,
+    requestGroupId: "iotdxi-request",
+  };
+  assert.equal(
+    (
+      await reuseModule.resolveReusableTrackSource(taggedRequest, {
+        targetPlaylistType: "library",
+        anyAlbum: false,
+      })
+    ).source,
+    null,
+  );
+  assert.equal(
+    (
+      await reuseModule.resolveRepairTrackSource(taggedRequest, {
+        targetPlaylistType: "library",
+        anyAlbum: false,
+      })
+    ).source,
+    null,
+  );
+});
+
+test("playlist file reuse preserves parenthesized episode qualifiers and prefers the requested album (#2413)", async () => {
+  const { resolveLibraryTracks } = await import("../../backend/services/libraryTrackLookup.ts");
+  const armin = libraryStore.upsertLibraryArtist({
+    identityKey: "mbid:armin-asot-test",
+    mbid: "armin-asot-test",
+    name: "Armin van Buuren",
+  });
+  const asot1095 = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:asot-1095",
+    releaseGroupMbid: "asot-1095",
+    artistId: armin.id,
+    title: "A State of Trance Episode 1095",
+  });
+  const asot1300 = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:asot-1300",
+    releaseGroupMbid: "asot-1300",
+    artistId: armin.id,
+    title: "A State of Trance Episode 1300",
+  });
+  const ep1095IntroPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "A State of Trance Episode 1095",
+    "01 - A State of Trance (ASOT 1095) (Intro).flac",
+  );
+  const ep1095SharedPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "A State of Trance Episode 1095",
+    "02 - Track Recap.flac",
+  );
+  const ep1300SharedPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "A State of Trance Episode 1300",
+    "02 - Track Recap.flac",
+  );
+  for (const file of [ep1095IntroPath, ep1095SharedPath, ep1300SharedPath]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "audio");
+  }
+  const addEpTrack = (
+    albumId: number,
+    identityKey: string,
+    title: string,
+    filePath: string,
+    trackNumber: number,
+  ) => {
+    const track = libraryStore.upsertLibraryTrack({
+      identityKey,
+      title,
+      artistName: "Armin van Buuren",
+    });
+    libraryStore.linkLibraryAlbumTrack({ albumId, trackId: track.id, trackNumber });
+    libraryStore.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId,
+      source: "aurral",
+      path: filePath,
+      format: "flac",
+      available: true,
+    });
+    return track;
+  };
+  addEpTrack(
+    asot1095.id,
+    "name:asot1095:intro",
+    "A State of Trance (ASOT 1095) (Intro)",
+    ep1095IntroPath,
+    1,
+  );
+  addEpTrack(asot1095.id, "name:asot1095:recap", "Track Recap", ep1095SharedPath, 2);
+  addEpTrack(asot1300.id, "name:asot1300:recap", "Track Recap", ep1300SharedPath, 2);
+
+  const differentEpisode = await reuseTrackForPlaylist(
+    {
+      artistName: "Armin van Buuren",
+      trackName: "A State of Trance (ASOT 1300) (Intro)",
+      albumName: "A State of Trance Episode 1300",
+    },
+    "static-playlist",
+    { downloadRoot, skipHistory: true },
+  );
+  assert.equal(differentEpisode.reused, false);
+
+  const [resolved] = resolveLibraryTracks([
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Track Recap",
+      albumName: "A State of Trance Episode 1300",
+    },
+  ]);
+  assert.equal(resolved?.file?.path, ep1300SharedPath);
+
+  const ep1095MbidPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "A State of Trance Episode 1095",
+    "03 - Shared Anthem.flac",
+  );
+  const ep1300MbidPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "A State of Trance Episode 1300",
+    "03 - Shared Anthem.flac",
+  );
+  for (const file of [ep1095MbidPath, ep1300MbidPath]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "audio");
+  }
+  const sharedRecording = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:asot-shared-rec",
+    mbid: "asot-shared-rec",
+    title: "Shared Anthem",
+    artistName: "Armin van Buuren",
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: asot1095.id,
+    trackId: sharedRecording.id,
+    trackNumber: 3,
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: asot1300.id,
+    trackId: sharedRecording.id,
+    trackNumber: 3,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: sharedRecording.id,
+    albumId: asot1095.id,
+    source: "aurral",
+    path: ep1095MbidPath,
+    format: "flac",
+    available: true,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: sharedRecording.id,
+    albumId: asot1300.id,
+    source: "aurral",
+    path: ep1300MbidPath,
+    format: "flac",
+    available: true,
+  });
+
+  const [resolvedByMbid, resolvedByPath] = resolveLibraryTracks([
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Shared Anthem",
+      trackMbid: "asot-shared-rec",
+      albumName: "A State of Trance Episode 1300",
+    },
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Shared Anthem",
+      trackMbid: "asot-shared-rec",
+      albumName: "A State of Trance Episode 1300",
+      filePath: ep1095MbidPath,
+    },
+  ]);
+  assert.equal(resolvedByMbid?.file?.path, ep1300MbidPath);
+  assert.equal(resolvedByMbid?.albumName, "A State of Trance Episode 1300");
+  assert.equal(resolvedByPath?.file?.path, ep1095MbidPath);
+  assert.equal(resolvedByPath?.albumName, "A State of Trance Episode 1095");
+
+  const [missingEpisode] = resolveLibraryTracks([
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Track Recap",
+      albumName: "A State of Trance Episode 1400",
+    },
+  ]);
+  assert.equal(missingEpisode, null);
+
+  const wrongEpisodeReuse = await reuseTrackForPlaylist(
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Track Recap",
+      albumName: "A State of Trance Episode 1400",
+    },
+    "static-playlist",
+    { downloadRoot, skipHistory: true },
+  );
+  assert.equal(wrongEpisodeReuse.reused, false);
+
+  const [conflictingMbid] = resolveLibraryTracks([
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Track Recap",
+      albumName: "A State of Trance Episode 1300",
+      albumMbid: "other-release-group-mbid",
+    },
+  ]);
+  assert.equal(conflictingMbid, null);
+
+  const { findLibraryCopies } = await import("../../backend/services/libraryTrackLookup.ts");
+  const offAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:trance-hits",
+    releaseGroupMbid: "trance-hits",
+    artistId: armin.id,
+    title: "Trance Hits",
+  });
+  const offAlbumPath = path.join(
+    downloadRoot,
+    "Armin van Buuren",
+    "Trance Hits",
+    "01 - Track Recap.flac",
+  );
+  await fs.mkdir(path.dirname(offAlbumPath), { recursive: true });
+  await fs.writeFile(offAlbumPath, "audio");
+  const offTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "name:trance-hits:recap",
+    title: "Track Recap",
+    artistName: "Armin van Buuren",
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: offAlbum.id,
+    trackId: offTrack.id,
+    trackNumber: 1,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: offTrack.id,
+    albumId: offAlbum.id,
+    source: "aurral",
+    path: offAlbumPath,
+    format: "flac",
+    durationMs: 200_000,
+    available: true,
+  });
+  db.prepare("UPDATE library_media_files SET duration_ms = ? WHERE path = ?").run(
+    204_000,
+    ep1300SharedPath,
+  );
+  const copies = findLibraryCopies({
+    artistName: "Armin van Buuren",
+    trackName: "Track Recap",
+    albumName: "A State of Trance Episode 1300",
+    albumMbid: "asot-1300",
+    durationMs: 200_000,
+  });
+  assert.equal(copies[0]?.file.path, ep1300SharedPath);
+
+  const conflictingCopy = findLibraryCopies({
+    artistName: "Armin van Buuren",
+    trackName: "Track Recap",
+    albumName: "A State of Trance Episode 1300",
+    albumMbid: "other-release-group-mbid",
+    durationMs: 200_000,
+  });
+  assert.equal(
+    conflictingCopy.some((entry) => entry.file.path === ep1300SharedPath),
+    false,
+  );
+
+  const existingLibraryJobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "Armin van Buuren",
+      trackName: "Track Recap",
+      albumName: "A State of Trance Episode 1300",
+      albumMbid: "asot-1300",
+    },
+    "library",
+  );
+  assert.ok(existingLibraryJobId);
+  downloadTracker.setDone(existingLibraryJobId, ep1300SharedPath, "A State of Trance Episode 1300");
+  const { linkTracksToLibrary } =
+    await import("../../backend/services/playlists/playlistLibrary.ts");
+  const linked = await linkTracksToLibrary(
+    [
+      {
+        artistName: "Armin van Buuren",
+        trackName: "Track Recap",
+        albumName: "A State of Trance Episode 1400",
+        albumMbid: "asot-1400",
+        canonicalJobId: existingLibraryJobId,
+        artistMbid: null,
+        trackMbid: null,
+        releaseYear: null,
+        durationMs: 200_000,
+        artistAliases: [],
+        reason: null,
+      },
+    ],
+    { startedByPlaylist: "playlist-conflict-test", download: false },
+  );
+  assert.notEqual(linked.tracks[0]?.canonicalJobId, existingLibraryJobId);
 });

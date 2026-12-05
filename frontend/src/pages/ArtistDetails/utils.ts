@@ -1,4 +1,5 @@
 import { RELEASE_LIST_VIEW_MODE_KEY } from "./constants.ts";
+import { formatAlbumDuration } from "../library/libraryShared.tsx";
 import { TAG_COLORS } from "../../utils/discoverUtils.ts";
 import { formatDate } from "../../utils/dateTime.ts";
 import { isNewRelease } from "../../../../lib/releaseDate.ts";
@@ -18,6 +19,7 @@ export type ReleaseGroup = Partial<
   Omit<LegacyReleaseGroupSummary, "artist-credit" | "listenerCount">
 > & {
   "artist-credit"?: { name?: string; artist?: { id?: string; name?: string } }[];
+  typeKnown?: boolean;
   mbid?: string | null;
   releaseDate?: string | null;
   firstReleaseDate?: string | null;
@@ -257,18 +259,11 @@ export const sumTrackDurationMs = (tracks: ReleaseTrack[] | null | undefined = [
     return Number.isFinite(length) && length > 0 ? total + length : total;
   }, 0);
 
-export const formatAlbumDuration = (durationMs: number) => {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) return "";
-  const totalSeconds = Math.floor(durationMs / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  if (hours > 0) return `${hours} hr ${minutes} min`;
-  return `${minutes} min`;
-};
+export { formatAlbumDuration };
 
-const getReleaseTypeLabel = (release: ReleaseGroup | null | undefined) => {
+export const getReleaseTypeLabel = (release: ReleaseGroup | null | undefined) => {
   const types = [
-    release?.["primary-type"],
+    release?.typeKnown === false ? null : release?.["primary-type"],
     ...(Array.isArray(release?.["secondary-types"]) ? release["secondary-types"] : []),
   ].filter(Boolean);
   return types.length ? types.join(" · ") : null;

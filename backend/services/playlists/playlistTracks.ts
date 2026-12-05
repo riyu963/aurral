@@ -29,6 +29,8 @@ export interface PlaylistTrackInput {
   reason?: unknown;
   canonicalJobId?: unknown;
   libraryJobId?: unknown;
+  libraryTrackId?: unknown;
+  libraryAlbumId?: unknown;
   membershipId?: unknown;
   addedByUserId?: unknown;
 }
@@ -64,6 +66,8 @@ export const normalizePlaylistTrack = (track: PlaylistTrackInput | null | undefi
     : [];
   const reason = String(track.reason ?? "").trim();
   const canonicalJobId = String(track.canonicalJobId ?? track.libraryJobId ?? "").trim();
+  const libraryTrackId = positiveInteger(track.libraryTrackId);
+  const libraryAlbumId = positiveInteger(track.libraryAlbumId);
   const membershipId = String(track.membershipId || "").trim();
   const addedByUserId = positiveInteger(track.addedByUserId);
   return {
@@ -81,6 +85,8 @@ export const normalizePlaylistTrack = (track: PlaylistTrackInput | null | undefi
     ...(trackNumber && { trackNumber }),
     ...(discNumber && { discNumber }),
     ...(canonicalJobId && { canonicalJobId }),
+    ...(libraryTrackId && { libraryTrackId }),
+    ...(libraryAlbumId && { libraryAlbumId }),
     ...(membershipId && { membershipId }),
     ...(addedByUserId && { addedByUserId }),
   };
@@ -161,7 +167,8 @@ export const pairJobsWithPlaylistTracks = <T extends PlaylistJob>(
   const unmatchedJobs = new Map(sortJobsByCreatedAt(jobs).map((job) => [job.id, job]));
   const trackList = Array.isArray(tracks) ? tracks : [];
   const pairedJobs = trackList.map((track) => {
-    const job = unmatchedJobs.get(String(track?.canonicalJobId || ""));
+    const key = String(track?.canonicalJobId || track?.membershipId || "");
+    const job = unmatchedJobs.get(key);
     if (!job || recordingsConflict(job, track)) return null;
     unmatchedJobs.delete(job.id);
     return job;

@@ -26,6 +26,7 @@ const [
   { processPlaylistOperation },
   { systemTask },
   { systemTaskQueue },
+  { saveReadOnlyFolderPaths },
 ] = await setupIsolatedBackend(
   "aurral-wanted-monitoring",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -41,6 +42,7 @@ const [
   () => import("../../backend/services/playlists/playlistOperations.ts"),
   () => import("../../backend/services/jobs/systemTasks.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
+  () => import("../../backend/services/libraryFolders.ts"),
 );
 
 const server = await listen(
@@ -264,6 +266,86 @@ test("Wanted reports jobs by their track's monitoring, whatever the album's", as
     ].map((jobId) => monitoredById.get(jobId)),
     [true, false, false, true, false, false, true],
   );
+
+  const wantedIds = (await request<{ id: string }[]>("/api/playlists/wanted")).map((job) => job.id);
+  assert.deepEqual(
+    new Set(wantedIds),
+    new Set([monitoredMissing, monitoredFile, monitoredTrackInUnmonitoredAlbum]),
+  );
+});
+
+test("/api/playlists/wanted returns only missing and cutoff-unmet jobs with active upgrade state", async () => {
+  const readOnlyRoot = path.join(managedRoot, "readonly");
+  await fs.mkdir(readOnlyRoot, { recursive: true });
+  saveReadOnlyFolderPaths([readOnlyRoot]);
+  try {
+    const missingJob = await createLibraryJob({ state: "failed" });
+    const cutoffJob = await createLibraryJob();
+    const upgradedCutoffJob = await createLibraryJob();
+    const unclassifiedCutoffJob = await createLibraryJob();
+    downloadTracker.updateQuality(unclassifiedCutoffJob, { tier: null, format: null });
+
+    const preferredJob = await createLibraryJob();
+    downloadTracker.updateQuality(preferredJob, { tier: "flac-standard", format: "flac" });
+
+    const externalFile = path.join(readOnlyRoot, "external.mp3");
+    await fs.writeFile(externalFile, "audio");
+    const externalJob = downloadTracker.addJob(
+      { artistName: "External Artist", trackName: "External Track", albumName: "External Album" },
+      "library",
+    );
+    assert.ok(externalJob);
+    downloadTracker.setDone(externalJob, externalFile, "External Album");
+    downloadTracker.updateQuality(externalJob, { tier: "mp3-128", format: "mp3" });
+
+    const activeUpgrade = downloadTracker.addUpgradeJob(getJob(upgradedCutoffJob));
+    assert.ok(activeUpgrade);
+    const failedUpgrade = downloadTracker.addUpgradeJob(getJob(cutoffJob));
+    assert.ok(failedUpgrade);
+    downloadTracker.setFailed(failedUpgrade, "No upgrade found");
+
+    db.prepare("UPDATE download_jobs SET created_at = ? WHERE id = ?").run(1000, missingJob);
+    db.prepare("UPDATE download_jobs SET created_at = ?, track_name = ? WHERE id = ?").run(
+      2000,
+      "Alpha",
+      cutoffJob,
+    );
+    db.prepare("UPDATE download_jobs SET created_at = ?, track_name = ? WHERE id = ?").run(
+      2000,
+      "Beta",
+      upgradedCutoffJob,
+    );
+    db.prepare("UPDATE download_jobs SET created_at = ? WHERE id = ?").run(
+      3000,
+      unclassifiedCutoffJob,
+    );
+
+    const wanted = await request<
+      {
+        id: string;
+        monitored: boolean;
+        albumTrackTitles?: unknown;
+      }[]
+    >("/api/playlists/wanted");
+
+    assert.deepEqual(
+      wanted.map((job) => job.id),
+      [unclassifiedCutoffJob, cutoffJob, missingJob],
+    );
+    const byId = new Map(wanted.map((job) => [job.id, job]));
+    assert.equal(byId.has(upgradedCutoffJob), false);
+    assert.equal(byId.has(cutoffJob), true);
+    assert.equal("albumTrackTitles" in byId.get(missingJob)!, false);
+
+    downloadTracker.setFailed(activeUpgrade, "No upgrade found");
+    const wantedAfterFailure = await request<{ id: string }[]>("/api/playlists/wanted");
+    assert.deepEqual(
+      wantedAfterFailure.map((job) => job.id),
+      [unclassifiedCutoffJob, cutoffJob, upgradedCutoffJob, missingJob],
+    );
+  } finally {
+    saveReadOnlyFolderPaths([]);
+  }
 });
 
 test("Search all in Wanted skips unmonitored tracks and keeps monitored tracks of unmonitored albums", async () => {
@@ -374,6 +456,133 @@ test("a Library track opens a manual replacement search on the job that filed it
     `/api/playlists/jobs/${job.id}/manual-search/sources?mode=replacement`,
   );
   assert.ok(sources.sources.some((source) => source.id === "slskd"));
+});
+
+test("Wanted skips external done files outside the Library folder while keeping owned ones", async () => {
+  const ownedId = await createLibraryJob();
+  const externalId = downloadTracker.addJob(
+    { artistName: "External Artist", trackName: "External Song" },
+    "library",
+  );
+  assert.ok(externalId);
+  downloadTracker.setDone(externalId, "/outside/external-song.mp3");
+
+  const candidates = downloadTracker.getWantedCandidates(["flac-hires", "flac-standard"], {
+    downloadRoot: managedRoot,
+  });
+  assert.equal(
+    candidates.some((job) => job.id === ownedId),
+    true,
+  );
+  assert.equal(
+    candidates.some((job) => job.id === externalId),
+    false,
+  );
+
+  const wanted = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.deepEqual(
+    wanted.map((job) => job.id),
+    [ownedId],
+  );
+});
+
+test("reused Library files inherit quality and upgrade checks heal unclassified duplicates sharing a path", async () => {
+  const originalId = await createLibraryJob();
+  const original = getJob(originalId);
+  assert.ok(original.finalPath);
+  downloadTracker.updateQuality(originalId, {
+    tier: "flac-standard",
+    format: "flac",
+    sampleRate: 44100,
+    bitDepth: 16,
+    checkedAt: Date.now(),
+  });
+
+  const reusedId = downloadTracker.addJob(
+    {
+      artistName: original.artistName,
+      trackName: original.trackName,
+      albumName: original.albumName,
+    },
+    "library",
+  );
+  assert.ok(reusedId);
+  downloadTracker.setDone(reusedId, original.finalPath, original.albumName, null, {
+    reusedLibraryFile: true,
+  });
+  assert.equal(getJob(reusedId).qualityTier, "flac-standard");
+  assert.ok(getJob(reusedId).qualityCheckedAt != null);
+
+  db.prepare(
+    "UPDATE download_jobs SET quality_tier = NULL, quality_checked_at = NULL WHERE id = ?",
+  ).run(reusedId);
+  const wantedBefore = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.deepEqual(wantedBefore, []);
+
+  const { runQualityUpgradeCheck } =
+    await import("../../backend/services/qualityProfileService.ts");
+  await runQualityUpgradeCheck({ force: true, playlistIds: ["library"], limit: null });
+  assert.equal(getJob(reusedId).qualityTier, "flac-standard");
+  assert.ok(getJob(reusedId).qualityCheckedAt != null);
+
+  const wantedAfter = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.deepEqual(wantedAfter, []);
+
+  const mediaOnlyJobId = await createLibraryJob();
+  const mediaOnlyJob = getJob(mediaOnlyJobId);
+  assert.ok(mediaOnlyJob.finalPath);
+  downloadTracker.removeJob(mediaOnlyJobId);
+  db.prepare("UPDATE library_media_files SET quality_json = ? WHERE path = ?").run(
+    JSON.stringify({ format: "flac", sampleRate: 44100, bitsPerSample: 16 }),
+    mediaOnlyJob.finalPath,
+  );
+  const reusedFromMediaId = downloadTracker.addJob(
+    {
+      artistName: mediaOnlyJob.artistName,
+      trackName: mediaOnlyJob.trackName,
+      albumName: mediaOnlyJob.albumName,
+    },
+    "library",
+  );
+  assert.ok(reusedFromMediaId);
+  downloadTracker.setDone(reusedFromMediaId, mediaOnlyJob.finalPath, mediaOnlyJob.albumName, null, {
+    reusedLibraryFile: true,
+  });
+  assert.equal(getJob(reusedFromMediaId).qualityTier, "flac-standard");
+});
+
+test("Cutoff unmet deduplicates by file path and hides all siblings while any upgrade for that file is active", async () => {
+  const firstId = await createLibraryJob();
+  const first = getJob(firstId);
+  assert.ok(first.finalPath);
+
+  const siblingId = downloadTracker.addJob(
+    { artistName: first.artistName, trackName: first.trackName, albumName: first.albumName },
+    "library",
+  );
+  assert.ok(siblingId);
+  downloadTracker.setDone(siblingId, first.finalPath, first.albumName, null, {
+    reusedLibraryFile: true,
+  });
+
+  downloadTracker.updateQuality(firstId, { tier: "mp3-192", format: "mp3", bitrateKbps: 192 });
+  assert.equal(getJob(siblingId).qualityTier, "mp3-192");
+
+  const wantedBefore = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.equal(wantedBefore.length, 1);
+
+  const upgradeId = downloadTracker.addUpgradeJob(getJob(firstId));
+  assert.ok(upgradeId);
+  const wantedWhilePending = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.deepEqual(wantedWhilePending, []);
+
+  downloadTracker.setBlocked(upgradeId, "Needs review");
+  const wantedWhileBlocked = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.deepEqual(wantedWhileBlocked, []);
+
+  downloadTracker.setFailed(upgradeId, "No upgrade found");
+  const wantedAfterFailure = await request<{ id: string }[]>("/api/playlists/wanted");
+  assert.equal(wantedAfterFailure.length, 1);
 });
 
 function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {

@@ -1,0 +1,200 @@
+import {
+  isDownloadJobCancelled,
+  isJobCancellationRunning,
+  isPipelinePayloadCancelled,
+  restoreDownloadJobCancellations,
+} from "./downloadCancellation.ts";
+import fs from "fs/promises";
+import path from "path";
+import type { LibraryMediaFilesRow } from "../../db/rows.ts";
+import { classifyLibraryFileQuality } from "../qualityProfile.ts";
+import { db } from "../../config/db-sqlite.ts";
+import { downloadTracker, type DownloadJob } from "./downloadTracker.ts";
+import { noPlaylistDownloadedFile, refreshPlaylistAfterReuse } from "./fileReuse.ts";
+import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
+import { recordTrackJobCompleted } from "../aurralHistoryService.ts";
+import { recordRequestGroupDownloaded } from "../aurralHistoryRequests.ts";
+
+// A missing track can be linked to a file that is already in the Library, so
+// Aurral stops searching for it. The file stays where it is and is treated as
+// reused: removing the track or its playlist never deletes it.
+
+export class LinkLibraryFileError extends Error {
+  readonly status: 404 | 409;
+  constructor(message: string, status: 404 | 409) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export type LibraryFileMatch = {
+  fileId: number;
+  title: string;
+  artistName: string | null;
+  albumTitle: string | null;
+  format: string | null;
+  durationMs: number | null;
+};
+
+const SEARCH_LIMIT = 25;
+const MAX_TERMS = 6;
+
+const escapeLike = (value: string) => value.replace(/[\\%_]/g, (match) => `\\${match}`);
+
+// Finds available Library files for a query, best match first: files whose
+// title, artist, or album contain more of the query's words rank higher, so
+// "Neon Coast (Radio Edit)" still finds "Neon Coast". Punctuation is ignored.
+export function searchLibraryFiles(query: string, limit = SEARCH_LIMIT): LibraryFileMatch[] {
+  const terms = [
+    ...new Set(
+      String(query || "")
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}']+/u)
+        .filter((term) => term.length > 1 || /\p{N}/u.test(term)),
+    ),
+  ].slice(0, MAX_TERMS);
+  if (terms.length === 0) return [];
+  const matches = terms.map(
+    () =>
+      "(CASE WHEN t.title LIKE ? ESCAPE '\\' OR COALESCE(f.artist_tag, t.artist_name, '') LIKE ? ESCAPE '\\' OR COALESCE(a.title, '') LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)",
+  );
+  const params = terms.flatMap((term) => {
+    const pattern = `%${escapeLike(term)}%`;
+    return [pattern, pattern, pattern];
+  });
+  return db
+    .prepare<unknown[], LibraryFileMatch>(
+      `SELECT fileId, title, artistName, albumTitle, format, durationMs FROM (
+         SELECT f.id AS fileId, t.title AS title,
+                COALESCE(f.artist_tag, t.artist_name) AS artistName,
+                a.title AS albumTitle, f.format AS format, f.duration_ms AS durationMs,
+                ${matches.join(" + ")} AS score
+           FROM library_media_files f
+           JOIN library_tracks t ON t.id = f.track_id
+           LEFT JOIN library_albums a ON a.id = f.album_id
+          WHERE f.available = 1 AND f.source != 'friend')
+        WHERE score > 0
+        ORDER BY score DESC, title COLLATE NOCASE, artistName COLLATE NOCASE, fileId
+        LIMIT ?`,
+    )
+    .all(...params, Math.max(1, Math.min(limit, 100)));
+}
+
+// A disk import copies its file before it marks the track done, so it marks the
+// track here meanwhile and a link leaves that track alone. Both run in the
+// download owner process.
+const tracksBeingImported = new Set<string>();
+
+export async function whileImportingTrack<T>(jobId: string, operation: () => Promise<T>) {
+  tracksBeingImported.add(jobId);
+  try {
+    return await operation();
+  } finally {
+    tracksBeingImported.delete(jobId);
+  }
+}
+
+// Tracks that can be linked: missing ones in Wanted, and ones saved without a
+// download.
+export const canLinkLibraryFile = (job: DownloadJob | null | undefined): job is DownloadJob =>
+  Boolean(
+    job &&
+    !job.upgradeForJobId &&
+    !downloadTracker._isCancelledAlbumJob(job) &&
+    (job.status === "failed" || job.status === "saved" || job.status === "cancelled"),
+  );
+
+export async function linkLibraryFileToJob(jobId: string, fileId: number) {
+  const job = downloadTracker.getJob(jobId);
+  if (!job) throw new LinkLibraryFileError("Track not found", 404);
+  if (!canLinkLibraryFile(job)) {
+    throw new LinkLibraryFileError("Only a missing track can be linked to a file", 409);
+  }
+  const file = db
+    .prepare<
+      [number],
+      Pick<LibraryMediaFilesRow, "path" | "source" | "quality_json"> & { albumTitle: string | null }
+    >(
+      `SELECT f.path, f.source, f.quality_json, a.title AS albumTitle
+         FROM library_media_files f
+         LEFT JOIN library_albums a ON a.id = f.album_id
+        WHERE f.id = ? AND f.available = 1 AND f.source != 'friend'`,
+    )
+    .get(fileId);
+  if (!file) throw new LinkLibraryFileError("Library file not found", 404);
+  const finalPath = path.resolve(file.path);
+  const stat = await fs.stat(finalPath).catch(() => null);
+  if (!stat?.isFile()) {
+    throw new LinkLibraryFileError("Aurral cannot read that file. Rescan the Library.", 409);
+  }
+  // Linking takes no download lock: it changes one track in one transaction,
+  // so it never waits behind another track's import. A deletion, cancellation,
+  // or retry marks its tracks and playlist before it takes the locks and keeps
+  // a record of its cleanup until it is done, and those are checked here
+  // instead.
+  const owner = job.playlistId || job.playlistType;
+  const linked = db
+    .transaction(() => {
+      const current = downloadTracker.getJob(job.id);
+      if (
+        !canLinkLibraryFile(current) ||
+        tracksBeingImported.has(current.id) ||
+        (current.playlistId || current.playlistType) !== owner ||
+        isPipelinePayloadCancelled({
+          playlistId: owner,
+          playlistGeneration: current.playlistGeneration,
+        }) ||
+        (current.status !== "cancelled" && isDownloadJobCancelled(current.id)) ||
+        isJobCancellationRunning(current.id)
+      ) {
+        return false;
+      }
+      if (current.status === "cancelled") restoreDownloadJobCancellations([current.id]);
+      return downloadTracker.setDone(
+        current.id,
+        finalPath,
+        file.albumTitle || current.albumName || null,
+        file.source === "aurral" ? null : file.path,
+        {
+          reusedLibraryFile: noPlaylistDownloadedFile(finalPath, current.id),
+          quality: { ...classifyLibraryFileQuality(file), upgradeCheckedAt: null },
+        },
+      );
+    })
+    .immediate();
+  if (!linked) throw new LinkLibraryFileError("The track changed. Reload and try again.", 409);
+  const linkedJob = downloadTracker.getJob(job.id);
+  if (linkedJob) {
+    recordTrackJobCompleted(linkedJob, "Reused");
+    if (linkedJob.requestGroupId) {
+      await recordRequestGroupDownloaded(linkedJob.requestGroupId, finalPath);
+    }
+  }
+  await refreshPlaylistAfterReuse(
+    [job.playlistType, ...flowPlaylistConfig.getStaticPlaylistIdsUsingJobs([job.id])],
+    job.playlistType === "library",
+    [finalPath],
+  );
+  return linkedJob;
+}
+
+export type LinkLibraryFileResult =
+  | { ok: true; status: string }
+  | { ok: false; status: 404 | 409; error: string };
+
+// The same as linkLibraryFileToJob, as a plain result that can be sent
+// between processes.
+export async function runLinkLibraryFile(
+  jobId: string,
+  fileId: number,
+): Promise<LinkLibraryFileResult> {
+  try {
+    const job = await linkLibraryFileToJob(jobId, fileId);
+    return { ok: true, status: job?.status ?? "done" };
+  } catch (error) {
+    if (error instanceof LinkLibraryFileError) {
+      return { ok: false, status: error.status, error: error.message };
+    }
+    throw error;
+  }
+}

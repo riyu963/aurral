@@ -25,15 +25,17 @@ import {
   Settings,
   LogOut,
   ChevronLeft,
+  Inbox,
+  Search,
 } from "./icons";
 import Sidebar from "./Sidebar";
-import GlobalSearch from "./GlobalSearch";
-import GlobalPlayerBar from "./GlobalPlayerBar";
-import { PlayerRail, usePlayerRail } from "./PlayerQueue";
+import DesktopHistoryButtons from "./DesktopHistoryButtons";
+import { desktop } from "../utils/desktop.ts";
+import { PlayerRail, usePlayerRail } from "./PlayerRailShell";
 import UserProfileMenu from "./UserProfileMenu";
-import InboxMenu from "./InboxMenu";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import { useAuth } from "../contexts/AuthContext";
-import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useAudioActive } from "../contexts/audioQueueContext";
 import { SettingsLink, readSettingsPath, withoutSettingsParam } from "../navigation/settingsRoute";
 import { useModalDialog } from "../hooks/useModalDialog.ts";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
@@ -53,6 +55,41 @@ const MOBILE_SHEET_EXIT_MS = 180;
 const PLAYER_MINIMIZED_KEY = "playerMinimized";
 
 const SettingsModal = lazy(() => import("../pages/Settings/SettingsModal"));
+const GlobalPlayerBar = lazy(() => import("./GlobalPlayerBar"));
+const GlobalSearch = lazy(() => import("./GlobalSearch"));
+const InboxMenu = lazy(() => import("./InboxMenu"));
+
+const GlobalSearchPlaceholder = () => (
+  <div className="global-search" aria-hidden="true">
+    <div className="global-search__box global-search__box--unified">
+      <div className="global-search__input-wrap global-search__input-wrap--unified">
+        <Search className="global-search__icon" />
+        <input
+          type="text"
+          readOnly
+          tabIndex={-1}
+          value=""
+          aria-label="Search music, artists, or tags"
+          className="global-search__input"
+        />
+        <div className="global-search__placeholder">
+          <span className="global-search__scope-label--short">Search</span>
+          <span className="global-search__scope-label--full">Type</span>
+          <span className="global-search__key">/</span>
+          <span className="global-search__scope-label--full">to search</span>
+        </div>
+      </div>
+    </div>
+  </div>
+);
+
+const InboxMenuPlaceholder = () => (
+  <div className="app-inbox-menu" aria-hidden="true">
+    <span className="app-header-link app-inbox-menu__trigger">
+      <Inbox aria-hidden="true" />
+    </span>
+  </div>
+);
 
 type ScrollbarDrag = { pointerId: number; grabOffset: number };
 type SidebarResizeSession = { pointerId: number; left: number; grabOffset: number };
@@ -111,6 +148,7 @@ function Layout({ children, headerActions }: LayoutProps) {
       localStorage.setItem(PLAYER_MINIMIZED_KEY, String(minimized));
     } catch {}
   }, []);
+  const afterPaint = useAfterPaint();
   const rail = usePlayerRail();
   const hasRail = useMediaQuery("(min-width: 768px)");
   const location = useLocation();
@@ -123,7 +161,7 @@ function Layout({ children, headerActions }: LayoutProps) {
   const { isDiscoverSectionActive } = useDiscoverRecent();
   const sectionBarRef = useRef<HTMLElement>(null);
   const { authRequired, canLogOut, logout, user, bootstrap } = useAuth();
-  const { isActive: isPlayerActive } = useAudioQueue();
+  const isPlayerActive = useAudioActive();
   const isArtistDetailsRoute = /^\/artist\/[^/]+(\/(albums|appears-on))?$/.test(location.pathname);
   const settingsOpen = readSettingsPath(location.search) !== null;
   const pageSearch = withoutSettingsParam(location.search);
@@ -542,6 +580,8 @@ function Layout({ children, headerActions }: LayoutProps) {
             </button>
           ) : null}
 
+          {desktop ? <DesktopHistoryButtons platform={desktop.platform} /> : null}
+
           {sectionNav ? (
             <nav className="app-topbar-tabs" aria-label={sectionNav.label}>
               {sidebarMode === "icons" ? (
@@ -561,10 +601,32 @@ function Layout({ children, headerActions }: LayoutProps) {
             </nav>
           ) : null}
 
-          <GlobalSearch />
+          {afterPaint ? (
+            <Suspense fallback={<GlobalSearchPlaceholder />}>
+              <GlobalSearch />
+            </Suspense>
+          ) : (
+            <GlobalSearchPlaceholder />
+          )}
 
           <div className="app-header-actions">
-            <InboxMenu />
+            {afterPaint ? (
+              <Suspense
+                fallback={
+                  bootstrap?.inboxEnabled !== false &&
+                  Number.isInteger(Number(user?.id)) &&
+                  Number(user!.id) > 0 ? (
+                    <InboxMenuPlaceholder />
+                  ) : null
+                }
+              >
+                <InboxMenu />
+              </Suspense>
+            ) : bootstrap?.inboxEnabled !== false &&
+              Number.isInteger(Number(user?.id)) &&
+              Number(user!.id) > 0 ? (
+              <InboxMenuPlaceholder />
+            ) : null}
             <UserProfileMenu />
             {headerActions}
           </div>
@@ -630,11 +692,15 @@ function Layout({ children, headerActions }: LayoutProps) {
           {hasRail ? <PlayerRail rail={rail} /> : null}
         </div>
 
-        <GlobalPlayerBar
-          minimized={playerMinimized}
-          onMinimizedChange={changePlayerMinimized}
-          rail={rail}
-        />
+        {isPlayerActive ? (
+          <Suspense fallback={null}>
+            <GlobalPlayerBar
+              minimized={playerMinimized}
+              onMinimizedChange={changePlayerMinimized}
+              rail={rail}
+            />
+          </Suspense>
+        ) : null}
 
         {mobileMenuPresence !== "closed" && (
           <div

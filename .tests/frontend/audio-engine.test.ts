@@ -140,6 +140,10 @@ test("preloading the next track adds no audio element", () => {
 
 test("the persistent element keeps normal pause, resume, seek, volume, and mute behavior", () => {
   const { engine, nodes } = setup();
+  const seenPositions: number[] = [];
+  const unsubscribeSeek = engine.subscribeSeek(() => {
+    seenPositions.push(engine.getPosition());
+  });
   engine.setVolume(0.4);
   engine.setMuted(true);
 
@@ -150,11 +154,13 @@ test("the persistent element keeps normal pause, resume, seek, volume, and mute 
   });
   const active = nodes[0];
   assert.ok(active);
+  engine.seek(50);
+  assert.deepEqual(seenPositions, [50]);
   active.readyState = 1;
   active.dispatchEvent(new Event("loadedmetadata"));
   active.dispatchEvent(new Event("canplay"));
 
-  assert.equal(active.currentTime, 42);
+  assert.equal(active.currentTime, 50);
   assert.equal(active.volume, 0.4);
   assert.equal(active.muted, true);
   assert.equal(state(engine), "idle");
@@ -164,8 +170,16 @@ test("the persistent element keeps normal pause, resume, seek, volume, and mute 
   assert.equal(state(engine), "playing");
   engine.seek(75);
   assert.equal(active.currentTime, 75);
+  assert.deepEqual(seenPositions, [50, 75]);
   engine.pause();
   assert.equal(state(engine), "idle");
+
+  active.currentTime = 90;
+  active.dispatchEvent(new Event("seeked"));
+  assert.deepEqual(seenPositions, [50, 75, 90]);
+  unsubscribeSeek();
+  engine.seek(100);
+  assert.deepEqual(seenPositions, [50, 75, 90]);
 });
 
 test("playback state stays truthful through every kind of pause", async () => {
@@ -261,6 +275,139 @@ test("a queued track is levelled only when its loudness arrives before it plays"
     assert.equal(answers.length, 2, answeredAt);
     assert.equal(active.volume, volume, answeredAt);
   }
+});
+
+test("replaying a track applies its cached loudness without another HEAD request", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  const answers: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    (_url: string, { signal }: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+        answers.push(() =>
+          resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } })),
+        );
+      }),
+  );
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const { engine, nodes } = setup();
+  engine.setLeveling(true);
+  engine.setVolume(0.5);
+  const first = "https://aurral.test/api/tracks/first";
+
+  engine.load({ src: first });
+  const active = nodes[0];
+  assert.ok(active);
+  active.start();
+  answers[0]?.();
+  await flushPromises();
+  assert.equal(active.volume, 0.5);
+
+  engine.load({ src: "https://aurral.test/api/tracks/second" });
+  assert.equal(answers.length, 2);
+  engine.load({ src: first });
+  assert.equal(answers.length, 2);
+  assert.equal(active.volume, levelled);
+  await flushPromises();
+
+  assert.equal(active.volume, levelled);
+});
+
+test("repeat-one keeps loudness when the same src loads again", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  const answers: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    (_url: string, { signal }: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+        answers.push(() =>
+          resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } })),
+        );
+      }),
+  );
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const src = "https://aurral.test/api/tracks/repeated";
+
+  for (const answeredAt of ["before the replay", "after the replay"] as const) {
+    answers.length = 0;
+    const { engine, nodes } = setup();
+    engine.setLeveling(true);
+    engine.setVolume(0.5);
+    engine.load({
+      src,
+      onEnd: () => {
+        engine.load({ src });
+      },
+    });
+    const active = nodes[0];
+    assert.ok(active);
+    active.start();
+    if (answeredAt === "before the replay") {
+      answers[0]?.();
+      await flushPromises();
+    }
+
+    active.finish();
+    assert.equal(answers.length, 1, answeredAt);
+    if (answeredAt === "before the replay") {
+      assert.equal(active.volume, levelled, answeredAt);
+    } else {
+      assert.equal(active.volume, 0.5, answeredAt);
+      answers[0]?.();
+    }
+    await flushPromises();
+
+    assert.equal(active.volume, levelled, answeredAt);
+  }
+});
+
+test("repeat-one retries loudness after a failed HEAD request", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  let calls = 0;
+  vi.stubGlobal("fetch", () => {
+    calls += 1;
+    if (calls === 1) return Promise.reject(new Error("offline"));
+    return Promise.resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } }));
+  });
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const src = "https://aurral.test/api/tracks/retry";
+  const { engine, nodes } = setup();
+  engine.setLeveling(true);
+  engine.setVolume(0.5);
+  engine.load({
+    src,
+    onEnd: () => {
+      engine.load({ src });
+    },
+  });
+  const active = nodes[0];
+  assert.ok(active);
+  active.start();
+  await flushPromises();
+  assert.equal(calls, 1);
+  assert.equal(active.volume, 0.5);
+
+  active.finish();
+  await flushPromises();
+  assert.equal(calls, 2);
+  assert.equal(active.volume, levelled);
 });
 
 test("Deezer preview URLs skip loudness HEAD checks and loudness fetches do not follow redirects", async (t) => {

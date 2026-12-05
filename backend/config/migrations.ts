@@ -1,14 +1,29 @@
 import type Database from "better-sqlite3";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import { createAurral3Schema } from "./aurral-3-schema.ts";
 import { NOTIFICATION_EVENTS } from "../../lib/notificationEvents.ts";
+import {
+  DEFAULT_FLOW_SIZE,
+  normalizeFlowMix,
+  normalizeScheduleDays,
+  normalizeScheduleTime,
+  normalizeTextList,
+  normalizeYearRange,
+  type FlowSource,
+} from "../../lib/flows.ts";
 import { isRecord } from "../../lib/isRecord.ts";
 import {
+  artistMbidsFromTag,
   tagValues,
   trackArtistCreditFromTags,
   VARIOUS_ARTISTS_MBID,
 } from "../../lib/artistCredit.ts";
 import { yearFirstReleaseDate } from "../../lib/releaseDate.ts";
+import {
+  dedupePlaylistTracks,
+  type PlaylistTrackInput,
+} from "../services/playlists/playlistTracks.ts";
 import type { LibraryAlbumsRow, LibraryTracksRow, SettingsRow, UsersRow } from "../db/rows.ts";
 
 type Migration = (db: Database.Database) => void;
@@ -115,6 +130,15 @@ const nameUsenetDownloadsBySource: Migration = (db) => {
       AND coalesce(download_client_id, '') <> ''
       AND instr(download_client_id, ':') = 0;
   `);
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('download_jobs') WHERE name = 'denied_remote_sources'",
+      )
+      .get()
+  ) {
+    return;
+  }
   const rows = db
     .prepare<[], { id: string; denied: string }>(
       `SELECT id, denied_remote_sources AS denied FROM download_jobs
@@ -691,6 +715,658 @@ const finishAlbumDeletesThatKeptSharedSongs: Migration = (db) => {
   db.prepare("DELETE FROM settings WHERE key = 'librarySearchIndexVersion'").run();
 };
 
+const dropMetadataCallsAndIndexDownloads: Migration = (db) =>
+  db.exec(`
+    DROP TABLE IF EXISTS metadata_calls;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_owner_type_status
+      ON download_jobs(owner_type, status);
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_final_path
+      ON download_jobs(final_path) WHERE final_path IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_upgrade_for
+      ON download_jobs(upgrade_for_job_id) WHERE upgrade_for_job_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_album_mbid
+      ON download_jobs(album_mbid) WHERE album_mbid IS NOT NULL;
+  `);
+
+// Album status reads an album's download jobs by album MBID, matched trimmed
+// and in any case. See selectByAlbumMbidsStmt in downloadTracker.ts.
+const indexDownloadAlbumKeys: Migration = (db) =>
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_album_key
+      ON download_jobs(lower(trim(album_mbid))) WHERE album_mbid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_unicode_album_mbid
+      ON download_jobs(id)
+      WHERE album_mbid GLOB '*[^ -~]*' OR length(album_mbid) <> length(CAST(album_mbid AS BLOB));
+  `);
+
+const queueDownloadsInDatabase: Migration = (db) => {
+  const hasColumn = db.prepare<[string]>(
+    "SELECT 1 FROM pragma_table_info('download_jobs') WHERE name = ?",
+  );
+  for (const column of ["queue_rank", "retry_cycle"]) {
+    if (!hasColumn.get(column)) {
+      db.exec(`ALTER TABLE download_jobs ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    }
+  }
+  db.exec("UPDATE download_jobs SET owner_type = owner_id WHERE coalesce(owner_type, '') = ''");
+  const setFinalPath = db.prepare<[string, string]>(
+    "UPDATE download_jobs SET final_path = ? WHERE id = ?",
+  );
+  for (const { id, finalPath } of db
+    .prepare<[], { id: string; finalPath: string }>(
+      "SELECT id, final_path AS finalPath FROM download_jobs WHERE coalesce(final_path, '') <> ''",
+    )
+    .all()) {
+    const resolved = path.resolve(finalPath);
+    if (resolved !== finalPath) setFinalPath.run(resolved, id);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_pending_queue
+      ON download_jobs(retry_cycle, queue_rank, created_at)
+      WHERE status = 'pending' AND manual_replacement_search = 0;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_pending_owner_queue
+      ON download_jobs(retry_cycle, owner_type, queue_rank, created_at)
+      WHERE status = 'pending' AND manual_replacement_search = 0;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_download_client_id
+      ON download_jobs(download_client_id) WHERE download_client_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_release_guid
+      ON download_jobs(release_guid) WHERE release_guid IS NOT NULL;
+  `);
+};
+
+const dropUnreadIntegrations: Migration = (db) =>
+  db.exec(`
+    UPDATE settings SET value = json_remove(value, '$.musicbrainz', '$.soulseek')
+    WHERE key = 'integrations' AND json_valid(value) AND json_type(value) = 'object'
+  `);
+
+const indexDownloadQualityTiers: Migration = (db) =>
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_done_quality
+      ON download_jobs(quality_tier)
+      WHERE status = 'done' AND upgrade_for_job_id IS NULL AND final_path IS NOT NULL;
+  `);
+
+const allowHubSignInPerLink: Migration = (db) => {
+  if (
+    db.prepare("SELECT 1 FROM pragma_table_info('hub_links') WHERE name = 'allow_sign_in'").get()
+  ) {
+    return;
+  }
+  db.exec("ALTER TABLE hub_links ADD COLUMN allow_sign_in INTEGER NOT NULL DEFAULT 0");
+};
+
+const addFriendLibraries: Migration = (db) => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS friend_library_grants (
+      grant_id TEXT NOT NULL PRIMARY KEY,
+      account_id TEXT NOT NULL UNIQUE,
+      handle TEXT NOT NULL,
+      accepted INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS connected_friend_libraries (
+      id TEXT NOT NULL PRIMARY KEY,
+      handle TEXT NOT NULL,
+      instance_id TEXT NOT NULL,
+      server_name TEXT,
+      color_slot INTEGER NOT NULL,
+      tunnel_url TEXT,
+      last_revision INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'syncing',
+      track_count INTEGER NOT NULL DEFAULT 0,
+      last_synced_at INTEGER,
+      last_error TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS friend_library_downloads (
+      job_id TEXT NOT NULL PRIMARY KEY,
+      grant_id TEXT NOT NULL,
+      remote_album_id INTEGER NOT NULL,
+      remote_track_id INTEGER NOT NULL,
+      format TEXT,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('library_media_files') WHERE name = 'friend_library_id'",
+      )
+      .get()
+  ) {
+    db.exec(
+      "ALTER TABLE library_media_files ADD COLUMN friend_library_id TEXT REFERENCES connected_friend_libraries(id) ON DELETE CASCADE",
+    );
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_friend_available
+      ON library_media_files (friend_library_id, available)
+      WHERE friend_library_id IS NOT NULL;
+  `);
+};
+
+const addTrackArtistMbids: Migration = (db) => {
+  const hasColumn = db.prepare<[string]>(
+    "SELECT 1 FROM pragma_table_info('library_tracks') WHERE name = ?",
+  );
+  if (!hasColumn.get("artist_mbid")) {
+    db.exec("ALTER TABLE library_tracks ADD COLUMN artist_mbid TEXT");
+  }
+  if (!hasColumn.get("artist_mbids_json")) {
+    db.exec("ALTER TABLE library_tracks ADD COLUMN artist_mbids_json TEXT");
+  }
+  const rows = db
+    .prepare<[], { id: number; raw_ids: unknown }>(`
+      SELECT id,
+        COALESCE(
+          json_extract(metadata_json, '$.tags.mbArtistId'),
+          json_extract(metadata_json, '$.tags.musicbrainz_artistid')
+        ) AS raw_ids
+      FROM library_tracks
+      WHERE artist_mbid IS NULL
+        AND metadata_json IS NOT NULL
+        AND json_valid(metadata_json)
+        AND COALESCE(
+          json_extract(metadata_json, '$.tags.mbArtistId'),
+          json_extract(metadata_json, '$.tags.musicbrainz_artistid')
+        ) IS NOT NULL
+    `)
+    .all();
+  const update = db.prepare<[string, string, number]>(
+    "UPDATE library_tracks SET artist_mbid = ?, artist_mbids_json = ? WHERE id = ?",
+  );
+  for (const row of rows) {
+    if (typeof row.raw_ids !== "string") continue;
+    let parsed: unknown = row.raw_ids;
+    if (row.raw_ids.startsWith("[")) {
+      try {
+        parsed = JSON.parse(row.raw_ids);
+      } catch {
+        parsed = row.raw_ids;
+      }
+    }
+    const mbids = artistMbidsFromTag(parsed);
+    if (mbids.length > 0) update.run(mbids[0]!, JSON.stringify(mbids), row.id);
+  }
+};
+
+const indexMediaCreatedAt: Migration = (db) => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_created_album
+      ON library_media_files (created_at DESC, album_id, source, available);
+  `);
+};
+
+const indexLibraryJobNames: Migration = (db) => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_library_name
+      ON download_jobs (lower(trim(coalesce(track_name, ''))))
+      WHERE owner_type = 'library' AND upgrade_for_job_id IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_download_jobs_library_unicode_name
+      ON download_jobs (id)
+      WHERE owner_type = 'library' AND upgrade_for_job_id IS NULL
+        AND (track_name GLOB '*[^ -~]*' OR length(track_name) <> length(CAST(track_name AS BLOB)));
+  `);
+};
+
+const indexFriendLibraryMedia: Migration = (db) => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_friend_album_available
+      ON library_media_files (friend_library_id, album_id, available, created_at DESC)
+      WHERE source = 'friend' AND friend_library_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_friend_available_created
+      ON library_media_files (friend_library_id, available, created_at DESC, album_id, track_id)
+      WHERE source = 'friend' AND friend_library_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_friend_track_available
+      ON library_media_files (friend_library_id, track_id, available, created_at DESC)
+      WHERE source = 'friend' AND friend_library_id IS NOT NULL;
+  `);
+};
+
+const storePlaylistsInTables: Migration = (db) => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS flows (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      owner_user_id INTEGER,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      auto_download INTEGER NOT NULL DEFAULT 1,
+      record_history INTEGER NOT NULL DEFAULT 1,
+      show_in_library INTEGER NOT NULL DEFAULT 0,
+      schedule_days_json TEXT NOT NULL DEFAULT '[]',
+      schedule_time TEXT NOT NULL DEFAULT '04:00',
+      deep_dive INTEGER NOT NULL DEFAULT 0,
+      recent_listening INTEGER NOT NULL DEFAULT 0,
+      year_from INTEGER,
+      year_to INTEGER,
+      next_run_at INTEGER,
+      last_run_at INTEGER,
+      size INTEGER NOT NULL DEFAULT 25,
+      mix_json TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      exclude_tags_json TEXT NOT NULL DEFAULT '[]',
+      related_artists_json TEXT NOT NULL DEFAULT '[]',
+      discover_preset_id TEXT,
+      description TEXT,
+      lidarr_feed_token TEXT,
+      created_at INTEGER NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_flows_owner ON flows (owner_user_id);
+    CREATE INDEX IF NOT EXISTS idx_flows_due ON flows (enabled, next_run_at) WHERE enabled = 1 AND next_run_at IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS playlists (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      owner_user_id INTEGER,
+      source_name TEXT,
+      source_flow_id TEXT,
+      discover_preset_id TEXT,
+      description TEXT,
+      import_source_json TEXT,
+      record_history INTEGER NOT NULL DEFAULT 1,
+      show_track_availability INTEGER NOT NULL DEFAULT 0,
+      imported_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_playlists_owner ON playlists (owner_user_id);
+
+    CREATE TABLE IF NOT EXISTS playlist_members (
+      playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL,
+      PRIMARY KEY (playlist_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_playlist_members_user ON playlist_members (user_id);
+
+    CREATE TABLE IF NOT EXISTS playlist_tracks (
+      membership_id TEXT NOT NULL,
+      playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      library_track_id INTEGER REFERENCES library_tracks(id) ON DELETE SET NULL,
+      library_album_id INTEGER REFERENCES library_albums(id) ON DELETE SET NULL,
+      canonical_job_id TEXT,
+      artist_name TEXT NOT NULL,
+      track_name TEXT NOT NULL,
+      album_name TEXT,
+      artist_mbid TEXT,
+      album_mbid TEXT,
+      track_mbid TEXT,
+      release_mbid TEXT,
+      release_year TEXT,
+      duration_ms INTEGER,
+      track_number INTEGER,
+      disc_number INTEGER,
+      artist_aliases_json TEXT NOT NULL DEFAULT '[]',
+      reason TEXT,
+      added_by_user_id INTEGER,
+      PRIMARY KEY (playlist_id, membership_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist_position
+      ON playlist_tracks (playlist_id, position);
+    CREATE INDEX IF NOT EXISTS idx_playlist_tracks_canonical_job
+      ON playlist_tracks (canonical_job_id) WHERE canonical_job_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_playlist_tracks_library_track
+      ON playlist_tracks (library_track_id) WHERE library_track_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS playlists_revision (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      revision INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO playlists_revision (id, revision) VALUES (1, 0);
+  `);
+
+  const readSetting = db.prepare<[string], Pick<SettingsRow, "value">>(
+    "SELECT value FROM settings WHERE key = ?",
+  );
+  const parseArray = (key: string): Record<string, unknown>[] => {
+    const raw = readSetting.get(key)?.value;
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter(isRecord) : [];
+    } catch {
+      return [];
+    }
+  };
+  const positiveInt = (value: unknown) => {
+    if (value == null) return null;
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  };
+  const finiteInt = (value: unknown) =>
+    value != null && Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : null;
+
+  const insertFlow = db.prepare(`
+    INSERT OR REPLACE INTO flows (
+      id, name, owner_user_id, enabled, auto_download, record_history, show_in_library,
+      schedule_days_json, schedule_time, deep_dive, recent_listening, year_from, year_to,
+      next_run_at, last_run_at, size, mix_json, tags_json, exclude_tags_json,
+      related_artists_json, discover_preset_id, description, lidarr_feed_token,
+      created_at, position
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?
+    )
+  `);
+  const storedFlows = parseArray("flows");
+  storedFlows.forEach((flow, position) => {
+    const id = String(flow.id || "").trim() || randomUUID();
+    const name = String(flow.name || "").trim() || "Flow";
+    const rawSize = Number(flow.size);
+    const size = Number.isFinite(rawSize) ? Math.max(Math.round(rawSize), 1) : DEFAULT_FLOW_SIZE;
+    const mix = normalizeFlowMix(
+      isRecord(flow.mix) ? (flow.mix as Partial<Record<FlowSource, unknown>>) : null,
+    );
+    const { yearFrom, yearTo } = normalizeYearRange(flow.yearFrom, flow.yearTo);
+    const createdAt = finiteInt(flow.createdAt) ?? Date.now();
+    insertFlow.run(
+      id,
+      name,
+      positiveInt(flow.ownerUserId),
+      flow.enabled === true ? 1 : 0,
+      flow.autoDownload !== false ? 1 : 0,
+      flow.recordHistory !== false ? 1 : 0,
+      flow.showInLibrary === true ? 1 : 0,
+      JSON.stringify(normalizeScheduleDays(flow.scheduleDays)),
+      normalizeScheduleTime(flow.scheduleTime),
+      flow.deepDive === true ? 1 : 0,
+      flow.recentListening === true ? 1 : 0,
+      yearFrom,
+      yearTo,
+      finiteInt(flow.nextRunAt),
+      finiteInt(flow.lastRunAt),
+      size,
+      JSON.stringify(mix),
+      JSON.stringify(normalizeTextList(flow.tags)),
+      JSON.stringify(normalizeTextList(flow.excludeTags)),
+      JSON.stringify(normalizeTextList(flow.relatedArtists)),
+      String(flow.discoverPresetId || "").trim() || null,
+      String(flow.description || "").trim() || null,
+      String(flow.lidarrFeedToken || "").trim() || null,
+      createdAt,
+      position,
+    );
+  });
+
+  const insertPlaylist = db.prepare(`
+    INSERT OR REPLACE INTO playlists (
+      id, name, owner_user_id, source_name, source_flow_id, discover_preset_id,
+      description, import_source_json, record_history, show_track_availability,
+      imported_at, created_at, updated_at, position
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insertMember = db.prepare(
+    "INSERT OR IGNORE INTO playlist_members (playlist_id, user_id) VALUES (?, ?)",
+  );
+  const insertTrack = db.prepare(`
+    INSERT OR REPLACE INTO playlist_tracks (
+      membership_id, playlist_id, position, library_track_id, library_album_id,
+      canonical_job_id, artist_name, track_name, album_name, artist_mbid, album_mbid,
+      track_mbid, release_mbid, release_year, duration_ms, track_number, disc_number,
+      artist_aliases_json, reason, added_by_user_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const libraryMediaByJob = db.prepare<[string], { track_id: number; album_id: number | null }>(`
+    SELECT media.track_id, media.album_id
+    FROM download_jobs AS job
+    JOIN library_media_files AS media ON media.path = job.final_path AND media.available = 1
+    WHERE job.id = ? AND job.final_path IS NOT NULL
+    ORDER BY (media.source != 'flow') DESC, (media.source = 'aurral') DESC, media.id
+    LIMIT 1
+  `);
+  const hasTrackStmt = db.prepare<[number], { 1: number }>(
+    "SELECT 1 FROM library_tracks WHERE id = ?",
+  );
+  const hasAlbumStmt = db.prepare<[number], { 1: number }>(
+    "SELECT 1 FROM library_albums WHERE id = ?",
+  );
+
+  const storedPlaylists = parseArray("staticPlaylists");
+  const usedMembershipIds = new Set<string>();
+  storedPlaylists.forEach((playlist, position) => {
+    const id = String(playlist.id || "").trim() || randomUUID();
+    const name = String(playlist.name || "").trim() || "Playlist";
+    const ownerUserId = positiveInt(playlist.ownerUserId);
+    const createdAt = finiteInt(playlist.createdAt) ?? Date.now();
+    const importedAt = finiteInt(playlist.importedAt) ?? Date.now();
+    const updatedAt = finiteInt(playlist.updatedAt) ?? createdAt;
+    const importSourceJson =
+      playlist.importSource && isRecord(playlist.importSource)
+        ? JSON.stringify(playlist.importSource)
+        : null;
+    insertPlaylist.run(
+      id,
+      name,
+      ownerUserId,
+      String(playlist.sourceName || "").trim() || null,
+      String(playlist.sourceFlowId || "").trim() || null,
+      String(playlist.discoverPresetId || "").trim() || null,
+      String(playlist.description || "").trim() || null,
+      importSourceJson,
+      playlist.recordHistory !== false ? 1 : 0,
+      playlist.showTrackAvailability === true ? 1 : 0,
+      importedAt,
+      createdAt,
+      updatedAt,
+      position,
+    );
+    if (Array.isArray(playlist.memberUserIds)) {
+      for (const rawMemberId of playlist.memberUserIds) {
+        const memberId = positiveInt(rawMemberId);
+        if (memberId != null && memberId !== ownerUserId) {
+          insertMember.run(id, memberId);
+        }
+      }
+    }
+    const rawTracks = Array.isArray(playlist.tracks)
+      ? (playlist.tracks as PlaylistTrackInput[])
+      : [];
+    const tracks = dedupePlaylistTracks(rawTracks);
+    tracks.forEach((track, trackPosition) => {
+      const membershipId =
+        track.membershipId && !usedMembershipIds.has(track.membershipId)
+          ? track.membershipId
+          : randomUUID();
+      usedMembershipIds.add(membershipId);
+      let libraryTrackId =
+        track.libraryTrackId && hasTrackStmt.get(track.libraryTrackId)
+          ? track.libraryTrackId
+          : null;
+      let libraryAlbumId =
+        track.libraryAlbumId && hasAlbumStmt.get(track.libraryAlbumId)
+          ? track.libraryAlbumId
+          : null;
+      if (libraryTrackId == null && track.canonicalJobId) {
+        const linked = libraryMediaByJob.get(track.canonicalJobId);
+        if (linked) {
+          libraryTrackId = linked.track_id;
+          libraryAlbumId = linked.album_id;
+        }
+      }
+      insertTrack.run(
+        membershipId,
+        id,
+        trackPosition,
+        libraryTrackId,
+        libraryAlbumId,
+        track.canonicalJobId ?? null,
+        track.artistName,
+        track.trackName,
+        track.albumName,
+        track.artistMbid,
+        track.albumMbid,
+        track.trackMbid,
+        track.releaseMbid ?? null,
+        track.releaseYear,
+        track.durationMs,
+        track.trackNumber ?? null,
+        track.discNumber ?? null,
+        JSON.stringify(track.artistAliases),
+        track.reason,
+        track.addedByUserId ?? null,
+      );
+    });
+  });
+
+  if (storedFlows.length > 0 || storedPlaylists.length > 0) {
+    db.exec("UPDATE playlists_revision SET revision = revision + 1 WHERE id = 1");
+  }
+  db.exec("DELETE FROM settings WHERE key IN ('flows', 'staticPlaylists')");
+};
+
+const simplifyDownloadJobState: Migration = (db) => {
+  const hasColumn = db.prepare<[string], { 1: number }>(
+    "SELECT 1 FROM pragma_table_info('download_jobs') WHERE name = ?",
+  );
+  if (!hasColumn.get("active_attempt_id")) {
+    db.exec("ALTER TABLE download_jobs ADD COLUMN active_attempt_id TEXT");
+  }
+  if (!hasColumn.get("cancelled_at")) {
+    db.exec("ALTER TABLE download_jobs ADD COLUMN cancelled_at INTEGER");
+  }
+
+  db.exec(`
+    DROP TRIGGER IF EXISTS download_attempt_delete;
+    DROP TRIGGER IF EXISTS download_attempt_complete;
+
+    CREATE TABLE IF NOT EXISTS rejected_download_sources (
+      target_key TEXT NOT NULL,
+      source TEXT NOT NULL,
+      candidate_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (target_key, source, candidate_key)
+    );
+  `);
+
+  const attemptRows = db
+    .prepare<[], Pick<SettingsRow, "key" | "value">>(
+      "SELECT key, value FROM settings WHERE key LIKE 'activeDownloadAttempt:%'",
+    )
+    .all();
+  const setAttempt = db.prepare<[string | null, string]>(
+    "UPDATE download_jobs SET active_attempt_id = ? WHERE id = ?",
+  );
+  for (const row of attemptRows) {
+    const jobId = String(row.key || "").slice("activeDownloadAttempt:".length);
+    if (!jobId) continue;
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(row.value);
+    } catch {
+      parsed = null;
+    }
+    if (typeof parsed === "string" && parsed.trim()) {
+      setAttempt.run(parsed.trim(), jobId);
+    }
+  }
+  db.exec("DELETE FROM settings WHERE key LIKE 'activeDownloadAttempt:%'");
+
+  if (
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'download_job_cancellations'",
+      )
+      .get()
+  ) {
+    db.exec(`
+      UPDATE download_jobs
+      SET cancelled_at = (
+        SELECT cancelled_at FROM download_job_cancellations
+        WHERE download_job_cancellations.job_id = download_jobs.id
+      )
+      WHERE id IN (SELECT job_id FROM download_job_cancellations);
+      DROP TABLE download_job_cancellations;
+    `);
+  }
+
+  if (hasColumn.get("denied_remote_sources")) {
+    const deniedRows = db
+      .prepare<
+        [],
+        {
+          artist_name: string;
+          track_name: string;
+          track_mbid: string | null;
+          album_mbid: string | null;
+          denied_remote_sources: string;
+        }
+      >(
+        `SELECT artist_name, track_name, track_mbid, album_mbid, denied_remote_sources
+         FROM download_jobs
+         WHERE denied_remote_sources IS NOT NULL AND denied_remote_sources != '' AND denied_remote_sources != '[]'`,
+      )
+      .all();
+    const insertRejected = db.prepare<[string, string, string, number]>(
+      `INSERT OR IGNORE INTO rejected_download_sources (target_key, source, candidate_key, created_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+    const now = Date.now();
+    for (const row of deniedRows) {
+      let entries: unknown;
+      try {
+        entries = JSON.parse(row.denied_remote_sources);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(entries)) continue;
+      const trackMbid = String(row.track_mbid || "")
+        .trim()
+        .toLowerCase();
+      const albumMbid = String(row.album_mbid || "")
+        .trim()
+        .toLowerCase();
+      const trackKey = trackMbid
+        ? `recording:${trackMbid}`
+        : `track:${String(row.artist_name || "")
+            .trim()
+            .toLowerCase()}\0${String(row.track_name || "")
+            .trim()
+            .toLowerCase()}`;
+      for (const entry of entries) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const source = String(entry[0] || "")
+          .trim()
+          .toLowerCase();
+        const key = String(entry[1] || "").trim();
+        if (!source || !key) continue;
+        const targetKey = key.startsWith("album:") && albumMbid ? `album:${albumMbid}` : trackKey;
+        insertRejected.run(targetKey, source, key, now);
+      }
+    }
+    db.exec("ALTER TABLE download_jobs DROP COLUMN denied_remote_sources");
+  }
+};
+
+// Scans stored a WMA file's cover in the tags of its artist, album, and track,
+// megabytes of JSON per row that every Library query parsing tags reads.
+const dropStoredCovers: Migration = (db) => {
+  for (const table of ["library_artists", "library_albums", "library_tracks"] as const) {
+    db.exec(`
+      UPDATE ${table} SET metadata_json = json_remove(metadata_json, '$.tags.picture')
+      WHERE instr(metadata_json, '"picture"') > 0
+        AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json, '$.tags.picture') END IS NOT NULL
+    `);
+  }
+};
+
+const addJobClaimGeneration: Migration = (db) => {
+  const hasColumn = db
+    .prepare<[string]>("SELECT 1 FROM pragma_table_info('jobs') WHERE name = ?")
+    .get("claim_generation");
+  if (!hasColumn) {
+    db.exec("ALTER TABLE jobs ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0");
+  }
+};
+
 export const migrations: Migration[] = [
   createAurral3Schema,
   indexFinishedDownloadNames,
@@ -733,6 +1409,21 @@ export const migrations: Migration[] = [
   storeReleaseDatesYearFirst,
   nameVariousArtists,
   finishAlbumDeletesThatKeptSharedSongs,
+  dropMetadataCallsAndIndexDownloads,
+  queueDownloadsInDatabase,
+  dropUnreadIntegrations,
+  indexDownloadAlbumKeys,
+  indexDownloadQualityTiers,
+  allowHubSignInPerLink,
+  addFriendLibraries,
+  addTrackArtistMbids,
+  indexMediaCreatedAt,
+  indexLibraryJobNames,
+  indexFriendLibraryMedia,
+  storePlaylistsInTables,
+  simplifyDownloadJobState,
+  dropStoredCovers,
+  addJobClaimGeneration,
 ];
 
 export function migrate(db: Database.Database, steps: readonly Migration[] = migrations) {

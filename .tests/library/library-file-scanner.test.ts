@@ -69,9 +69,12 @@ test("an untagged download files under its job's release group and release, neve
 });
 
 test("a Various Artists album files under Various Artists when only its tracks carry artist IDs", () => {
-  const identity = (tags: Record<string, string>) => {
+  const identity = (tags: Record<string, string>, job: { artistMbid?: string } = {}) => {
     const { artistKey, artistMbid, artistMbids } = buildMetadataRecord(
-      { common: { albumArtist: "Various Artists", artist: "Blue Swede", ...tags } },
+      applyMetadataEnrichment(
+        { common: { albumArtist: "Various Artists", artist: "Blue Swede", ...tags } },
+        job,
+      ),
       "/music/Various Artists/Awesome Mix/01 Hooked on a Feeling.flac",
       "/music",
     );
@@ -80,6 +83,10 @@ test("a Various Artists album files under Various Artists when only its tracks c
 
   assert.deepEqual(
     identity({ mbArtistId: "33333333-3333-4333-8333-333333333333" }),
+    identity({ mbAlbumArtistId: VARIOUS_ARTISTS_MBID }),
+  );
+  assert.deepEqual(
+    identity({}, { artistMbid: "33333333-3333-4333-8333-333333333333" }),
     identity({ mbAlbumArtistId: VARIOUS_ARTISTS_MBID }),
   );
 });
@@ -128,4 +135,98 @@ test("a release date tagged day or month first is stored year first", () => {
       .releaseDate,
     "2022",
   );
+});
+
+test("buildMetadataRecord preserves ordered track artist MBIDs and drops Various Artists", async () => {
+  const { artistMbidsFromTag } = await import("../../lib/artistCredit.ts");
+  const firstId = "860b2707-1111-4111-8111-111111111111";
+  const secondId = "cacbe57b-2222-4222-8222-222222222222";
+  const ids = (mbArtistId: string[]) =>
+    buildMetadataRecord(
+      {
+        common: {
+          albumArtist: "Various Artists",
+          mbAlbumArtistId: [VARIOUS_ARTISTS_MBID],
+          artist: "Justice feat. Michael McDonald",
+          mbArtistId,
+        },
+      },
+      "/music/Various Artists/Comp/01 Song.flac",
+      "/music",
+    ).trackArtistMbids;
+
+  assert.deepEqual(ids([firstId.toUpperCase(), secondId, firstId]), [firstId, secondId]);
+  assert.deepEqual(ids([VARIOUS_ARTISTS_MBID, firstId]), [firstId]);
+  assert.deepEqual(artistMbidsFromTag(`${firstId.toUpperCase()};${secondId}`), [firstId, secondId]);
+  assert.deepEqual(artistMbidsFromTag(`${firstId}\0\uFEFF${secondId}`), [firstId, secondId]);
+  assert.deepEqual(artistMbidsFromTag(`${firstId}/${secondId}`), [firstId, secondId]);
+});
+
+test("scanMusicRoot isolates per-file errors within a batch and resolves untagged files to MBID artists", async () => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { scanMusicRoot } = await import("../../backend/services/libraryFileScanner.ts");
+  const { getLibraryMediaFile } = await import("../../backend/services/libraryMediaStore.ts");
+  const root = await mkdtemp(path.join(os.tmpdir(), "aurral-scan-batch-"));
+  try {
+    const dirA = path.join(root, "Artist A", "Album 1");
+    const dirB = path.join(root, "Artist A", "Album 2");
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const taggedPath = path.join(dirA, "01 Tagged.flac");
+    const brokenPath = path.join(dirA, "02 Broken.flac");
+    const untaggedPath = path.join(dirB, "01 Untagged.flac");
+    await writeFile(taggedPath, "tagged");
+    await writeFile(brokenPath, "broken");
+    await writeFile(untaggedPath, "untagged");
+
+    const artistMbid = "77777777-7777-4777-8777-777777777777";
+    const result = await scanMusicRoot({
+      rootPath: root,
+      source: "aurral",
+      metadataReader: async (filePath) => {
+        if (filePath === brokenPath) throw new Error("corrupt header");
+        if (filePath === taggedPath) {
+          return {
+            common: {
+              albumArtist: "Batch Artist",
+              artist: "Batch Artist",
+              album: "Tagged Album",
+              title: "Tagged Track",
+              mbAlbumArtistId: [artistMbid],
+            },
+            format: { duration: 180 },
+          };
+        }
+        return {
+          common: {
+            albumArtist: "Batch Artist",
+            artist: "Batch Artist",
+            album: "Untagged Album",
+            title: "Untagged Track",
+          },
+          format: { duration: 200 },
+        };
+      },
+    });
+
+    assert.equal(result.filesSeen, 3);
+    assert.equal(result.filesIndexed, 2);
+    assert.equal(result.filesFailed, 1);
+    const taggedFile = getLibraryMediaFile({ source: "aurral", path: taggedPath });
+    const untaggedFile = getLibraryMediaFile({ source: "aurral", path: untaggedPath });
+    assert.ok(taggedFile?.album_id);
+    assert.ok(untaggedFile?.album_id);
+    const { db } = await import("../../backend/config/db-sqlite.ts");
+    const albumArtists = db
+      .prepare<[number, number], { id: number; artist_id: number }>(
+        "SELECT id, artist_id FROM library_albums WHERE id IN (?, ?)",
+      )
+      .all(taggedFile.album_id, untaggedFile.album_id);
+    assert.equal(albumArtists.length, 2);
+    assert.equal(albumArtists[0]!.artist_id, albumArtists[1]!.artist_id);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

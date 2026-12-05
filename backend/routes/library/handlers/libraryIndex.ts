@@ -11,6 +11,7 @@ import { getLibraryArtwork, type LibraryArtworkKind } from "../../../services/li
 import { sendViaNode } from "../../shared/sendViaNode.ts";
 import {
   getLibraryFavoriteTargetKeys,
+  getLibraryHome,
   getLibraryPage,
   LIBRARY_VIEW,
 } from "../../../services/libraryQueryService.ts";
@@ -30,7 +31,11 @@ import {
 import { asAppError } from "../../../../lib/errors.ts";
 import { LIBRARY_STATUSES } from "../../../../lib/libraryStatus.ts";
 import { getLibraryArtistPlays } from "../../../services/artistListening.ts";
-import { toPublicLibrary, toPublicLibraryPage } from "../../../services/publicLibrary.ts";
+import {
+  toPublicLibrary,
+  toPublicLibraryHome,
+  toPublicLibraryPage,
+} from "../../../services/publicLibrary.ts";
 
 export function resolveAvailableOnly(queryValue: unknown) {
   if (queryValue === "true") return true;
@@ -38,17 +43,22 @@ export function resolveAvailableOnly(queryValue: unknown) {
   return LIBRARY_VIEW;
 }
 
-async function sendLibraryArtwork(c: Context<AppEnv>, kind: LibraryArtworkKind, id: string) {
+async function sendLibraryArtwork(
+  c: Context<AppEnv>,
+  kind: LibraryArtworkKind,
+  id: string,
+  query: { v?: string; w?: string },
+) {
   if (!c.var.user && isAuthRequiredByConfig()) return c.json({ error: "Unauthorized" }, 401);
   const notFound = () => {
     c.header("Cache-Control", "private, max-age=300");
     return c.json({ error: "Artwork not found" }, 404);
   };
-  const artwork = await getLibraryArtwork(kind, id).catch(() => null);
+  const artwork = await getLibraryArtwork(kind, id, Number(query.w)).catch(() => null);
   if (!artwork) return notFound();
   c.header(
     "Cache-Control",
-    c.req.query("v") ? "private, max-age=31536000, immutable" : "private, max-age=3600",
+    query.v ? "private, max-age=31536000, immutable" : "private, max-age=3600",
   );
   return (
     (await sendViaNode(c, sendFile, artwork.filePath, {
@@ -57,6 +67,8 @@ async function sendLibraryArtwork(c: Context<AppEnv>, kind: LibraryArtworkKind, 
     })) ?? notFound()
   );
 }
+
+const coverQuery = v.object({ v: v.optional(v.string()), w: v.optional(v.string()) });
 
 const libraryItemId = v.pipe(v.number(), v.integer(), v.minValue(1));
 const refreshInput = v.object({
@@ -93,6 +105,49 @@ const restoreInput = v.object({
   favorites: v.optional(v.array(v.object({ id: v.string(), starredAt: v.number() }))),
 });
 
+const homeQuery = v.object({
+  source: v.optional(v.string()),
+  limit: v.optional(v.string()),
+});
+
+export function buildLibraryHomePayload(
+  user: AppEnv["Variables"]["user"],
+  { source, limit }: { source?: string; limit?: number } = {},
+) {
+  const stars = getLibraryStars(user);
+  return toPublicLibraryHome(
+    getLibraryHome({
+      source,
+      userId: user?.id ?? null,
+      limit,
+    }),
+    user ? stars.keys : null,
+  );
+}
+
+const libraryHome = factory.createHandlers(noCache, validate("query", homeQuery), (c) => {
+  const query = c.req.valid("query");
+  try {
+    const parsedLimit = query.limit === undefined ? undefined : Number(query.limit);
+    if (
+      parsedLimit !== undefined &&
+      (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100)
+    ) {
+      return c.json({ error: "limit must be between 1 and 100" }, 400);
+    }
+    return c.json(
+      buildLibraryHomePayload(c.var.user, { source: query.source, limit: parsedLimit }),
+      200,
+    );
+  } catch (error) {
+    const failure = asAppError(error);
+    if (failure?.message.startsWith("Unsupported library source:")) {
+      return c.json({ error: failure.message }, 400);
+    }
+    return c.json({ error: "Failed to query library home", message: failure?.message }, 500);
+  }
+});
+
 const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery), (c) => {
   const user = c.var.user;
   const query = c.req.valid("query");
@@ -103,6 +158,7 @@ const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery)
     if (!kind || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) {
       return c.json({ error: "kind and pageSize (1-100) are required" }, 400);
     }
+    const compact = query.compact === "true" && kind !== "genres";
     const page = toPublicLibraryPage(
       getLibraryPage({
         source: query.source,
@@ -119,10 +175,11 @@ const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery)
         albumId: query.albumId,
         userId: user?.id ?? null,
         favorites: query.favorite ? stars.favorites : null,
+        includeGenres: !compact,
       }),
       user ? stars.keys : null,
     );
-    if (query.compact !== "true" || page.kind === "genres") return c.json(page, 200);
+    if (!compact || page.kind === "genres") return c.json(page, 200);
     const { items, genres, ...compactPage } = page;
     return c.json(compactPage, 200);
   } catch (error) {
@@ -139,8 +196,12 @@ const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery)
 
 export default new Hono<AppEnv>()
   .basePath("/library")
-  .get("/albums/:albumId/cover", (c) => sendLibraryArtwork(c, "album", c.req.param("albumId")))
-  .get("/artists/:artistId/cover", (c) => sendLibraryArtwork(c, "artist", c.req.param("artistId")))
+  .get("/albums/:albumId/cover", validate("query", coverQuery), (c) =>
+    sendLibraryArtwork(c, "album", c.req.param("albumId"), c.req.valid("query")),
+  )
+  .get("/artists/:artistId/cover", validate("query", coverQuery), (c) =>
+    sendLibraryArtwork(c, "artist", c.req.param("artistId"), c.req.valid("query")),
+  )
   .get("/artists/:artistId/plays", requireAuth, noCache, (c) => {
     const plays = getLibraryArtistPlays(c.var.user.id, Number(c.req.param("artistId")));
     if (plays === null) return c.json({ error: "Artist not found" }, 404);
@@ -167,6 +228,7 @@ export default new Hono<AppEnv>()
     }
     return c.json(status, 200);
   })
+  .get("/home", ...libraryHome)
   .get("/", ...libraryPage)
   .get("/favorites", requireAuth, noCache, (c) => {
     const { library, ...favorites } = getLibraryFavorites(c.var.user);

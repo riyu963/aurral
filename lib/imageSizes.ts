@@ -12,6 +12,9 @@ const DEEZER =
   /^(https?:\/\/[\w-]+\.dzcdn\.net\/images\/[a-z]+\/[0-9a-f]+\/)(\d+)x\d+(-[^/?#]*\.(?:jpg|png))$/i;
 const DEEZER_MAX_WIDTH = 1000;
 const DEEZER_WIDTHS = [120, 250, 500, DEEZER_MAX_WIDTH];
+const APPLE_COVER =
+  /^(https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\/[^?#]+\/)600x600(bb\.[a-z]+)$/i;
+const APPLE_COVER_WIDTHS = [100, 250, 500, 600];
 const CAA_COVER =
   /^(https?:\/\/coverartarchive\.org\/release\/[^/?#]+\/[^/?#]+)-(?:250|500|1200)(\.[a-z]+)$/i;
 const LIDARR_COVER =
@@ -24,6 +27,17 @@ const WIKIMEDIA_WIDTHS = [250, 500, 960];
 const AURRAL_COVER =
   /\/api\/(?:playlists\/(?:artwork\/[^/?#]+|flow-templates\/[^/?#]+\/cover)|discover\/playlists\/[^/?#]+\/[^/?#]+\/cover)(?:\?|$)/;
 const AURRAL_COVER_WIDTH = 1000;
+const LIBRARY_COVER =
+  /\/api\/(?:library\/(?:(?:albums|artists)\/[^/?#]+\/cover|artwork\/[^/?#]+\/[^/?#]+)|playlists\/track-artwork\/[^/?#]+)(?:\?|$)/;
+export const LIBRARY_COVER_WIDTH = 512;
+
+const sizedAurralCover = (url: string, fullWidth: number): ImageSize[] => [
+  ...RESIZED_IMAGE_WIDTHS.filter((width) => width < fullWidth).map((width) => ({
+    url: `${url}${url.includes("?") ? "&" : "?"}w=${width}`,
+    width,
+  })),
+  { url, width: fullWidth },
+];
 
 export function originalImage(url: string) {
   const deezer = url.match(DEEZER);
@@ -45,6 +59,13 @@ export function imageSizes(url: string): ImageSize[] {
   if (deezer) {
     return DEEZER_WIDTHS.map((width) => ({
       url: `${deezer[1]}${width}x${width}${deezer[3]}`,
+      width,
+    }));
+  }
+  const apple = url.match(APPLE_COVER);
+  if (apple) {
+    return APPLE_COVER_WIDTHS.map((width) => ({
+      url: `${apple[1]}${width}x${width}${apple[2]}`,
       width,
     }));
   }
@@ -70,13 +91,10 @@ export function imageSizes(url: string): ImageSize[] {
     }));
   }
   if (AURRAL_COVER.test(url)) {
-    return [
-      ...RESIZED_IMAGE_WIDTHS.map((width) => ({
-        url: `${url}${url.includes("?") ? "&" : "?"}w=${width}`,
-        width,
-      })),
-      { url, width: AURRAL_COVER_WIDTH },
-    ];
+    return sizedAurralCover(url, AURRAL_COVER_WIDTH);
+  }
+  if (LIBRARY_COVER.test(url)) {
+    return sizedAurralCover(url, LIBRARY_COVER_WIDTH);
   }
   return [];
 }

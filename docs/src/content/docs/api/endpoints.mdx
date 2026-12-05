@@ -22,7 +22,6 @@ can change Aurral, files, users, or external services.
 | `GET`    | `/api/health/live`            | Minimal liveness response                                                                        |
 | `GET`    | `/api/health/bootstrap`       | Startup and authentication state                                                                 |
 | `GET`    | `/api/health`                 | Detailed application health                                                                      |
-| `GET`    | `/api/health/ws`              | WebSocket connection statistics                                                                  |
 | `POST`   | `/api/health/stream-token`    | Issue a short-lived token for media streams                                                      |
 | `POST`   | `/api/auth/login`             | Create a password-login session                                                                  |
 | `POST`   | `/api/auth/logout`            | End a login session                                                                              |
@@ -99,7 +98,7 @@ WebSocket connections.
 | `PUT`    | `/api/library/albums/:albumId`                           | Monitor or stop monitoring an album and all of its tracks with `{ "monitored": true \| false }`                                                                                                                                                        |
 | `GET`    | `/api/library/albums/:albumId/status`                    | Get the download status of an album                                                                                                                                                                                                                    |
 | `POST`   | `/api/library/albums/:albumId/cancel`                    | Cancel queued and active downloads for an album                                                                                                                                                                                                        |
-| `PUT`    | `/api/library/albums/:albumId/edition`                   | Make an edition the Library album's                                                                                                                                                                                                                    |
+| `PUT`    | `/api/library/albums/:albumId/edition`                   | Make an edition the Library album's and retag the files Aurral owns                                                                                                                                                                                    |
 | `DELETE` | `/api/library/albums/:albumId?deleteFiles=true\|false`   | Remove an album                                                                                                                                                                                                                                        |
 | `GET`    | `/api/library/tracks`                                    | List album tracks                                                                                                                                                                                                                                      |
 | `DELETE` | `/api/library/tracks/:id`                                | Delete a library track file and prune Library records when no media remains. Returns `409` when its only file is in a read-only folder                                                                                                                 |
@@ -208,6 +207,7 @@ album, and responds with `monitored: true`.
 | Method | Path                                        | Purpose                                                           |
 | ------ | ------------------------------------------- | ----------------------------------------------------------------- |
 | `GET`  | `/api/artists/:mbid`                        | Artist details and releases                                       |
+| `GET`  | `/api/artists/:mbid/archive`                | Search live releases, soundtracks, and other releases             |
 | `GET`  | `/api/artists/:mbid/overrides`              | Get metadata-provider overrides                                   |
 | `PUT`  | `/api/artists/:mbid/overrides`              | Set metadata-provider overrides                                   |
 | `GET`  | `/api/artists/:mbid/similar`                | Similar artists                                                   |
@@ -224,6 +224,8 @@ album, and responds with `monitored: true`.
 
 `GET /api/artists` returns `404`. Use `/api/search` or an artist
 detail route instead.
+
+With the `artistReleaseArchive` feature, `GET /api/artists/:mbid?mode=discography` returns the regular discography and a `hasArchive` flag. Get live releases, soundtracks, and other releases together from `GET /api/artists/:mbid/archive`. It accepts `q` to search by title or date, `page` for pages of 24, and `sort` and `dir` to change the order.
 
 ## Search and requests
 
@@ -361,7 +363,7 @@ The routes call a static playlist a shared playlist.
 | `PUT`    | `/api/playlists/static-playlists/:playlistId/record-history`         | Enable or disable listening history for a static playlist                                                      |
 | `PUT`    | `/api/playlists/static-playlists/:playlistId/track-availability`     | Show or hide track availability for a static playlist, with `{ "enabled": true \| false }`                     |
 | `DELETE` | `/api/playlists/static-playlists/:playlistId`                        | Delete a static playlist                                                                                       |
-| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks`                 | Add a static playlist track                                                                                    |
+| `POST`   | `/api/playlists/static-playlists/:playlistId/tracks`                 | Add a static playlist track; `libraryTrackId` (+ `libraryAlbumId`) pins an existing Library track              |
 | `DELETE` | `/api/playlists/static-playlists/:playlistId/tracks/:jobId`          | Delete a static playlist track                                                                                 |
 | `POST`   | `/api/playlists/static-playlists/:playlistId/tracks/:jobId/research` | Research a static playlist track                                                                               |
 | `POST`   | `/api/playlists/quality-upgrades/:playlistId/:jobId`                 | Search for a track upgrade                                                                                     |
@@ -378,8 +380,10 @@ The routes call a static playlist a shared playlist.
 | `POST`   | `/api/playlists/reset`                                               | Reset selected flow playlists                                                                                  |
 | `POST`   | `/api/playlists/playlist/:playlistType/create`                       | Queue a rewrite of every flow and static playlist file                                                         |
 
-Cancelling a song needs `accessPlaylists` and access to its playlist, or the user who
-requested the Library download. Other users get `403`. The track stays
+An admin can cancel, retry, approve, or deny any song. Other users can do so
+for a Library download they requested, and with `accessPlaylists`, for a song in
+a playlist or flow they can open. Approving or denying always needs
+`accessPlaylists`. Other users get `403`. A cancelled track stays
 monitored, and other songs in the same album download keep downloading. The
 response holds the job's new `status` and `cleanupFailed`. A download client
 that can't confirm cleanup doesn't block the cancel. A finished job returns
@@ -463,40 +467,39 @@ Every route in this section requires an administrator.
 
 Every route in this section requires an administrator, except `POST /api/logs/client`.
 
-| Method | Path                       | Purpose                                                                                                                                                                                                                                                                          |
-| ------ | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`  | `/api/logs`                | Log entries, newest first. Optional `level` (the lowest level), `cat`, `q` text, `fp`, `req`, `job`, `hours`, `limit` up to 1000, and `before` or `after` an entry `id` to page                                                                                                  |
-| `GET`  | `/api/logs/problems`       | Warnings and errors from the last `hours` (default 24), grouped by fingerprint with a count and the latest entry                                                                                                                                                                 |
-| `GET`  | `/api/logs/export`         | A text file of the last `hours` (default 24) at `level` and above (default `info`), with a header that names the version and enabled integrations                                                                                                                                |
-| `GET`  | `/api/logs/metadata-calls` | Metadata requests Aurral sent, counted per clock hour for the hours that overlap the last `hours` (default 24), by server, endpoint, the page or background job that sent them, and status (an error code such as `ECONNREFUSED` when no response came back), with hourly totals |
-| `PUT`  | `/api/logs/debug`          | Turn debug logging on or off with `{ "enabled": true }`                                                                                                                                                                                                                          |
-| `POST` | `/api/logs/client`         | Report a browser error. Any signed-in user                                                                                                                                                                                                                                       |
+| Method | Path                 | Purpose                                                                                                                                                                         |
+| ------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/api/logs`          | Log entries, newest first. Optional `level` (the lowest level), `cat`, `q` text, `fp`, `req`, `job`, `hours`, `limit` up to 1000, and `before` or `after` an entry `id` to page |
+| `GET`  | `/api/logs/problems` | Warnings and errors from the last `hours` (default 24), grouped by fingerprint with a count and the latest entry                                                                |
+| `GET`  | `/api/logs/export`   | A text file of the last `hours` (default 24) at `level` and above (default `info`), with a header that names the version and enabled integrations                               |
+| `PUT`  | `/api/logs/debug`    | Turn debug logging on or off with `{ "enabled": true }`                                                                                                                         |
+| `POST` | `/api/logs/client`   | Report a browser error. Any signed-in user                                                                                                                                      |
 
 ## Scrobbling and play events
 
 The instance API key has no user identity. Account linking and local play-event
 recording require a user's login session.
 
-| Method   | Path                                  | Purpose                                               |
-| -------- | ------------------------------------- | ----------------------------------------------------- |
-| `GET`    | `/api/scrobbling/status`              | Read scrobbling provider status                       |
-| `GET`    | `/api/scrobbling/listenbrainz/link`   | Read ListenBrainz linking                             |
-| `PUT`    | `/api/scrobbling/listenbrainz/link`   | Link ListenBrainz. Requires a user session            |
-| `DELETE` | `/api/scrobbling/listenbrainz/link`   | Unlink ListenBrainz                                   |
-| `PUT`    | `/api/scrobbling/koito/link`          | Configure Koito. Requires a user session              |
-| `DELETE` | `/api/scrobbling/koito/link`          | Unlink Koito                                          |
-| `GET`    | `/api/play-events`                    | Read local play history                               |
-| `POST`   | `/api/play-events`                    | Record a local play event. Requires a user session    |
-| `POST`   | `/api/play-events/now-playing`        | Share now playing. Not recorded. Takes `streamPath`   |
-| `GET`    | `/api/history-servers`                | List the current user's media server history imports  |
-| `PUT`    | `/api/history-servers/:provider`      | Connect Navidrome or Jellyfin. Admins only            |
-| `POST`   | `/api/history-servers/:provider/sync` | Import new plays now                                  |
-| `DELETE` | `/api/history-servers/:provider`      | Disconnect and remove the imported plays              |
-| `GET`    | `/api/plex`                           | Whether the Plex server is connected                  |
-| `POST`   | `/api/plex/sign-in`                   | Start a Plex sign-in                                  |
-| `POST`   | `/api/plex/sign-in/:id`               | Finish a Plex sign-in. With `serverUrl`, admins only  |
-| `PATCH`  | `/api/plex`                           | Turn sending playlists to Plex on or off. Admins only |
-| `DELETE` | `/api/plex`                           | Disconnect the Plex server. Admins only               |
+| Method   | Path                                  | Purpose                                                       |
+| -------- | ------------------------------------- | ------------------------------------------------------------- |
+| `GET`    | `/api/scrobbling/status`              | Read scrobbling provider status                               |
+| `GET`    | `/api/scrobbling/listenbrainz/link`   | Read ListenBrainz linking                                     |
+| `PUT`    | `/api/scrobbling/listenbrainz/link`   | Link ListenBrainz. Requires a user session                    |
+| `DELETE` | `/api/scrobbling/listenbrainz/link`   | Unlink ListenBrainz                                           |
+| `PUT`    | `/api/scrobbling/koito/link`          | Configure Koito. Requires a user session                      |
+| `DELETE` | `/api/scrobbling/koito/link`          | Unlink Koito                                                  |
+| `GET`    | `/api/play-events`                    | Read local play history                                       |
+| `POST`   | `/api/play-events`                    | Record a local play event. Requires a user session            |
+| `POST`   | `/api/play-events/now-playing`        | Share now playing. Not recorded. Takes `streamPath`           |
+| `GET`    | `/api/history-servers`                | List the current user's media server history imports          |
+| `PUT`    | `/api/history-servers/:provider`      | Connect Navidrome or Jellyfin. Admins only                    |
+| `POST`   | `/api/history-servers/:provider/sync` | Import new plays now                                          |
+| `DELETE` | `/api/history-servers/:provider`      | Disconnect. Pass `?deletePlays=true` to remove imported plays |
+| `GET`    | `/api/plex`                           | Whether the Plex server is connected                          |
+| `POST`   | `/api/plex/sign-in`                   | Start a Plex sign-in                                          |
+| `POST`   | `/api/plex/sign-in/:id`               | Finish a Plex sign-in. With `serverUrl`, admins only          |
+| `PATCH`  | `/api/plex`                           | Turn sending playlists to Plex on or off. Admins only         |
+| `DELETE` | `/api/plex`                           | Disconnect the Plex server. Admins only                       |
 
 `GET /api/play-events` lists plays recorded in Aurral. Plays imported from a media server are not included.
 

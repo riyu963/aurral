@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { compress } from "hono/compress";
-import { matchedRoutes } from "hono/route";
 import { clientAddress } from "./middleware/clientAddress.ts";
 import { authenticate } from "./middleware/guards.ts";
 import { rateLimit } from "./middleware/rateLimit.ts";
@@ -12,7 +11,7 @@ import { api, handleError } from "./routes/api.ts";
 import frontend from "./routes/frontend.ts";
 import sso from "./routes/sso.ts";
 import subsonic from "./routes/subsonic.ts";
-import { trackWork } from "./services/eventLoopWatch.ts";
+import { runInRequestContext } from "./services/requestContext.ts";
 import { withLogContext } from "./services/logger.ts";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -21,21 +20,14 @@ const signInLimit = rateLimit({
   limit: 10,
   skipSuccessfulRequests: true,
 });
+const hubSignInStartLimit = rateLimit({
+  windowMs: FIFTEEN_MINUTES,
+  limit: 20,
+});
 
 export const app = new Hono<AppEnv>({ strict: false })
-  .use((c, next) =>
-    withLogContext({ req: randomUUID().slice(0, 8) }, () =>
-      trackWork(
-        () => {
-          const routes = matchedRoutes(c);
-          const endpoint = routes.find((route) => !route.path.endsWith("*")) ?? routes.at(-1);
-          return `${c.req.method} ${endpoint?.path}`;
-        },
-        next,
-        undefined,
-        { request: true },
-      ),
-    ),
+  .use((_c, next) =>
+    withLogContext({ req: randomUUID().slice(0, 8) }, () => runInRequestContext(next)),
   )
   .use(compress())
   .use(async (c, next) => {
@@ -64,10 +56,15 @@ export const app = new Hono<AppEnv>({ strict: false })
   .use(rateLimit({ windowMs: FIFTEEN_MINUTES, limit: 5000 }))
   .use(authenticate)
   .use("/api/auth/login", signInLimit)
+  .use("/api/auth/reauth", signInLimit)
   .use("/api/auth/pair", signInLimit)
   .use("/api/auth/connect-exchange", signInLimit)
   .use("/api/auth/oidc/login", signInLimit)
   .use("/api/auth/oidc/exchange", signInLimit)
+  .use("/api/auth/hub/login", hubSignInStartLimit)
+  .use("/api/auth/hub/exchange", signInLimit)
+  .use("/api/auth/hub/desktop/start", hubSignInStartLimit)
+  .use("/api/auth/hub/desktop/complete", signInLimit)
   .use("/api/users/me/password", signInLimit)
   .route("/api", api)
   .route("/", subsonic)

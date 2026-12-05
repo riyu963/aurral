@@ -8,14 +8,18 @@ import { useActiveDownloads } from "../hooks/useActiveDownloads";
 import { getAlbumAddAction } from "../utils/albumAddAction";
 import { formatReleaseWait } from "../utils/albumStatus.ts";
 import { formatDate, parseCalendarDate } from "../utils/dateTime.ts";
-import { getReleaseNavigationTarget, getReleaseTypeLabel } from "../utils/searchNavigation";
+import { getAlbumCardLink, getReleaseTypeLabel } from "../utils/searchNavigation";
+import { resolveLibraryArtistPath } from "../navigation/resolveLinks.ts";
 import { getSearchAlbumState, type SearchAlbumState } from "../pages/searchPageUtils.ts";
 import { OptionalLink } from "./RouteLink";
 import Tooltip from "./Tooltip";
-import { artworkHoverTint } from "../utils/imageColors.ts";
+import { artworkHoverTint } from "../utils/artworkHoverTint.ts";
 
 export type SearchAlbum = {
-  id: string;
+  id?: string | null;
+  key?: string | number | null;
+  source?: string | null;
+  libraryId?: string | null;
   title: string;
   status?: string | null;
   artistMbid?: string | null;
@@ -41,15 +45,26 @@ type SearchAlbumResultsProps = Omit<AlbumActionProps, "isPending"> & {
   viewMode?: "grid" | "list";
 };
 
-export const isSearchAlbum = <Item extends { id?: unknown; title?: unknown }>(
+export const isSearchAlbum = <Item extends { id?: unknown; libraryId?: unknown; title?: unknown }>(
   item: Item,
-): item is Item & SearchAlbum => typeof item.id === "string" && typeof item.title === "string";
+): item is Item & SearchAlbum =>
+  typeof item.title === "string" &&
+  ((typeof item.id === "string" && item.id.length > 0) ||
+    (typeof item.libraryId === "string" && item.libraryId.length > 0));
+
+export const getSearchAlbumKey = (album: Pick<SearchAlbum, "id" | "libraryId" | "key">) =>
+  album.key != null && album.key !== ""
+    ? String(album.key)
+    : album.id || (album.libraryId ? `library-album:${album.libraryId}` : "");
 
 const DOWNLOAD_MISSING_LABEL = "Download missing tracks";
 
 export function useSearchAlbumState(album: SearchAlbum, isPending: boolean) {
   const { isAlbumDownloading } = useActiveDownloads();
-  return getSearchAlbumState(album, isPending || isAlbumDownloading(album.id));
+  return getSearchAlbumState(
+    album,
+    isPending || (Boolean(album.id) && isAlbumDownloading(album.id!)),
+  );
 }
 
 function getReleaseYear(releaseDate: string | null | undefined) {
@@ -130,7 +145,9 @@ export function SearchAlbumAction({
   state: SearchAlbumState;
   showLabel?: boolean;
 }) {
-  if (!canAddAlbum || (state.kind !== "available" && state.kind !== "partial")) return null;
+  if (!canAddAlbum || !album.id || (state.kind !== "available" && state.kind !== "partial")) {
+    return null;
+  }
   const action =
     state.kind === "partial"
       ? { ...getAlbumAddAction(album), label: DOWNLOAD_MISSING_LABEL }
@@ -145,22 +162,16 @@ export function SearchAlbumAction({
   );
 }
 
-function albumLink(album: SearchAlbum) {
-  const target = getReleaseNavigationTarget({ ...album, type: "album" });
-  if (target) return { to: target.pathname, state: target.state };
+const artistLink = (album: SearchAlbum) => {
   if (album.artistMbid) {
-    return {
-      to: `/artist/${album.artistMbid}/albums`,
-      state: { artistName: album.artistName },
-    };
+    return { to: `/artist/${album.artistMbid}`, state: { artistName: album.artistName } };
+  }
+  if (album.source === "library") {
+    const resolved = resolveLibraryArtistPath({ name: album.artistName });
+    return resolved ? { to: resolved } : null;
   }
   return null;
-}
-
-const artistLink = (album: SearchAlbum) =>
-  album.artistMbid
-    ? { to: `/artist/${album.artistMbid}`, state: { artistName: album.artistName } }
-    : null;
+};
 
 const coverPlaceholder = (
   <div className="artist-release-card__placeholder">
@@ -175,7 +186,7 @@ export function SearchAlbumCard({
   onAlbumAction,
 }: AlbumActionProps & { album: SearchAlbum }) {
   const state = useSearchAlbumState(album, isPending);
-  const openAlbum = albumLink(album);
+  const openAlbum = getAlbumCardLink({ ...album, type: "album" });
   const meta = getAlbumCardMeta(album);
 
   return (
@@ -224,7 +235,7 @@ function SearchAlbumListItem({
   onAlbumAction,
 }: AlbumActionProps & { album: SearchAlbum }) {
   const state = useSearchAlbumState(album, isPending);
-  const openAlbum = albumLink(album);
+  const openAlbum = getAlbumCardLink({ ...album, type: "album" });
   const openArtist = artistLink(album);
   const releaseMeta = [
     getReleaseYear(album.releaseDate),
@@ -301,10 +312,10 @@ function SearchAlbumResults({
     <div className={viewMode === "grid" ? "artist-albums-grid" : "artist-release-list"}>
       {albums.map((album) => (
         <Item
-          key={album.id}
+          key={getSearchAlbumKey(album)}
           album={album}
           canAddAlbum={canAddAlbum}
-          isPending={!!pendingAlbumIds[album.id]}
+          isPending={Boolean(album.id && pendingAlbumIds[album.id])}
           onAlbumAction={onAlbumAction}
         />
       ))}

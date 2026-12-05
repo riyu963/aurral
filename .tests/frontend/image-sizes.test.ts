@@ -24,6 +24,13 @@ test("artwork from fanart, Deezer, the Lidarr image cache, AudioDB artist photos
     500: "https://coverartarchive.org/release/r/1-500.jpg",
     1200: "https://coverartarchive.org/release/r/1-1200.jpg",
   });
+  const appleCover = "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/art.jpg/";
+  assert.deepEqual(urlsByWidth(appleCover + "600x600bb.jpg"), {
+    100: appleCover + "100x100bb.jpg",
+    250: appleCover + "250x250bb.jpg",
+    500: appleCover + "500x500bb.jpg",
+    600: appleCover + "600x600bb.jpg",
+  });
   assert.deepEqual(urlsByWidth("https://imagecache.lidarr.audio/v1/caa/r/1-1200.jpg"), {
     250: "https://imagecache.lidarr.audio/v1/caa/r/1-250.jpg",
     500: "https://imagecache.lidarr.audio/v1/caa/r/1-500.jpg",
@@ -60,6 +67,27 @@ test("artwork from fanart, Deezer, the Lidarr image cache, AudioDB artist photos
     imageSizes("/api/playlists/flow-templates/release-radar/cover?v=b4")[0]?.url,
     "/api/playlists/flow-templates/release-radar/cover?v=b4&w=128",
   );
+  assert.deepEqual(urlsByWidth("/api/library/albums/42/cover?v=ab12cd34ef56"), {
+    128: "/api/library/albums/42/cover?v=ab12cd34ef56&w=128",
+    256: "/api/library/albums/42/cover?v=ab12cd34ef56&w=256",
+    512: "/api/library/albums/42/cover?v=ab12cd34ef56",
+  });
+  assert.deepEqual(urlsByWidth("/api/library/artists/7/cover"), {
+    128: "/api/library/artists/7/cover?w=128",
+    256: "/api/library/artists/7/cover?w=256",
+    512: "/api/library/artists/7/cover",
+  });
+  assert.deepEqual(urlsByWidth("/api/library/artwork/album/42?v=99"), {
+    128: "/api/library/artwork/album/42?v=99&w=128",
+    256: "/api/library/artwork/album/42?v=99&w=256",
+    512: "/api/library/artwork/album/42?v=99",
+  });
+  assert.deepEqual(urlsByWidth("/api/playlists/track-artwork/job-1?v=99"), {
+    128: "/api/playlists/track-artwork/job-1?v=99&w=128",
+    256: "/api/playlists/track-artwork/job-1?v=99&w=256",
+    512: "/api/playlists/track-artwork/job-1?v=99",
+  });
+  assert.deepEqual(imageSizes("/api/library/albums/42/cover/extra"), []);
   assert.deepEqual(imageSizes("/api/playlists/artwork/p1/preview?title=x"), []);
   assert.deepEqual(
     imageSizes("https://cdn-images.dzcdn.net/images/artist//1000x1000-000000-80-0-0.jpg"),

@@ -97,8 +97,9 @@ const HISTORY_EMPTY_STATE = {
 
 function ActivityPage() {
   const { view: viewParam } = useParams();
-  const { user } = useAuth();
+  const { user, hasFeature } = useAuth();
   const isAdmin = user?.role === "admin";
+  const canPauseQueue = isAdmin && hasFeature("queuePause");
   const hasFlowAccess = isAdmin || !!user?.permissions?.accessPlaylists;
   const [localError, setLocalError] = useState<string | null>(null);
   const [reviewingJobs, setReviewingJobs] = useState<Record<string, "approve" | "deny">>({});
@@ -141,7 +142,7 @@ function ActivityPage() {
   const refreshFromStatusEvent = useCallback(() => {
     if (document.hidden) return;
     queryClient.refetchQueries({
-      queryKey: isMissingView ? queryKeys.playlistJobs() : activityQueryKey,
+      queryKey: isMissingView ? queryKeys.wantedJobs : activityQueryKey,
       type: "active",
     });
   }, [activityQueryKey, isMissingView]);
@@ -467,9 +468,9 @@ function ActivityPage() {
         active={activeStatus}
         onChange={setActiveStatus}
         action={
-          isQueueView && (isAdmin || cancelableCount > 0) ? (
+          isQueueView && (canPauseQueue || cancelableCount > 0) ? (
             <div className="activity-toolbar__group activity-toolbar__group--end">
-              {isAdmin && (
+              {canPauseQueue && (
                 <button
                   type="button"
                   className={`btn ${paused ? "btn-primary" : "btn-secondary"} activity-toolbar__action`}
@@ -543,6 +544,7 @@ function ActivityPage() {
               const rowProps = {
                 reviewingJobs,
                 controllingJobs,
+                hasPlaylistAccess: hasFlowAccess,
                 jobErrors,
                 currentTrack,
                 isPlaying,
@@ -578,6 +580,10 @@ function ActivityPage() {
         onQueued={(job) => {
           void queryClient.invalidateQueries({ queryKey: activityQueryKey });
           showSuccess(`Downloading ${job.trackName || "selected track"}`);
+        }}
+        onLocalFile={(job) => {
+          void queryClient.invalidateQueries({ queryKey: activityQueryKey });
+          showSuccess(`Added ${job.trackName || "selected track"}`);
         }}
       />
       <ConfirmModal

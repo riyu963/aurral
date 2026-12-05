@@ -19,12 +19,15 @@ import {
 } from "./downloadJobs/downloadTracker.ts";
 import { IMPORT_PROVIDER_LABELS, isNativeImportProvider } from "../../lib/importProviders.ts";
 import { isOwnKey } from "../../lib/ownKey.ts";
+import { jobActionsFor } from "./downloadJobs/jobAccess.ts";
+import type { RequestUser } from "../middleware/requestUser.ts";
 import {
   MAX_AGE_MS,
   albumRequestReferenceId,
   buildPlaylistHref,
   buildTrackJobHref,
   downloadClientSuffix,
+  getLibraryAlbumHrefsByPath,
   recordAlbumSearchCompleted,
   recordDiscoveryRefreshFailed,
   recordTrackJobBlocked,
@@ -380,9 +383,12 @@ export interface RequestItem {
   cause: ActivityCause | null;
   inQueue: boolean;
   jobRemoved: boolean;
+  canControl: boolean;
+  canReview: boolean;
 }
 
 type HistoryRequestOptions = {
+  href?: string | null;
   sourceFilename?: string | null;
   trackName?: string | null;
   releaseTitle?: string | null;
@@ -392,6 +398,8 @@ type HistoryRequestOptions = {
   requestGroupId?: string | null;
   cause?: ActivityCause | null;
   jobRemoved?: boolean;
+  canControl?: boolean;
+  canReview?: boolean;
 };
 
 export const toHistoryRequestItem = (
@@ -426,12 +434,16 @@ export const toHistoryRequestItem = (
       discNumber: entry.metadata?.discNumber || null,
     }),
     href:
-      kind === "track_download"
-        ? buildTrackJobHref({
-            playlistId: entry.metadata?.playlistId,
-            albumMbid: entry.metadata?.albumMbid,
-          })
-        : entry.href || null,
+      options.href !== undefined
+        ? options.href
+        : kind === "track_download"
+          ? buildTrackJobHref({
+              playlistId: entry.metadata?.playlistId,
+              albumMbid: entry.metadata?.albumMbid,
+            }) ||
+            entry.href ||
+            null
+          : entry.href || null,
     kind,
     playlistId: entry.metadata?.playlistId || null,
     playlistName: entry.metadata?.playlistName || null,
@@ -449,6 +461,8 @@ export const toHistoryRequestItem = (
     upgrade: entry.metadata?.upgrade || null,
     cause: options.cause ?? null,
     jobRemoved: options.jobRemoved ?? false,
+    canControl: options.canControl ?? false,
+    canReview: options.canReview ?? false,
     inQueue:
       entry.status === "processing" || entry.status === "pending" || entry.status === "blocked",
   };
@@ -456,7 +470,7 @@ export const toHistoryRequestItem = (
 
 const FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-const ACTIVE_JOB_STATUSES = new Set(["blocked", "pending", "downloading", "cancel_requested"]);
+const entryJobId = (entry: AurralHistoryEntry) => String(entry.metadata?.jobId || "").trim();
 
 const buildActiveTrackHistory = (job: HistoryJob | null | undefined): AurralHistoryEntry => {
   const playlistId = job?.playlistId || job?.playlistType;
@@ -507,7 +521,7 @@ const buildActiveTrackHistory = (job: HistoryJob | null | undefined): AurralHist
   };
 };
 
-export const getAurralHistoryRequests = async (user: RequesterUser | null = null) => {
+export const getAurralHistoryRequests = async (user: RequestUser | null = null) => {
   await syncActivityFeedHistory();
   const entries: AurralHistoryEntry[] = [
     ...loadPendingPlaylistImportHistory(user),
@@ -515,15 +529,17 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
   ];
   const entryIds = new Set(entries.map((e) => e.id));
 
-  const jobs = downloadTracker.getAll();
-  const activeJobs = jobs.flatMap((job) => {
+  const activeJobs = new Map(
+    downloadTracker
+      .getByStatus("blocked", "pending", "downloading", "cancel_requested")
+      .map((job) => [job.id, job]),
+  );
+  const unlisted = [...activeJobs.values()].flatMap((job) => {
     const historyId = stableId("track_download", job.id);
-    return job.status && ACTIVE_JOB_STATUSES.has(job.status) && !entryIds.has(historyId)
-      ? [{ job, historyId }]
-      : [];
+    return entryIds.has(historyId) ? [] : [{ job, historyId }];
   });
-  const storedEntries = dbOps.getAurralHistoryByIds(activeJobs.map(({ historyId }) => historyId));
-  for (const { job, historyId } of activeJobs) {
+  const storedEntries = dbOps.getAurralHistoryByIds(unlisted.map(({ historyId }) => historyId));
+  for (const { job, historyId } of unlisted) {
     const entry = storedEntries.get(historyId) || buildActiveTrackHistory(job);
     if (
       !canViewPlaylistActivity(user, entry.metadata?.playlistId || entry.metadata?.playlistType)
@@ -535,7 +551,6 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
   }
 
   const now = Date.now();
-  const jobsById = new Map(jobs.map((job) => [job.id, job]));
   const canViewEntry = (entry: AurralHistoryEntry) =>
     canViewPlaylistActivity(
       user,
@@ -543,6 +558,9 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
       entry.metadata?.ownerUserId,
     );
   const expanded = expandAlbumGrabHistory(entries, now - MAX_AGE_MS, canViewEntry);
+  const otherJobs = downloadTracker.getJobs(
+    expanded.entries.map(entryJobId).filter((jobId) => jobId && !activeJobs.has(jobId)),
+  );
   const visible = expanded.entries.flatMap((entry) => {
     if (
       ACTIVITY_HIDDEN_KINDS.has(entry.kind) ||
@@ -551,8 +569,8 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
     ) {
       return [];
     }
-    const jobId = String(entry.metadata?.jobId || "").trim();
-    const job = (jobId && jobsById.get(jobId)) || null;
+    const jobId = entryJobId(entry);
+    const job = activeJobs.get(jobId) ?? otherJobs.get(jobId) ?? null;
     const albumGrabId = entry.metadata?.albumGrabId;
     const manifest = albumGrabId ? expanded.manifests.get(albumGrabId) : undefined;
     const albumMbid = job?.albumMbid || entry.metadata?.albumMbid || manifest?.albumMbid || null;
@@ -568,6 +586,15 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
       entry.metadata?.canonicalAlbumId || !albumMbid ? [] : [albumMbid],
     ),
   );
+  const libraryAlbumHrefsByPath = getLibraryAlbumHrefsByPath(
+    visible.flatMap(({ entry, job, albumMbid }) => {
+      if (entry.kind !== "track_download" || albumMbid || !job?.finalPath) return [];
+      const playlistId = entry.metadata?.playlistId || job.playlistId || job.playlistType;
+      if (playlistId !== "library") return [];
+      if (entry.href?.startsWith("/album/")) return [];
+      return [job.finalPath];
+    }),
+  );
   const describeCause = causeDescriber();
   return visible.map(({ entry, job, jobId, manifest: grab, albumMbid }) => {
     const manifest = grab ?? (job ? queuedAlbums.get(job.id) : undefined);
@@ -582,6 +609,22 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
     }
     const libraryAlbumId =
       entry.metadata?.canonicalAlbumId || (albumMbid && libraryAlbumIds.get(albumMbid)) || null;
+    const resolvedHref =
+      entry.kind === "track_download"
+        ? buildTrackJobHref({
+            playlistId: entry.metadata?.playlistId || job?.playlistId || job?.playlistType,
+            albumMbid: albumMbid ?? undefined,
+          }) ||
+          (job?.finalPath ? libraryAlbumHrefsByPath.get(job.finalPath) : null) ||
+          entry.href ||
+          buildTrackJobHref({
+            playlistId: entry.metadata?.playlistId || job?.playlistId || job?.playlistType,
+            artistMbid: job?.artistMbid,
+            startedByPlaylist: job?.startedByPlaylist,
+            cause: job?.cause,
+          }) ||
+          null
+        : entry.href || null;
     const blockedJob = entry.status === "blocked" ? job : null;
     const sourceFilename =
       (blockedJob && resolveBlockedJobSourceFilename(blockedJob)) || entry.metadata?.sourceFilename;
@@ -607,6 +650,7 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
       entry.statusLabel = isReused ? "Reused" : "Downloaded";
     }
     return toHistoryRequestItem(entry, {
+      href: resolvedHref,
       sourceFilename,
       releaseTitle,
       albumName,
@@ -616,6 +660,10 @@ export const getAurralHistoryRequests = async (user: RequesterUser | null = null
       albumGrab: manifest ? { ...manifest, libraryAlbumId: libraryAlbumId || null } : null,
       cause: entry.kind === "track_download" && job ? describeCause(downloadCause(job)) : null,
       jobRemoved: entry.kind === "track_download" && Boolean(jobId) && !job,
+      ...(user &&
+        job &&
+        entry.kind === "track_download" &&
+        jobActionsFor(user, job, () => requesterFromMetadata(entry.metadata)?.userId)),
     });
   });
 };

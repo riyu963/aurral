@@ -527,6 +527,12 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), APP_ORIGIN);
+  const desktopPreflight = await api("/v1/connect/servers", {
+    method: "OPTIONS",
+    headers: { origin: "aurral://app" },
+  });
+  assert.equal(desktopPreflight.status, 204);
+  assert.equal(desktopPreflight.headers.get("access-control-allow-origin"), "aurral://app");
 
   const verifier = "v".repeat(64);
   const challenge = await sha256Base64Url(verifier);
@@ -638,6 +644,12 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
   assert.ok(verifiedAssertion);
   assert.equal(verifiedAssertion.sub, owner.accountId);
   assert.equal(verifiedAssertion.handle, "house_owner");
+  const tokenCreatedAt = await db
+    .prepare("SELECT created_at FROM connect_client_tokens WHERE token_hash = ?")
+    .bind(await sha256Hex(clientToken))
+    .first<number>("created_at");
+  assert.ok(tokenCreatedAt);
+  assert.equal(verifiedAssertion.auth_time, Math.floor(tokenCreatedAt / 1000));
 
   const members: { accountId: string; jar: Map<string, string> }[] = [];
   for (let index = 1; index <= 10; index += 1) {
@@ -706,4 +718,194 @@ test("PKCE client flow, CORS, server discovery, household cap, and relay status 
       .status,
     401,
   );
+});
+
+test("Connect client token approves a pending server link code once without a second browser flow", async () => {
+  await reset();
+  const { jar } = await createAccount(7901, "desktop_link");
+  const verifier = "v".repeat(48);
+  const challenge = await sha256Base64Url(verifier);
+  const redirectUri = "http://127.0.0.1:43210/connect/callback";
+  const approvePost = await form("/connect/authorize", jar, {
+    client_id: "desktop",
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    state: "state-desktop-link",
+  });
+  assert.equal(approvePost.status, 302);
+  const authCode =
+    new URL(approvePost.headers.get("location") ?? "").searchParams.get("code") ?? "";
+  const exchanged = await api("/v1/connect/token", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: authCode, codeVerifier: verifier, redirectUri }),
+  });
+  assert.equal(exchanged.status, 200);
+  const { token: clientToken } = v.parse(v.object({ token: v.string() }), await exchanged.json());
+
+  const inst = makeInstance(99);
+  const serverLinkToken = "desktop-auto-link-token".padEnd(43, "a").slice(0, 43);
+  const started = await startLink(db, {
+    instanceId: inst.instanceId,
+    userName: "admin",
+    tokenHash: await sha256Hex(serverLinkToken),
+  });
+  assert.ok(started);
+
+  const unauth = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(unauth.status, 401);
+
+  const invalid = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: "1234" }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const beforeServers = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${clientToken}` },
+  });
+  assert.equal(beforeServers.status, 200);
+  assert.deepEqual(
+    v.parse(
+      v.object({ hasLinkedServers: v.boolean(), servers: v.array(v.unknown()) }),
+      await beforeServers.json(),
+    ),
+    { hasLinkedServers: false, servers: [] },
+  );
+
+  const approved = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(approved.status, 200);
+  assert.deepEqual(await approved.json(), { ok: true });
+
+  const afterServers = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${clientToken}` },
+  });
+  assert.equal(afterServers.status, 200);
+  assert.deepEqual(
+    v.parse(
+      v.object({ hasLinkedServers: v.boolean(), servers: v.array(v.unknown()) }),
+      await afterServers.json(),
+    ),
+    { hasLinkedServers: true, servers: [] },
+  );
+
+  const linkCheck = await api("/v1/link", {
+    headers: { authorization: `Bearer ${serverLinkToken}` },
+  });
+  assert.equal(linkCheck.status, 200);
+  const linkBody = v.parse(
+    v.object({ status: v.literal("linked"), handle: v.string(), accountId: v.string() }),
+    await linkCheck.json(),
+  );
+  assert.equal(linkBody.handle, "desktop_link");
+
+  const replayed = await api("/v1/connect/links/approve", {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ code: started.userCode }),
+  });
+  assert.equal(replayed.status, 404);
+});
+
+test("connect account suggests available handle slug and client token can remove an owned server", async () => {
+  await reset();
+  const owner = await createAccount(7910, "lee_kelly");
+  const other = await createAccount(7911, "other_user");
+  const instA = makeInstance(101);
+  const instB = makeInstance(102);
+  const linkA = await linkServer(owner.accountId, instA.instanceId, "lee", "sugA_");
+  const linkB = await linkServer(owner.accountId, instB.instanceId, "lee", "sugB_");
+
+  const firstAccount = await api("/v1/connect/account", {
+    headers: { authorization: `Bearer ${linkA}` },
+  });
+  assert.equal(firstAccount.status, 200);
+  const firstBody = v.parse(
+    v.object({ suggestedSlug: v.nullable(v.string()) }),
+    await firstAccount.json(),
+  );
+  assert.equal(firstBody.suggestedSlug, "lee-kelly");
+
+  assert.equal(
+    (
+      await api("/v1/connect/servers", {
+        method: "POST",
+        headers: { authorization: `Bearer ${linkA}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...instA, slug: "lee-kelly", name: "MacBook", startTrial: true }),
+      })
+    ).status,
+    201,
+  );
+
+  const secondAccount = await api("/v1/connect/account", {
+    headers: { authorization: `Bearer ${linkB}` },
+  });
+  assert.equal(secondAccount.status, 200);
+  const secondBody = v.parse(
+    v.object({ suggestedSlug: v.nullable(v.string()) }),
+    await secondAccount.json(),
+  );
+  assert.equal(secondBody.suggestedSlug, "lee-kelly-2");
+
+  const mintClientToken = async (jar: Map<string, string>, state: string) => {
+    const verifier = `${state}${"v".repeat(48)}`.slice(0, 48);
+    const challenge = await sha256Base64Url(verifier);
+    const redirectUri = "http://127.0.0.1:43211/connect/callback";
+    const approvePost = await form("/connect/authorize", jar, {
+      client_id: "desktop",
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      state,
+    });
+    assert.equal(approvePost.status, 302);
+    const authCode =
+      new URL(approvePost.headers.get("location") ?? "").searchParams.get("code") ?? "";
+    const exchanged = await api("/v1/connect/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: authCode, codeVerifier: verifier, redirectUri }),
+    });
+    assert.equal(exchanged.status, 200);
+    return v.parse(v.object({ token: v.string() }), await exchanged.json()).token;
+  };
+
+  const ownerClientToken = await mintClientToken(owner.jar, "state-rm-owner");
+  const otherClientToken = await mintClientToken(other.jar, "state-rm-other");
+
+  const unauthDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: "Bearer bogus-token" },
+  });
+  assert.equal(unauthDel.status, 401);
+
+  const forbiddenDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${otherClientToken}` },
+  });
+  assert.equal(forbiddenDel.status, 403);
+
+  const okDel = await api(`/v1/connect/servers/${instA.instanceId}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${ownerClientToken}` },
+  });
+  assert.equal(okDel.status, 204);
+
+  const listed = await api("/v1/connect/servers", {
+    headers: { authorization: `Bearer ${ownerClientToken}` },
+  });
+  assert.equal(listed.status, 200);
+  const listedBody = v.parse(
+    v.object({ servers: v.array(v.object({ instanceId: v.string() })) }),
+    await listed.json(),
+  );
+  assert.deepEqual(listedBody.servers, []);
 });

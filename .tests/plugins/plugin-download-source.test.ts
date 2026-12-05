@@ -9,6 +9,7 @@ import {
   resetDatabase,
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
+import { VARIOUS_ARTISTS_MBID } from "../../lib/artistCredit.ts";
 import { writeFlacFixture } from "../helpers/flacFixture.ts";
 import { brainzmashGroup, serveGroups } from "../helpers/releaseFixture.ts";
 import { createTrackedJob, trackedJob } from "../download/fixtures.ts";
@@ -33,6 +34,8 @@ const [
   manualSearch,
   { downloadPipelineQueue },
   { buildNextSourcePayload, pipelinePayloadSchema, processPipelinePayload },
+  { processPlaylistOperation },
+  { resolveDownloadRoot },
 ] = await setupIsolatedBackend(
   "plugin-download-source",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -50,6 +53,8 @@ const [
   () => import("../../backend/services/manualMissingSearchService.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/downloadPipeline.ts"),
+  () => import("../../backend/services/playlists/playlistOperations.ts"),
+  () => import("../../backend/services/downloadPaths.ts"),
 );
 
 const SOURCE = `let polls = 0;
@@ -266,6 +271,70 @@ test("a plugin source's download is checked and filed in the Library", async () 
   assert.equal(job.status, "done");
   assert.equal(job.downloadSource, "plugin:tapes");
   await access(String(job.finalPath));
+});
+
+test("a plugin source is asked for a compilation track by its own artist, on a search, a manual Search, and a search for a replacement", async (t) => {
+  await installSource({});
+  const group = brainzmashGroup({
+    id: "game-album",
+    title: "Game Album",
+    artist: "Various Artists",
+    artistId: VARIOUS_ARTISTS_MBID,
+    trackArtists: [{ id: "justice", name: "Justice" }],
+    releases: [
+      {
+        id: "game-release",
+        tracks: [{ title: "Starting from Zero", recordingId: "game-1", artistId: "justice" }],
+      },
+    ],
+  });
+  const [various, ...artists] = group.artists;
+  assert.ok(various);
+  await serveGroups(t, [
+    { ...group, artists: [{ ...various, aliases: ["V.V.A.A."] }, ...artists] },
+  ]);
+  const request = (playlist: string, artistAliases: string[]) =>
+    createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Various Artists",
+        artistMbid: VARIOUS_ARTISTS_MBID,
+        trackName: "Starting from Zero",
+        albumName: "Game Album",
+        albumMbid: "game-album",
+        trackMbid: "game-1",
+        durationMs: 1000,
+        artistAliases,
+      },
+      playlist,
+    );
+  const { payload } = await runSteps(request("requested", ["Justice"]), "download");
+  assert.equal(payload?.candidates?.[0]?.raw.artist, "Justice");
+
+  const stored = request("stored", ["V.V.A.A."]);
+  downloadTracker.setFailed(stored, "No suitable search results");
+  const { query, results } = await manualSearch.createManualMissingSearch({
+    job: trackedJob(downloadTracker, stored),
+    sourceId: "plugin:tapes",
+    actorId: "user",
+  });
+  assert.deepEqual(
+    [query, results[0]?.subtitle],
+    ["Justice Starting from Zero Game Album", "Justice · Game Album"],
+  );
+
+  const wrong = request("library", ["V.V.A.A."]);
+  downloadTracker.setDone(wrong, path.join(resolveDownloadRoot(), "Wrong Song.flac"));
+  assert.partialDeepStrictEqual(
+    await processPlaylistOperation({
+      kind: "static-playlist-research-track",
+      playlistId: "library",
+      jobId: wrong,
+    }),
+    { success: true, replacementSearch: true },
+  );
+  const replacement = downloadTracker.getAll().find((job) => job.upgradeForJobId === wrong);
+  assert.deepEqual(replacement?.artistAliases, ["Justice"]);
 });
 
 test("a plugin source can hand a download to its client and finish once status says done", async () => {
@@ -575,5 +644,58 @@ test("a filed album waits for the Library index, and scans the read-only folders
   await assert.rejects(
     step(payload!),
     /download failed: finished, but Aurral didn't find the album in a read-only folder/,
+  );
+});
+
+test("an album plugin result titled after the release group matches even when the selected pressing has a different title", async (t) => {
+  await installSource(
+    {},
+    { tracks: false, albums: true },
+    `export default { downloadSource: {
+      searchAlbum: ({ album }) => [
+        { id: "wrong", title: "Woman", artist: album.artist },
+        { id: album.releaseGroupMbid, title: "✝", artist: album.artist },
+      ],
+      downloadAlbum: ({ result }) => ({ pending: result.id }),
+      status: () => ({ done: false }),
+      discard: () => {},
+    } };`,
+  );
+  await serveGroups(t, [
+    brainzmashGroup({
+      id: "cross-group",
+      title: "✝",
+      artist: "Justice",
+      releases: [
+        {
+          id: "cross-digital",
+          title: "Justice",
+          tracks: ["Genesis", "D.A.N.C.E"].map((title) => ({ title, durationMs: 1000 })),
+        },
+      ],
+    }),
+  ]);
+  const jobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "Justice",
+      trackName: "Genesis",
+      albumName: "✝",
+      albumMbid: "cross-group",
+      releaseMbid: "cross-digital",
+      trackNumber: 1,
+      durationMs: 1000,
+    },
+    "library",
+  );
+  const { payload } = await runSteps(jobId, "download", {
+    albumGrab: true,
+    albumGroupJobIds: [jobId],
+    releaseMbid: "cross-digital",
+  });
+  assert.equal(payload?.phase, "download");
+  assert.deepEqual(
+    payload?.candidates?.map((candidate) => candidate.raw.id),
+    ["cross-group"],
   );
 });

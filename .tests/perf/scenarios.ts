@@ -1,26 +1,15 @@
-import { allReleaseTypes } from "../../frontend/src/pages/ArtistDetails/constants.ts";
-
 export type PerfContext = {
   artistId: number;
   albumId: number;
   trackId: number;
   lastAlbumPage: number;
   playlistId: string;
+  missingTrackJobId: string;
   editPlaylist: { id: string; songIds: string[][] };
 };
 
 const library = (params: Record<string, string | number | boolean>) =>
   `/api/library?${new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))}`;
-
-const homeRails = ["plays", "random", "newest", "played", "released"].map((sort) =>
-  library({
-    kind: "albums",
-    page: 1,
-    pageSize: 20,
-    sort,
-    ...((sort === "random" || sort === "released") && { availableOnly: true }),
-  }),
-);
 
 export type Scenario = {
   name: string;
@@ -29,7 +18,7 @@ export type Scenario = {
   requests: (context: PerfContext) => string[];
 };
 
-const DISCOVER_ARTIST = "90000000-0000-4000-8000-000000000001";
+export const DISCOVER_ARTIST = "90000000-0000-4000-8000-000000000001";
 const DISCOVER_ALBUM = "90000000-0000-4000-8000-000000000002";
 const SIMILAR_ARTIST = "90000000-0000-4000-8000-000000000003";
 
@@ -40,10 +29,7 @@ export const scenarios: Scenario[] = [
   {
     name: "library home",
     random: true,
-    requests: () => [
-      ...homeRails,
-      library({ kind: "tracks", page: 1, pageSize: 12, sort: "newest", availableOnly: true }),
-    ],
+    requests: () => ["/api/library/home"],
   },
   {
     name: "library albums",
@@ -131,6 +117,12 @@ export const scenarios: Scenario[] = [
       ),
   },
   { name: "search", requests: () => ["/api/search/library?q=perf%20track%20001&limit=20"] },
+  {
+    name: "missing track Library file search",
+    requests: ({ missingTrackJobId }) => [
+      `/api/playlists/jobs/${encodeURIComponent(missingTrackJobId)}/library-files?q=perf%20track%20001`,
+    ],
+  },
   { name: "discover recently added", requests: () => ["/api/library/recent"] },
   { name: "discover releases", requests: () => ["/api/library/recent-releases"] },
   {
@@ -141,15 +133,20 @@ export const scenarios: Scenario[] = [
       "/api/library/releases?when=upcoming&limit=24",
     ],
   },
+  { name: "discover home", requests: () => ["/api/discover/home"] },
   {
     name: "discover artist",
     requests: () => [
-      `/api/artists/${DISCOVER_ARTIST}?${new URLSearchParams({ releaseTypes: allReleaseTypes.join(","), appearsOnLimit: "24" })}`,
+      `/api/artists/${DISCOVER_ARTIST}?mode=discography&appearsOnLimit=24`,
       `/api/artists/${DISCOVER_ARTIST}/playlists`,
       `/api/artists/${DISCOVER_ARTIST}/shows`,
       `/api/artists/${DISCOVER_ARTIST}/listening?artistName=${encodeURIComponent("Perf Artist 00001")}`,
       `/api/library/lookup/${DISCOVER_ARTIST}`,
     ],
+  },
+  {
+    name: "artist release archive",
+    requests: () => [`/api/artists/${DISCOVER_ARTIST}/archive?page=2`],
   },
   { name: "discover album", requests: () => [`/api/artists/release-group/${DISCOVER_ALBUM}`] },
   {
@@ -165,11 +162,19 @@ export const scenarios: Scenario[] = [
   { name: "similar artists", requests: () => [`/api/artists/${SIMILAR_ARTIST}/similar`] },
   { name: "playlists", requests: () => ["/api/playlists/status"] },
   {
+    name: "playlist tracks",
+    requests: ({ playlistId }) => [`/api/playlists/jobs/${playlistId.slice("shared:".length)}`],
+  },
+  {
     name: "activity queue",
     requests: () => [
       "/api/requests/page?view=queue&limit=25&refresh=1",
       "/api/requests/page?view=queue&status=review&limit=25",
     ],
+  },
+  {
+    name: "activity wanted",
+    requests: () => ["/api/playlists/wanted"],
   },
   { name: "listening history", requests: () => ["/api/users/me/listening-history"] },
   { name: "aurral.org account", requests: () => ["/api/hub-link"] },

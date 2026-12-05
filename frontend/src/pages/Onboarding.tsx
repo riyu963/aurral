@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { parseResponse } from "hono/client";
 import { useNavigate } from "react-router";
@@ -19,10 +19,17 @@ import {
   STEPS,
 } from "./onboardingUtils.tsx";
 import { getApiErrorMessage } from "../utils/api/errors.ts";
+import { desktop, onThisComputer } from "../utils/desktop.ts";
+import { forgetActiveServer } from "../utils/server.ts";
 
 import { ChevronRight, ChevronLeft } from "../components/icons";
 
 type ExistingMusicMode = "read-in-place" | "import";
+
+type HubLinkState =
+  | { state: "none"; origin: string }
+  | { state: "pending"; code: string; expiresAt: number; origin: string }
+  | { state: "linked"; handle: string; origin: string };
 
 const EXISTING_MUSIC_MODES: { value: ExistingMusicMode; label: string }[] = [
   { value: "read-in-place", label: "Read in place" },
@@ -34,6 +41,11 @@ const EXISTING_MUSIC_HINTS: Record<ExistingMusicMode, string> = {
   import: "Aurral copies these files into the Library folder. The originals stay put.",
 };
 
+const HUB_POLL_MS = 2500;
+
+const clockTime = (time: number) =>
+  new Date(time).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
 function Onboarding() {
   useDocumentTitle("Setup");
   const logo = useSiteLogo();
@@ -41,6 +53,9 @@ function Onboarding() {
   const [authUser, setAuthUser] = useState("admin");
   const [authPassword, setAuthPassword] = useState("");
   const [authPasswordConfirm, setAuthPasswordConfirm] = useState("");
+  const [hubLink, setHubLink] = useState<HubLinkState>({ state: "none", origin: "" });
+  const [startingHub, setStartingHub] = useState(false);
+  const [cancellingHub, setCancellingHub] = useState(false);
   const [localNetworkBypass, setLocalNetworkBypass] = useState(false);
   const [downloadFolderPath, setDownloadFolderPath] = useState("");
   const [existingMusicPath, setExistingMusicPath] = useState("");
@@ -58,10 +73,80 @@ function Onboarding() {
   const navigate = useNavigate();
 
   const currentStep = STEPS[step];
+  const usingHub = hubLink.state === "linked";
+  const hubPending = hubLink.state === "pending";
   const passwordTooShort = authPassword.length > 0 && authPassword.length < 8;
   const passwordMismatch = authPasswordConfirm.length > 0 && authPassword !== authPasswordConfirm;
+  const localComplete =
+    Boolean(authUser.trim()) &&
+    Boolean(authPassword) &&
+    !passwordTooShort &&
+    authPassword === authPasswordConfirm;
   const adminComplete =
-    authUser.trim() && authPassword && !passwordTooShort && authPassword === authPasswordConfirm;
+    !cancellingHub && (usingHub ? Boolean(authUser.trim()) : !hubPending && localComplete);
+
+  const restoredPendingRef = useRef(false);
+
+  const advanceDesktopHubOnboarding = useCallback((handle: string) => {
+    setAuthUser((prev) => (!prev.trim() || prev === "admin" ? handle : prev));
+    setStep((currentStepIndex) => (currentStepIndex === 0 ? 1 : currentStepIndex));
+    if (desktop) {
+      void desktop
+        .invoke("app:info")
+        .then(({ libraryDir }) => setDownloadFolderPath((cur) => cur || libraryDir));
+    }
+  }, []);
+
+  useEffect(() => {
+    const bridge = desktop;
+    if (!bridge || !onThisComputer) return;
+    let active = true;
+    void parseResponse(onboardingClient["hub-link"].$get())
+      .then((current) => {
+        if (!active) return;
+        if (current.state === "pending") {
+          restoredPendingRef.current = true;
+          setHubLink(current);
+          return;
+        }
+        if (current.state !== "linked") return;
+        setHubLink(current);
+        advanceDesktopHubOnboarding(current.handle);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [advanceDesktopHubOnboarding]);
+
+  useEffect(() => {
+    if (!hubPending) return undefined;
+    let active = true;
+    const poll = async () => {
+      try {
+        const next = await parseResponse(onboardingClient["hub-link"].$get());
+        if (!active) return;
+        setHubLink(next);
+        if (next.state === "linked") {
+          if (restoredPendingRef.current) {
+            restoredPendingRef.current = false;
+            advanceDesktopHubOnboarding(next.handle);
+          } else {
+            setAuthUser((prev) => (!prev.trim() || prev === "admin" ? next.handle : prev));
+          }
+        } else if (next.state === "none") {
+          restoredPendingRef.current = false;
+        }
+      } catch {
+        // Keep polling until approved or cancelled.
+      }
+    };
+    const timer = window.setInterval(() => void poll(), HUB_POLL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [advanceDesktopHubOnboarding, hubPending]);
 
   const syncLogoPosition = useCallback(() => {
     const card = cardRef.current;
@@ -87,7 +172,7 @@ function Onboarding() {
     const observer = new ResizeObserver(syncHeight);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [step, error]);
+  }, [step, error, hubLink.state]);
 
   useLayoutEffect(() => {
     syncLogoPosition();
@@ -108,17 +193,62 @@ function Onboarding() {
     return () => cancelAnimationFrame(id);
   }, []);
 
+  const handleStartHubLink = async () => {
+    if (startingHub || cancellingHub) return;
+    restoredPendingRef.current = false;
+    setStartingHub(true);
+    setError("");
+    try {
+      const next = await parseResponse(onboardingClient["hub-link"].$post());
+      setHubLink(next);
+      if (next.state === "pending") {
+        window.open(`${next.origin}/link?code=${next.code}`, "_blank", "noopener,noreferrer");
+      }
+    } catch (e) {
+      setError(getApiErrorMessage(e, "Couldn't reach aurral.org. Try again."));
+    } finally {
+      setStartingHub(false);
+    }
+  };
+
+  const handleCancelHubLink = async () => {
+    if (cancellingHub) return;
+    restoredPendingRef.current = false;
+    setCancellingHub(true);
+    setHubLink({ state: "none", origin: "" });
+    setError("");
+    try {
+      const next = await parseResponse(onboardingClient["hub-link"].$delete());
+      setHubLink(next);
+    } catch {
+      setHubLink({ state: "none", origin: "" });
+    } finally {
+      setCancellingHub(false);
+    }
+  };
+
   const handleNext = () => {
     setError("");
+    if (desktop && onThisComputer && !downloadFolderPath) {
+      void desktop
+        .invoke("app:info")
+        .then(({ libraryDir }) => setDownloadFolderPath((current) => current || libraryDir));
+    }
     if (step < STEPS.length - 1) setStep(step + 1);
   };
 
   const handleBack = () => {
     setError("");
-    if (step > 0) setStep(step - 1);
+    if (step > 0) return setStep(step - 1);
+    if (desktop && onThisComputer) void desktop.invoke("server:stop").then(forgetActiveServer);
   };
 
   const handleFinish = async () => {
+    if (!adminComplete) {
+      setStep(0);
+      setError("Connect an aurral.org account or enter a local username and password first.");
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
@@ -127,7 +257,8 @@ function Onboarding() {
         onboardingClient.complete.$post({
           json: {
             authUser: authUser.trim() || "admin",
-            authPassword: authPassword || undefined,
+            authPassword: usingHub ? undefined : authPassword || undefined,
+            useHubAccount: usingHub,
             security: { localNetworkBypass: { enabled: localNetworkBypass } },
             downloadFolderPath: downloadFolderPath.trim() || undefined,
             existingMusic: existingMusic ? { path: existingMusic, mode: existingMusicMode } : null,
@@ -147,6 +278,7 @@ function Onboarding() {
   const isPrimaryDisabled = (currentStep === "admin" && !adminComplete) || submitting;
   const primaryAction = currentStep === "music" ? handleFinish : handleNext;
   const primaryLabel = submitting ? "Saving…" : "Next";
+  const hubHost = hubLink.origin ? new URL(hubLink.origin).host : "aurral.org";
 
   return (
     <div className="onboarding-page">
@@ -201,69 +333,173 @@ function Onboarding() {
                     aria-hidden="true"
                   />
                   <OnboardingStepHeader
-                    title="Welcome to Aurral"
+                    title={onThisComputer ? "Create your account" : "Welcome to Aurral"}
                     titleClassName="onboarding-title--hero"
                   />
                   <div className="onboarding-fields">
-                    <div className="onboarding-field">
-                      <label htmlFor="onboarding-username">Username</label>
-                      <input
-                        className="artist-input"
-                        id="onboarding-username"
-                        type="text"
-                        autoComplete="off"
-                        placeholder="Username"
-                        value={authUser}
-                        onChange={(e) => setAuthUser(e.target.value)}
-                      />
-                    </div>
-                    <div className="onboarding-field">
-                      <label htmlFor="onboarding-password">Password</label>
-                      <input
-                        className="artist-input"
-                        id="onboarding-password"
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder="Password"
-                        value={authPassword}
-                        onChange={(e) => setAuthPassword(e.target.value)}
-                        aria-invalid={passwordTooShort ? "true" : undefined}
-                      />
-                      {passwordTooShort ? (
-                        <p className="onboarding-field__error" role="alert">
-                          Password must be at least 8 characters.
+                    {hubLink.state === "none" ? (
+                      <>
+                        <div className="onboarding-hub-option">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn--full"
+                            disabled={startingHub || cancellingHub}
+                            onClick={() => void handleStartHubLink()}
+                          >
+                            {startingHub ? (
+                              <DotLoader size="sm" label={null} />
+                            ) : (
+                              <img
+                                src={logo.src}
+                                alt=""
+                                aria-hidden="true"
+                                className={`auth-brand-mark${logo.className}`}
+                              />
+                            )}
+                            {startingHub ? "Connecting…" : "Continue with Aurral"}
+                          </button>
+                          <p className="onboarding-hub-option__hint">
+                            Google, GitHub, Discord, or email. Adds friends on other servers.
+                          </p>
+                        </div>
+
+                        <div className="login-divider">
+                          <span>or</span>
+                        </div>
+
+                        <div className="onboarding-field">
+                          <label htmlFor="onboarding-username">Username</label>
+                          <input
+                            className="artist-input"
+                            id="onboarding-username"
+                            type="text"
+                            autoComplete="off"
+                            placeholder="Username"
+                            value={authUser}
+                            onChange={(e) => setAuthUser(e.target.value)}
+                          />
+                        </div>
+                        <div className="onboarding-field">
+                          <label htmlFor="onboarding-password">Password</label>
+                          <input
+                            className="artist-input"
+                            id="onboarding-password"
+                            type="password"
+                            autoComplete="new-password"
+                            placeholder="Password"
+                            value={authPassword}
+                            onChange={(e) => setAuthPassword(e.target.value)}
+                            aria-invalid={passwordTooShort ? "true" : undefined}
+                          />
+                          {passwordTooShort ? (
+                            <p className="onboarding-field__error" role="alert">
+                              Password must be at least 8 characters.
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="onboarding-field">
+                          <label htmlFor="onboarding-password-confirm">Confirm password</label>
+                          <input
+                            className="artist-input"
+                            id="onboarding-password-confirm"
+                            type="password"
+                            autoComplete="new-password"
+                            placeholder="Confirm password"
+                            value={authPasswordConfirm}
+                            onChange={(e) => setAuthPasswordConfirm(e.target.value)}
+                            aria-invalid={passwordMismatch ? "true" : undefined}
+                          />
+                          {passwordMismatch ? (
+                            <p className="onboarding-field__error" role="alert">
+                              Passwords do not match.
+                            </p>
+                          ) : null}
+                        </div>
+                      </>
+                    ) : null}
+
+                    {hubLink.state === "pending" ? (
+                      <div className="onboarding-hub-code-panel">
+                        <p className="onboarding-hub-option__hint">
+                          {hubHost} opens in a new tab with this code filled in.
                         </p>
-                      ) : null}
-                    </div>
-                    <div className="onboarding-field">
-                      <label htmlFor="onboarding-password-confirm">Confirm password</label>
-                      <input
-                        className="artist-input"
-                        id="onboarding-password-confirm"
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder="Confirm password"
-                        value={authPasswordConfirm}
-                        onChange={(e) => setAuthPasswordConfirm(e.target.value)}
-                        aria-invalid={passwordMismatch ? "true" : undefined}
-                      />
-                      {passwordMismatch ? (
-                        <p className="onboarding-field__error" role="alert">
-                          Passwords do not match.
+                        <p className="onboarding-hub-code">{hubLink.code}</p>
+                        <a
+                          className="btn btn-secondary btn--full"
+                          href={`${hubLink.origin}/link?code=${hubLink.code}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open {hubHost}
+                        </a>
+                        <p className="onboarding-hub-option__hint">
+                          Waiting for {hubHost}. Expires at {clockTime(hubLink.expiresAt)}.
                         </p>
-                      ) : null}
-                    </div>
-                    <div className="onboarding-toggle-row">
-                      <span>Auto-login on local network</span>
-                      <PillToggle
-                        checked={localNetworkBypass}
-                        onChange={(e) => setLocalNetworkBypass(e.target.checked)}
-                        aria-label="Auto-login on local network"
-                      />
-                    </div>
-                    <OnboardingHint>
-                      Skip sign-in on your local network. Change this in Settings → Users.
-                    </OnboardingHint>
+                        <button
+                          type="button"
+                          className="login-local-toggle"
+                          onClick={() => void handleCancelHubLink()}
+                        >
+                          Use a local account instead
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {hubLink.state === "linked" ? (
+                      <>
+                        <div className="onboarding-hub-linked">
+                          <span className="onboarding-hub-linked__avatar" aria-hidden="true">
+                            {hubLink.handle.slice(0, 1).toUpperCase()}
+                          </span>
+                          <div className="onboarding-hub-linked__meta">
+                            <span className="onboarding-hub-linked__handle">@{hubLink.handle}</span>
+                            <span className="onboarding-hub-linked__origin">{hubHost}</span>
+                          </div>
+                          <span className="onboarding-hub-linked__status">Linked</span>
+                        </div>
+                        <div className="onboarding-field">
+                          <label htmlFor="onboarding-username">Username on this server</label>
+                          <input
+                            className="artist-input"
+                            id="onboarding-username"
+                            type="text"
+                            autoComplete="off"
+                            placeholder="Username"
+                            value={authUser}
+                            onChange={(e) => setAuthUser(e.target.value)}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="login-local-toggle"
+                          onClick={() => void handleCancelHubLink()}
+                        >
+                          Use a local account instead
+                        </button>
+                      </>
+                    ) : null}
+
+                    {!hubPending ? (
+                      onThisComputer ? (
+                        <OnboardingHint>
+                          Your phone and Subsonic apps sign in with this when they connect.
+                        </OnboardingHint>
+                      ) : (
+                        <>
+                          <div className="onboarding-toggle-row">
+                            <span>Auto-login on local network</span>
+                            <PillToggle
+                              checked={localNetworkBypass}
+                              onChange={(e) => setLocalNetworkBypass(e.target.checked)}
+                              aria-label="Auto-login on local network"
+                            />
+                          </div>
+                          <OnboardingHint>
+                            Skip sign-in on your local network. Change this in Settings → Users.
+                          </OnboardingHint>
+                        </>
+                      )
+                    ) : null}
                   </div>
                 </OnboardingStep>
               )}
@@ -305,6 +541,7 @@ function Onboarding() {
                       <DownloadFolderField
                         id="onboarding-download-folder"
                         value={downloadFolderPath}
+                        suggestFolder={!onThisComputer}
                         onChange={setDownloadFolderPath}
                       />
                     </div>
@@ -324,7 +561,7 @@ function Onboarding() {
           </div>
 
           <div className="onboarding-actions">
-            {step > 0 && (
+            {(step > 0 || onThisComputer) && (
               <button type="button" onClick={handleBack} className="btn btn-secondary">
                 <ChevronLeft className="artist-icon-xs" />
                 Back

@@ -1,6 +1,64 @@
+import { resolveTrackPerformer } from "../../lib/artistCredit.ts";
 import { selectCanonicalFile } from "./canonicalFileSelector.ts";
 import { getLibraryForArtistReferences, getLibraryForTrackIds } from "./libraryQueryService.ts";
 import { buildPublicLibrary } from "./publicLibrary.ts";
+
+export type QueueTrackRecord = {
+  id: number;
+  title: string | null;
+  artistName: string | null;
+  trackArtistMbid?: string | null;
+  trackArtistMbids?: string[] | null;
+  trackLibraryArtistId?: number | null;
+  mbid: string | null;
+  albumId: number;
+  albumTitle: string | null;
+  albumMbid: string | null;
+  albumReleaseGroupMbid: string | null;
+  artistId: number | null;
+  artistMbid: string | null;
+  ownerArtistName: string | null;
+  streamFormat: string | null;
+  quality: { quality?: { name?: string | null } | null; audioFormat?: string | null } | null;
+  durationMs: number | null;
+  trackArtworkUrl: string | null;
+  albumCoverUrl: string | null;
+};
+
+export function buildQueueTrack(record: QueueTrackRecord) {
+  const performer = resolveTrackPerformer(
+    { artistName: record.artistName, artistMbid: record.trackArtistMbid },
+    { artistName: record.ownerArtistName, artistMbid: record.artistMbid },
+  );
+  const trackArtistMbid = record.trackArtistMbid ?? null;
+  const artistMbid = performer.mbid;
+  const artistMbids = record.trackArtistMbids?.length ? record.trackArtistMbids : undefined;
+  const libraryArtistId = trackArtistMbid
+    ? (record.trackLibraryArtistId ??
+      (trackArtistMbid === record.artistMbid ? (record.artistId ?? null) : null))
+    : performer.inheritedAlbumArtist
+      ? (record.artistId ?? null)
+      : null;
+  return {
+    id: String(record.id),
+    title: record.title || "Unknown Track",
+    artist: record.artistName || record.ownerArtistName || "Unknown Artist",
+    album: record.albumTitle || "Unknown Album",
+    streamPath: `/library/stream/${encodeURIComponent(record.albumId)}/${encodeURIComponent(record.id)}`,
+    streamFormat: record.streamFormat || null,
+    quality: record.quality?.quality?.name || record.quality?.audioFormat || null,
+    durationMs: record.durationMs ?? null,
+    artistMbid,
+    ...(artistMbids && { artistMbids }),
+    albumMbid: record.albumReleaseGroupMbid || record.albumMbid || null,
+    trackMbid: record.mbid ?? null,
+    libraryTrackId: record.id,
+    libraryAlbumId: record.albumId,
+    libraryArtistId,
+    artworkUrl: record.trackArtworkUrl || record.albumCoverUrl,
+    artworkSource: record.trackArtworkUrl ? ("track" as const) : ("album" as const),
+  };
+}
 
 export function toQueueTracks(trackIds: number[]) {
   const library = buildPublicLibrary(getLibraryForTrackIds({ ids: trackIds, availableOnly: true }));
@@ -19,27 +77,28 @@ export function toQueueTracks(trackIds: number[]) {
     const { album, file } = first;
     const artist = artists.get(album.artistId);
     const artworkUrl = "artworkUrl" in track ? track.artworkUrl : null;
-    const creditedToArtist =
-      !track.artistName || track.artistName.toLowerCase() === artist?.name.toLowerCase();
     return [
-      {
-        id: String(track.id),
-        title: track.title || "Unknown Track",
-        artist: track.artistName || artist?.name || "Unknown Artist",
-        album: album.title || "Unknown Album",
-        streamPath: `/library/stream/${encodeURIComponent(album.id)}/${encodeURIComponent(track.id)}`,
+      buildQueueTrack({
+        id: track.id,
+        title: track.title,
+        artistName: track.artistName,
+        trackArtistMbid: track.artistMbid ?? null,
+        trackArtistMbids: track.artistMbids ?? null,
+        trackLibraryArtistId: track.libraryArtistId ?? null,
+        mbid: track.mbid,
+        albumId: album.id,
+        albumTitle: album.title,
+        albumMbid: album.mbid,
+        albumReleaseGroupMbid: album.releaseGroupMbid,
+        artistId: artist?.id ?? null,
+        artistMbid: artist?.mbid ?? null,
+        ownerArtistName: artist?.name ?? null,
         streamFormat: file.format || null,
-        quality: file.quality?.quality?.name || file.quality?.audioFormat || null,
+        quality: file.quality ?? null,
         durationMs: file.durationMs ?? null,
-        artistMbid: creditedToArtist ? (artist?.mbid ?? null) : null,
-        albumMbid: album.releaseGroupMbid || album.mbid || null,
-        trackMbid: track.mbid ?? null,
-        libraryTrackId: track.id,
-        libraryAlbumId: album.id,
-        libraryArtistId: creditedToArtist ? (artist?.id ?? null) : null,
-        artworkUrl: artworkUrl || album.coverUrl,
-        artworkSource: artworkUrl ? "track" : "album",
-      },
+        trackArtworkUrl: artworkUrl,
+        albumCoverUrl: album.coverUrl,
+      }),
     ];
   });
 }

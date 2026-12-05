@@ -11,6 +11,9 @@ import {
   servesRequest,
 } from "./downloadSourceService.ts";
 import { downloadTracker, type DownloadJob } from "./downloadJobs/downloadTracker.ts";
+import { withCompilationCredit } from "./downloadJobs/compilationCredit.ts";
+import { fetchArtistAliases } from "./downloadJobs/trackSearchContext.ts";
+import { trackSearchArtist } from "./downloadJobs/trackSearchQueries.ts";
 import type { JsonObject } from "./jobs/queue.ts";
 import { contractSource } from "./download/nativeSources.ts";
 import { albumOf, isSourceContractId, resolveTrack } from "./download/sourcePipeline.ts";
@@ -38,7 +41,9 @@ const AUDIO_EXTENSIONS = new Set([
 type ManualSearchMode = "missing" | "replacement";
 type ManualSource = { id: string; label: string; source: string };
 type ManualSearchJob = Pick<DownloadJob, "id"> &
-  Partial<Pick<DownloadJob, "artistName" | "trackName" | "albumName" | "requestKind">>;
+  Partial<
+    Pick<DownloadJob, "artistName" | "artistAliases" | "trackName" | "albumName" | "requestKind">
+  >;
 type ManualWorkContext = { jobId: string; playlistId: string | null };
 type RawSearchResult = JsonObject;
 type ManualResult = Awaited<ReturnType<typeof searchSource>>[number];
@@ -57,7 +62,10 @@ function text(value: unknown) {
 }
 
 function buildQuery(job: ManualSearchJob) {
-  return [job?.artistName, job?.trackName, job?.albumName].map(text).filter(Boolean).join(" ");
+  return [trackSearchArtist(job), job?.trackName, job?.albumName]
+    .map(text)
+    .filter(Boolean)
+    .join(" ");
 }
 
 function pruneSessions(now = Date.now()) {
@@ -154,7 +162,11 @@ async function searchContractSource(source: DownloadSource, jobId: string) {
   const job = downloadTracker.getJob(jobId);
   if (!job) throw new Error("This track is no longer tracked");
   if (source.tracks) {
-    const track = resolveTrack({}, job);
+    const baseTrack = resolveTrack({}, job);
+    const track =
+      !baseTrack.artistAliases.length && baseTrack.artistMbid
+        ? { ...baseTrack, artistAliases: await fetchArtistAliases(baseTrack.artistMbid) }
+        : baseTrack;
     const found = await (source.tracks.manualSearch?.(track) ??
       source.tracks.search(track, { upgrade: null, denied: new Set() }));
     return found.map((raw) => ({ raw, selection: { source: source.id, candidate: { raw } } }));
@@ -210,7 +222,7 @@ export async function createManualMissingSearch({
     (entry) => entry.id === text(sourceId),
   );
   if (!sourceOption) throw new Error("That download client is not currently available");
-  const query = buildQuery(job);
+  const query = buildQuery((await withCompilationCredit(job.id)) ?? job);
   if (!query) throw new Error("This track has no searchable artist or title");
   const found = await searchSource(sourceOption.source, query, { jobId: job.id, playlistId });
   return storeManualMissingSearch({

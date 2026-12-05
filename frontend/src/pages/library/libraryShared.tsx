@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { parseResponse } from "hono/client";
 import ArtworkImage from "../../components/ArtworkImage";
+import { friendLibrariesQueryKeys } from "../../hooks/useFriendLibraries.ts";
 import { useWebSocketChannel } from "../../hooks/useWebSocket";
 import { queryClient, queryKeys } from "../../queryClient.ts";
 import { libraryClient } from "../../utils/api/clients/library.ts";
@@ -57,6 +58,15 @@ export const formatDuration = (durationMs: number | null | undefined) => {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 };
 
+export const formatAlbumDuration = (durationMs: number) => {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "";
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  if (hours > 0) return `${hours} hr ${minutes} min`;
+  return `${minutes} min`;
+};
+
 export const TRACK_DOWNLOAD_ACTIVE_STATUSES = new Set([
   "submitting",
   "pending",
@@ -101,6 +111,7 @@ export function Cover({
   round = false,
   compact = false,
   thumbnail = true,
+  loading = "lazy",
   onError,
   onOpen,
 }: {
@@ -109,6 +120,7 @@ export function Cover({
   round?: boolean;
   compact?: boolean;
   thumbnail?: boolean;
+  loading?: "eager" | "lazy";
   onError?: () => void;
   onOpen?: () => void;
 }) {
@@ -119,7 +131,8 @@ export function Cover({
         src={src}
         thumbnail={thumbnail}
         alt=""
-        loading="lazy"
+        loading={loading}
+        fetchPriority={loading === "eager" ? "high" : undefined}
         decoding="async"
         onError={() => {
           setFailedSrc(src);
@@ -204,7 +217,12 @@ export async function waitForLibraryScan(jobId: number, isCurrent = () => true) 
 }
 
 const handleLibraryScanMessage = (message: WebSocketChannelMessage) => {
-  if (message?.type === "library_scan_completed") void invalidateLibraryViews();
+  if (message?.type === "library_scan_completed") {
+    void invalidateLibraryViews();
+  } else if (message?.type === "friend_libraries_updated") {
+    void invalidateLibraryViews();
+    void queryClient.invalidateQueries({ queryKey: friendLibrariesQueryKeys.all });
+  }
 };
 
 export const useLibraryScanRefresh = () => useWebSocketChannel("library", handleLibraryScanMessage);

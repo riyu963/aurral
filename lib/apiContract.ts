@@ -1,0 +1,36 @@
+import { DESKTOP_API_FEATURE, DESKTOP_HUB_SIGN_IN_FEATURE } from "./desktop.ts";
+
+export const API_VERSION = 2;
+
+export const API_FEATURES = [
+  "libraryStatusFilter",
+  "albumEditions",
+  "artistReleaseArchive",
+  "activityCauses",
+  "librarySorts",
+  "queueCancelAll",
+  "queuePause",
+  "streamTranscoding",
+  "communityPlaylists",
+  "friends",
+  "playlistMembers",
+  "blends",
+  "localPeople",
+  "friendProfiles",
+  "friendBlends",
+  "pairing",
+  "oidcAppRedirect",
+  "streamFlac",
+  "activityActions",
+  "friendLibraries",
+  "streamMp4",
+  DESKTOP_API_FEATURE,
+  DESKTOP_HUB_SIGN_IN_FEATURE,
+] as const;
+
+export type ApiFeature = (typeof API_FEATURES)[number];
+
+export const API_CONTRACT: { version: number; features: string[] } = {
+  version: API_VERSION,
+  features: [...API_FEATURES],
+};

@@ -1,13 +1,14 @@
-import { useCallback, useId, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useId, useMemo, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { getArtistPreview, updateArtistOverrides } from "../../utils/api/endpoints/artists.ts";
 import { useAddTrackToLibrary } from "../../hooks/useAddTrackToLibrary";
+import { useAfterPaint } from "../../hooks/useAfterPaint.ts";
 import { parseResponse } from "hono/client";
 import { artistsClient } from "../../utils/api/clients/artists.ts";
 import { staticPlaylistsClient } from "../../utils/api/clients/staticPlaylists.ts";
 import { buildTasteArtist, getCoverImage } from "./utils";
-import { useArtworkWash } from "../../utils/imageColors";
+import type { ArtworkWashValue } from "../../components/ArtworkTint.tsx";
 import { useArtistTasteFeedback } from "../../hooks/useArtistTasteFeedback";
 import { useStaticPlaylists } from "../../hooks/useStaticPlaylists";
 
@@ -27,7 +28,7 @@ import { ArtistDetailsHero } from "./components/ArtistDetailsHero";
 import { ArtistDetailsActionBar } from "./components/ArtistDetailsActionBar";
 import { ArtistDetailsVideos } from "./components/ArtistDetailsVideos";
 import { useArtistVideos } from "./artistVideosSetting.ts";
-import { preferStudioReleases } from "./releaseFilters.ts";
+import { matchesDiscographyTab } from "./releaseFilters.ts";
 import "./ArtistDetailsPage.css";
 import { ArtistDetailsDownloadTargets } from "./components/ArtistDetailsDownloadTargets";
 import { ArtistDetailsReleaseGroups } from "./components/ArtistDetailsReleaseGroups";
@@ -42,19 +43,23 @@ import { queryKeys } from "../../queryClient.ts";
 import TooltipButton from "../../components/TooltipButton";
 import RouteLink from "../../components/RouteLink";
 import type { PlaylistSelection, PlaylistTrackIdentity } from "../../components/TrackPlaylistMenu";
-import type { ArtistPreviewTrack } from "./hooks/usePreviewPlayer";
+import type { ResolvedPopularTrack } from "./popularTracks.ts";
 import type { ArtistFeedbackSource } from "../../utils/artistTaste.ts";
-import StatePanel from "../../components/StatePanel";
 import { getApiErrorMessage } from "../../utils/api/errors.ts";
 import {
   buildStaticPlaylistTrackPayload,
   reserveUniquePlaylistName,
 } from "../../utils/staticPlaylists.ts";
 import { ModalBackdrop } from "../../components/ModalBackdrop";
+
+const ArtworkTint = lazy(() => import("../../components/ArtworkTint.tsx"));
+const StatePanel = lazy(() => import("../../components/StatePanel"));
 const MBID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function ArtistDetailsPage() {
   const { mbid } = useParams();
+  const afterPaint = useAfterPaint();
+  const [heroWash, setHeroWash] = useState<ArtworkWashValue>(null);
   const {
     artistName: artistNameFromNav,
     artistImage: artistImageFromNav,
@@ -191,9 +196,12 @@ function ArtistDetailsPage() {
   const preview = usePreviewPlayer(mbid, artistNameFromNav, artist, {
     initialTracks: details.topTracks,
     loadingDetails: loadingReleases,
+    ownedTracks: details.ownedTracks,
+    loadingLibraryLookup: details.loadingLibraryLookup,
   });
   const {
     previewTracks,
+    resolvedTracks,
     loadingPreview,
     buildingQueue,
     setLoadingPreview,
@@ -259,23 +267,32 @@ function ArtistDetailsPage() {
     }
   };
 
-  const getDefaultTrackPlaylistName = (track: PlaylistTrackIdentity | null | undefined) =>
+  const getDefaultTrackPlaylistName = (
+    entry: ResolvedPopularTrack | PlaylistTrackIdentity | null | undefined,
+  ) =>
     reserveUniquePlaylistName(
       staticPlaylists,
-      `${artist?.name || artistNameFromNav || track?.artistName || "Artist"} Picks`,
+      `${
+        artist?.name ||
+        artistNameFromNav ||
+        (entry && "artistName" in entry ? entry.artistName : undefined) ||
+        "Artist"
+      } Picks`,
     );
 
-  const buildPreviewTrackPayload = (track: ArtistPreviewTrack) =>
+  const buildPreviewTrackPayload = ({ track, owned }: ResolvedPopularTrack) =>
     buildStaticPlaylistTrackPayload({
       artistName: artist?.name || artistNameFromNav || "",
       trackName: track.title,
-      albumName: track.album || "",
+      albumName: track.album || owned?.album || "",
       artistMbid: mbid || "",
-      albumMbid: track.albumMbid || "",
-      trackMbid: track.trackMbid || "",
+      albumMbid: track.albumMbid || owned?.albumMbid || "",
+      trackMbid: track.trackMbid || owned?.trackMbid || "",
       releaseYear: null,
-      durationMs: track?.duration_ms,
-      reason: "Artist preview",
+      durationMs: owned?.durationMs ?? track?.duration_ms,
+      libraryTrackId: owned?.libraryTrackId ?? null,
+      libraryAlbumId: owned?.libraryAlbumId ?? null,
+      reason: owned ? null : "Artist preview",
     });
 
   const saveTrackToPlaylist = async (
@@ -330,17 +347,22 @@ function ArtistDetailsPage() {
     }
   };
 
-  const handlePreviewTrackAdd = (track: ArtistPreviewTrack, target: PlaylistSelection) => {
-    const payload = buildPreviewTrackPayload(track);
-    const savingKey = String(track?.id ?? track?.title ?? "");
-    return saveTrackToPlaylist(payload, target, savingKey);
+  const handlePreviewTrackAdd = (entry: ResolvedPopularTrack, target: PlaylistSelection) => {
+    const payload = buildPreviewTrackPayload(entry);
+    return saveTrackToPlaylist(payload, target, entry.id);
   };
 
-  const heroWash = useArtworkWash(getCoverImage(coverImages));
+  const artistCoverImage = getCoverImage(coverImages);
+  const resolvedArtistName =
+    artist?.name && artist.name !== "Loading artist" && artist.name !== "Unknown Artist"
+      ? artist.name
+      : artistNameFromNav || "";
   const { getAlbumStatus } = library;
   const librarySummary = useMemo(() => {
     if (!existsInLibrary || !libraryArtistId) return null;
-    const albums = preferStudioReleases(artist?.["release-groups"] ?? [], "albums");
+    const albums = (artist?.["release-groups"] ?? []).filter((release) =>
+      matchesDiscographyTab(release, "albums"),
+    );
     const owned = albums.flatMap((releaseGroup) => {
       const status = releaseGroup.id ? getAlbumStatus(releaseGroup.id) : null;
       return status?.status === "available" ? [status] : [];
@@ -355,16 +377,18 @@ function ArtistDetailsPage() {
 
   if (error) {
     return (
-      <StatePanel
-        role="alert"
-        icon={<AlertCircle />}
-        title="Couldn’t load this artist"
-        message={error}
-      >
-        <RouteLink to="/search" className="btn btn-secondary">
-          Back to search
-        </RouteLink>
-      </StatePanel>
+      <Suspense fallback={null}>
+        <StatePanel
+          role="alert"
+          icon={<AlertCircle />}
+          title="Couldn’t load this artist"
+          message={error}
+        >
+          <RouteLink to="/search" className="btn btn-secondary">
+            Back to search
+          </RouteLink>
+        </StatePanel>
+      </Suspense>
     );
   }
 
@@ -372,7 +396,6 @@ function ArtistDetailsPage() {
     return null;
   }
 
-  const artistCoverImage = getCoverImage(coverImages);
   const playbackSource = {
     type: "artist",
     id: mbid!,
@@ -383,7 +406,7 @@ function ArtistDetailsPage() {
     <div
       className="artist-details-page artist-overview"
       style={
-        heroWash
+        artistCoverImage && heroWash
           ? {
               "--artwork-wash": `light-dark(${heroWash.light}, ${heroWash.dark})`,
               "--artwork-wash-dark": heroWash.dark,
@@ -391,6 +414,11 @@ function ArtistDetailsPage() {
           : undefined
       }
     >
+      {afterPaint && artistCoverImage ? (
+        <Suspense fallback={null}>
+          <ArtworkTint src={artistCoverImage} onWash={setHeroWash} />
+        </Suspense>
+      ) : null}
       <ArtistDetailsHero artist={artist} coverImages={coverImages} onCoverError={refreshCover} />
 
       <ArtistDetailsActionBar
@@ -427,13 +455,13 @@ function ArtistDetailsPage() {
           mbid={mbid!}
           artistName={artist?.name || artistNameFromNav || ""}
           loadingPreview={loadingPreview}
-          previewTracks={previewTracks}
+          resolvedTracks={resolvedTracks}
           playingPreviewId={playingPreviewId}
           isArtistPlaybackActive={isArtistPlaybackActive}
           handlePreviewPlay={handlePreviewPlay}
           onAddTrackToPlaylist={handlePreviewTrackAdd}
-          onAddTrackToLibrary={(track, trackKey) =>
-            addTrackToLibrary(buildPreviewTrackPayload(track), trackKey)
+          onAddTrackToLibrary={(entry, trackKey) =>
+            addTrackToLibrary(buildPreviewTrackPayload(entry), trackKey)
           }
           libraryTrackSavingKeys={libraryTrackSavingKeys}
           resolveMembershipTrack={buildPreviewTrackPayload}
@@ -460,6 +488,7 @@ function ArtistDetailsPage() {
 
       {(loadingReleases ||
         Boolean(artist["release-groups"]?.length) ||
+        artist.hasArchive ||
         library.libraryReleaseGroups.length > 0) && (
         <ArtistDetailsReleaseGroups
           artist={artist}
@@ -500,7 +529,9 @@ function ArtistDetailsPage() {
         />
       )}
 
-      <ArtistDetailsTour mbid={mbid!} artistName={artistDisplayName} />
+      {afterPaint && resolvedArtistName ? (
+        <ArtistDetailsTour mbid={mbid!} artistName={resolvedArtistName} />
+      ) : null}
 
       {showVideos && !loadingPreview && previewTracks.length > 0 ? (
         <ArtistDetailsVideos mbid={mbid!} artistName={artistDisplayName} tracks={previewTracks} />
@@ -515,13 +546,17 @@ function ArtistDetailsPage() {
         />
       )}
 
-      <ArtistDetailsPlaylists mbid={mbid!} artistName={artistDisplayName} />
+      {afterPaint && resolvedArtistName ? (
+        <ArtistDetailsPlaylists mbid={mbid!} artistName={resolvedArtistName} />
+      ) : null}
 
-      <ArtistDetailsListening
-        mbid={mbid!}
-        artistName={artistDisplayName}
-        releaseGroups={artist["release-groups"] ?? []}
-      />
+      {afterPaint && resolvedArtistName ? (
+        <ArtistDetailsListening
+          mbid={mbid!}
+          artistName={resolvedArtistName}
+          releaseGroups={artist["release-groups"] ?? []}
+        />
+      ) : null}
 
       <ArtistDetailsAbout artist={artist} />
 

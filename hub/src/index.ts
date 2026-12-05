@@ -1,9 +1,11 @@
 import type { D1Database, RateLimit } from "@cloudflare/workers-types/index.ts";
+import { DESKTOP_ORIGIN } from "../../lib/desktop.ts";
 import { Hono, type Context } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { validator } from "hono/validator";
 import * as v from "valibot";
-import { authFor, socialProviders } from "./auth.ts";
+import { authFor, normalizeNext, socialProviders } from "./auth.ts";
 import {
   CONNECT_CLIENTS,
   applyPolarSubscriptionEvent,
@@ -22,11 +24,19 @@ import {
   issueTunnelTicket,
   registerConnectServer,
   resolveConnectClientAccount,
+  resolveConnectClientSession,
   revokeConnectClientToken,
   updateConnectServer,
   updateRelayStatus,
   type ConnectClientId,
 } from "./connect.ts";
+import {
+  acceptFriendLibrary,
+  listFriendLibraries,
+  mintFriendLibraryToken,
+  offerFriendLibrary,
+  removeFriendLibrary,
+} from "./friendLibraries.ts";
 import { friendLists, removeFriend, requestFriend } from "./friends.ts";
 import { claimHandle, deleteAccount, handleOf } from "./handles.ts";
 import {
@@ -62,6 +72,13 @@ import {
   updatePublication,
 } from "./publications.ts";
 import {
+  approveServerSignIn,
+  createServerSignInRequest,
+  exchangeServerSignInCode,
+  getPendingServerSignIn,
+  isAllowedServerReturnTo,
+} from "./signIn.ts";
+import {
   accountPage,
   connectAuthorizePage,
   connectErrorPage,
@@ -73,6 +90,7 @@ import {
   handlePage,
   linkCodePage,
   linkConfirmPage,
+  serverSignInPage,
   signInPage,
   STYLE,
   unlinkPage,
@@ -83,6 +101,7 @@ import {
   isEmailSignInConfigured,
   isSyntheticIdentityEmail,
   normalizeSignInEmail,
+  type EmailBinding,
 } from "./email.ts";
 import {
   allowedPolarProductIds,
@@ -113,10 +132,11 @@ export type Bindings = {
   POLAR_PRODUCT_MONTHLY_ID?: string;
   POLAR_PRODUCT_YEARLY_ID?: string;
   POLAR_PORTAL_URL?: string;
-  RESEND_API_KEY?: string;
-  RESEND_API_ORIGIN?: string;
+  EMAIL?: EmailBinding;
   EMAIL_FROM?: string;
   AUTH_SECRET: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   DISCORD_CLIENT_ID?: string;
@@ -127,6 +147,7 @@ export type Bindings = {
 type Env = { Bindings: Bindings };
 
 const PROVIDER_LABELS: Record<string, string> = {
+  google: "Google",
   github: "GitHub",
   discord: "Discord",
   eden: "Eden",
@@ -164,6 +185,15 @@ const startSchema = v.object({
   token: TOKEN,
   userName: cleanLabel,
 });
+const signInStartSchema = v.object({
+  ...instance,
+  returnTo: v.pipe(v.string(), v.minLength(1), v.maxLength(512)),
+});
+const signInExchangeSchema = v.object({
+  ...instance,
+  requestId: TOKEN,
+  code: TOKEN,
+});
 const revokeSchema = v.object({ ...instance, tokenHash: v.pipe(v.string(), v.hexadecimal()) });
 const connectRegisterSchema = v.object({
   ...instance,
@@ -188,6 +218,9 @@ const connectTokenSchema = v.object({
 });
 const connectAssertionSchema = v.object({
   instanceId: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
+});
+const connectLinkApproveSchema = v.object({
+  code: v.pipe(v.string(), v.minLength(4), v.maxLength(32)),
 });
 const connectRelayStatusSchema = v.object({
   updates: v.pipe(
@@ -260,9 +293,80 @@ const accountOfLink = async (c: Context<Env>) => {
   return token ? linkedAccountId(c.env.DB, await sha256Hex(token)) : null;
 };
 
+const LAST_AUTH_COOKIE = "aurral_last_auth";
+const LAST_AUTH_MAX_AGE = 60 * 60 * 24 * 365;
+
+const lastAuthMethods = (env: Bindings) => {
+  const methods = new Set<string>(signInProviders(env));
+  if (isEmailSignInConfigured(env)) methods.add("email");
+  return methods;
+};
+
+const lastAuthCookieOptions = (env: Bindings) => ({
+  path: "/",
+  httpOnly: true,
+  sameSite: "Lax" as const,
+  secure: env.HUB_ORIGIN.startsWith("https://"),
+  maxAge: LAST_AUTH_MAX_AGE,
+});
+
+const methodOfSession = (email: string) => {
+  if (!isSyntheticIdentityEmail(email)) return "email";
+  const match = /^([a-z0-9_]+)-.+@users\.aurral\.org$/i.exec(email.trim());
+  return match?.[1]?.toLowerCase() ?? null;
+};
+
+const setsSessionCookie = (headers: Headers) =>
+  headers.getSetCookie().some((cookie) => {
+    const [pair = ""] = cookie.split(";");
+    const eq = pair.indexOf("=");
+    if (eq < 0) return false;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    return (
+      (name === "better-auth.session_token" || name === "__Secure-better-auth.session_token") &&
+      value.length > 0
+    );
+  });
+
+const linkDetailsOf = async (c: Context<Env>) => {
+  const token = bearer(c);
+  return token ? linkedLinkDetails(c.env.DB, await sha256Hex(token)) : null;
+};
+
+const FRIEND_LIBRARY_ERRORS = {
+  no_account: 404,
+  self: 422,
+  not_friends: 403,
+  connect_limit_reached: 403,
+  not_found: 404,
+  not_accepted: 403,
+  signing_unconfigured: 503,
+} as const;
+
 const v1 = new Hono<Env>()
   .get("/health", (c) => c.json({ ok: true }))
-  .on(["GET", "POST"], "/auth/*", (c) => authFor(c.env).handler(c.req.raw))
+  .on(["GET", "POST"], "/auth/*", async (c) => {
+    const res = await authFor(c.env).handler(c.req.raw);
+    const match = /^\/v1\/auth\/(?:oauth2\/)?callback\/([a-z0-9_-]+)$/.exec(
+      new URL(c.req.url).pathname,
+    );
+    const provider = match?.[1];
+    if (provider && setsSessionCookie(res.headers) && signInProviders(c.env).includes(provider)) {
+      const headers = new Headers(res.headers);
+      const secure = c.env.HUB_ORIGIN.startsWith("https://") ? "; Secure" : "";
+      headers.append(
+        "set-cookie",
+        `${LAST_AUTH_COOKIE}=${provider}; Max-Age=${LAST_AUTH_MAX_AGE}; Path=/; HttpOnly; SameSite=Lax${secure}`,
+      );
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
+    return res;
+  })
   .post("/links", json(startSchema), async (c) => {
     const body = c.req.valid("json");
     if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
@@ -287,6 +391,35 @@ const v1 = new Hono<Env>()
     }
     await revokeLink(c.env.DB, body.instanceId, body.tokenHash.toLowerCase());
     return c.body(null, 204);
+  })
+  .post("/sign-in", json(signInStartSchema), async (c) => {
+    const body = c.req.valid("json");
+    if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
+      return c.json({ error: "wrong_secret" }, 403);
+    }
+    if (!isAllowedServerReturnTo(body.returnTo)) {
+      return c.json({ error: "invalid_return_to" }, 400);
+    }
+    if (!(await c.env.LINK_LIMITER.limit({ key: `sign-in-start:${body.instanceId}` })).success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const created = await createServerSignInRequest(c.env.DB, {
+      instanceId: body.instanceId,
+      returnTo: body.returnTo,
+    });
+    return c.json(created, 201);
+  })
+  .post("/sign-in/exchange", json(signInExchangeSchema), async (c) => {
+    const body = c.req.valid("json");
+    if (!(await authorizeInstance(c.env.DB, body.instanceId, body.secret))) {
+      return c.json({ error: "wrong_secret" }, 403);
+    }
+    const exchanged = await exchangeServerSignInCode(c.env.DB, {
+      instanceId: body.instanceId,
+      requestId: body.requestId,
+      code: body.code,
+    });
+    return exchanged ? c.json(exchanged, 200) : c.json({ error: "invalid_grant" }, 400);
   })
   .post("/publications", async (c) => {
     const linkId = await linkOf(c);
@@ -344,6 +477,58 @@ const v1 = new Hono<Env>()
     await removeFriend(c.env.DB, accountId, c.req.param("handle"));
     return c.body(null, 204);
   })
+  .get("/friend-libraries", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    return c.json(await listFriendLibraries(c.env.DB, link, connectConfig(c.env).connectDomain));
+  })
+  .put("/friend-libraries/:handle", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    const result = await offerFriendLibrary(c.env.DB, link, c.req.param("handle"));
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    return c.json(result.share);
+  })
+  .post("/friend-libraries/:grantId/accept", async (c) => {
+    const accountId = await accountOfLink(c);
+    if (!accountId) return linkRevoked(c);
+    const result = await acceptFriendLibrary(
+      c.env.DB,
+      accountId,
+      c.req.param("grantId"),
+      connectConfig(c.env).connectDomain,
+    );
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    return c.json(result.share);
+  })
+  .delete("/friend-libraries/:grantId", async (c) => {
+    const link = await linkDetailsOf(c);
+    if (!link) return linkRevoked(c);
+    await removeFriendLibrary(c.env.DB, link, c.req.param("grantId"));
+    return c.body(null, 204);
+  })
+  .post("/friend-libraries/:grantId/token", async (c) => {
+    const accountId = await accountOfLink(c);
+    if (!accountId) return linkRevoked(c);
+    const hubOrigin = (c.env.HUB_ORIGIN ?? new URL(c.req.url).origin).replace(/\/+$/, "");
+    const result = await mintFriendLibraryToken(
+      c.env.DB,
+      accountId,
+      c.req.param("grantId"),
+      c.env.CONNECT_SIGNING_KEY,
+      hubOrigin,
+      connectConfig(c.env).connectDomain,
+    );
+    if (!result.ok) {
+      return c.json({ error: result.error }, FRIEND_LIBRARY_ERRORS[result.error]);
+    }
+    const { ok: _, ...payload } = result;
+    return c.json(payload);
+  })
   .put("/listening/now-playing", json(nowPlayingSchema), async (c) => {
     const linkId = await linkOf(c);
     if (!linkId) return linkRevoked(c);
@@ -379,10 +564,10 @@ const v1 = new Hono<Env>()
     const { appOrigin } = connectConfig(c.env);
     const origin = c.req.header("origin") ?? "";
     c.header("vary", "Origin");
-    if (origin === appOrigin) {
+    if (origin === appOrigin || origin === DESKTOP_ORIGIN) {
       c.header("access-control-allow-origin", origin);
       if (c.req.method === "OPTIONS") {
-        c.header("access-control-allow-methods", "GET, POST, OPTIONS");
+        c.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
         c.header("access-control-allow-headers", "Content-Type, Authorization");
         c.header("access-control-max-age", "600");
         return c.body(null, 204);
@@ -415,15 +600,16 @@ const v1 = new Hono<Env>()
   })
   .post("/connect/assertions", json(connectAssertionSchema), async (c) => {
     const token = bearer(c);
-    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
-    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const client = token && (await resolveConnectClientSession(c.env.DB, token));
+    if (!client) return c.json({ error: "unauthorized" }, 401);
     const { connectDomain } = connectConfig(c.env);
     const issued = await issueConnectAssertion(c.env.DB, {
-      accountId,
+      accountId: client.accountId,
       instanceId: c.req.valid("json").instanceId,
       signingKey: c.env.CONNECT_SIGNING_KEY,
       hubOrigin: c.env.HUB_ORIGIN,
       connectDomain,
+      authTimeMs: client.createdAt,
     });
     if (!issued.ok) return c.json({ error: issued.error }, CONNECT_ERRORS[issued.error]);
     return c.json({
@@ -432,11 +618,24 @@ const v1 = new Hono<Env>()
       connectUrl: issued.connectUrl,
     });
   })
+  .post("/connect/links/approve", json(connectLinkApproveSchema), async (c) => {
+    const token = bearer(c);
+    const accountId = token && (await resolveConnectClientAccount(c.env.DB, token));
+    if (!accountId) return c.json({ error: "unauthorized" }, 401);
+    const code = normalizeCode(c.req.valid("json").code);
+    if (!code) return c.json({ error: "invalid_code" }, 400);
+    if (!(await c.env.LINK_LIMITER.limit({ key: `connect-link:${accountId}` })).success) {
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const approved = await approveLink(c.env.DB, code, accountId);
+    if (!approved) return c.json({ error: "link_not_found" }, 404);
+    return c.json({ ok: true });
+  })
   .get("/connect/account", async (c) => {
     const token = bearer(c);
     const link = token && (await linkedLinkDetails(c.env.DB, await sha256Hex(token)));
     if (!link) return linkRevoked(c);
-    return c.json(await getConnectAccountSummary(c.env.DB, link.account_id));
+    return c.json(await getConnectAccountSummary(c.env.DB, link.account_id, link.instance_id));
   })
   .post("/connect/servers", json(connectRegisterSchema), async (c) => {
     const token = bearer(c);
@@ -483,13 +682,20 @@ const v1 = new Hono<Env>()
   })
   .delete("/connect/servers/:instanceId", async (c) => {
     const token = bearer(c);
-    const link = token && (await linkedLinkDetails(c.env.DB, await sha256Hex(token)));
-    if (!link) return linkRevoked(c);
+    if (!token) return linkRevoked(c);
     const instanceId = c.req.param("instanceId");
-    if (link.instance_id !== instanceId) return c.json({ error: "wrong_instance" }, 403);
+    let ownerAccountId: string | null = null;
+    const link = await linkedLinkDetails(c.env.DB, await sha256Hex(token));
+    if (link) {
+      if (link.instance_id !== instanceId) return c.json({ error: "wrong_instance" }, 403);
+      ownerAccountId = link.account_id;
+    } else {
+      ownerAccountId = await resolveConnectClientAccount(c.env.DB, token);
+      if (!ownerAccountId) return c.json({ error: "unauthorized" }, 401);
+    }
     const disabled = await disableConnectServer(c.env.DB, {
       instanceId,
-      ownerAccountId: link.account_id,
+      ownerAccountId,
     });
     if (!disabled.ok) return c.json({ error: disabled.error }, CONNECT_ERRORS[disabled.error]);
     return c.body(null, 204);
@@ -571,11 +777,6 @@ async function sessionOf(c: Context<Env>) {
   return response;
 }
 
-const normalizeNext = (input: string | undefined | null) => {
-  if (!input || input.length > 1024 || /[\r\n\\]/.test(input)) return null;
-  return input.startsWith("/connect/authorize?") ? input : null;
-};
-
 const returnTo = (code: string | null, error?: string, next: string | null = null) => {
   if (next) {
     if (!error) return next;
@@ -619,6 +820,8 @@ async function signedIn(c: Context<Env>, code: string | null, next: string | nul
       id,
       label: PROVIDER_LABELS[id] ?? id,
     }));
+    const rawLastUsed = getCookie(c, LAST_AUTH_COOKIE);
+    const lastUsed = rawLastUsed && lastAuthMethods(c.env).has(rawLastUsed) ? rawLastUsed : null;
     return {
       page: c.html(
         signInPage(
@@ -627,9 +830,18 @@ async function signedIn(c: Context<Env>, code: string | null, next: string | nul
           code,
           next,
           isEmailSignInConfigured(c.env),
+          lastUsed,
         ),
       ),
     };
+  }
+  const activeMethod = methodOfSession(session.user.email);
+  if (
+    activeMethod &&
+    lastAuthMethods(c.env).has(activeMethod) &&
+    getCookie(c, LAST_AUTH_COOKIE) !== activeMethod
+  ) {
+    setCookie(c, LAST_AUTH_COOKIE, activeMethod, lastAuthCookieOptions(c.env));
   }
   const handle = await handleOf(c.env.DB, session.user.id);
   if (!handle) return { page: c.html(handlePage("", null, code, next)) };
@@ -700,6 +912,7 @@ const pages = new Hono<Env>()
       c.header("referrer-policy", "same-origin");
     }
     c.header("x-content-type-options", "nosniff");
+    c.header("x-robots-tag", "noindex, nofollow");
   })
   .use((c, next) => csrf({ origin: c.env.HUB_ORIGIN })(c, next))
   .get("/account/style.css", (c) =>
@@ -739,6 +952,7 @@ const pages = new Hono<Env>()
         emailPortalUrl: polar.portalUrl,
         checkoutSuccess: c.req.query("checkout") === "success",
         serverDisabled: c.req.query("server_disabled") === "1",
+        linked: c.req.query("linked") === "1",
         billingError: parseBillingError(c.req.query("billing_error")),
       }),
     );
@@ -874,6 +1088,7 @@ const pages = new Hono<Env>()
         returnHeaders: true,
       });
       forwardCookies(c, headers);
+      setCookie(c, LAST_AUTH_COOKIE, "email", lastAuthCookieOptions(c.env));
       if (hosted) return c.html(emailSignedInPage());
       return c.redirect(returnTo(code, undefined, next), 303);
     } catch {
@@ -938,6 +1153,10 @@ const pages = new Hono<Env>()
     });
     await deleteAccount(c.env.DB, session.user.id);
     forwardCookies(c, headers);
+    deleteCookie(c, LAST_AUTH_COOKIE, {
+      path: "/",
+      secure: c.env.HUB_ORIGIN.startsWith("https://"),
+    });
     return c.redirect("/account");
   })
   .get("/account/unlink/:id", async (c) => {
@@ -972,8 +1191,64 @@ const pages = new Hono<Env>()
       return c.html(linkCodePage("busy"), 429);
     }
     return (await approveLink(c.env.DB, code, user.accountId))
-      ? c.redirect("/account")
+      ? c.redirect("/account?linked=1")
       : c.html(linkCodePage("missing"), 404);
+  })
+  .get("/sign-in", async (c) => {
+    const requestId = (c.req.query("request") ?? "").trim();
+    const state = (c.req.query("state") ?? "").trim();
+    if (!v.is(TOKEN, requestId) || !STATE_PATTERN.test(state)) {
+      return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+    const pending = await getPendingServerSignIn(c.env.DB, requestId);
+    if (!pending) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const next = `/sign-in?${new URLSearchParams({ request: requestId, state })}`;
+    const user = await signedIn(c, null, next);
+    if ("page" in user) return user.page;
+    const targetHost = new URL(pending.return_to).host;
+    c.header("content-security-policy", pageCsp(formActionForRedirect(pending.return_to)));
+    return c.html(serverSignInPage(user.handle, targetHost, { requestId, state, next }));
+  })
+  .post("/sign-in", async (c) => {
+    const form = await c.req.formData();
+    const requestId = String(form.get("request") ?? "").trim();
+    const state = String(form.get("state") ?? "").trim();
+    if (!v.is(TOKEN, requestId) || !STATE_PATTERN.test(state)) {
+      return c.html(connectErrorPage("That sign-in request isn't valid. Try starting again."), 400);
+    }
+    const pending = await getPendingServerSignIn(c.env.DB, requestId);
+    if (!pending) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const next = `/sign-in?${new URLSearchParams({ request: requestId, state })}`;
+    const user = await signedIn(c, null, next);
+    if ("page" in user) return user.page;
+    if (!(await c.env.LINK_LIMITER.limit({ key: user.sessionId })).success) {
+      return c.html(connectErrorPage("Too many tries. Wait a minute and try again."), 429);
+    }
+    const approved = await approveServerSignIn(c.env.DB, {
+      requestId,
+      accountId: user.accountId,
+    });
+    if (!approved) {
+      return c.html(
+        connectErrorPage("That sign-in request expired or was already used. Try starting again."),
+        400,
+      );
+    }
+    const destination = new URL(pending.return_to);
+    destination.searchParams.set("code", approved.code);
+    destination.searchParams.set("state", state);
+    c.header("content-security-policy", pageCsp(formActionForRedirect(pending.return_to)));
+    return c.redirect(destination.toString(), 302);
   })
   .get("/connect/authorize", async (c) => {
     const { appOrigin } = connectConfig(c.env);

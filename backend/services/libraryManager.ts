@@ -22,6 +22,7 @@ import {
 import { readRawLibraryMetadata, type LibraryMetadata } from "./libraryMetadata.ts";
 import { albumIsMonitored } from "./albumOwnership.ts";
 import type { RequestUser } from "../middleware/requestUser.ts";
+import { isRecord } from "../../lib/isRecord.ts";
 import { selectCanonicalFile } from "./canonicalFileSelector.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import {
@@ -30,17 +31,22 @@ import {
   type JobCause,
 } from "./downloadJobs/downloadTracker.ts";
 import {
+  buildFallbackIdentityKey,
   buildIdentityKey,
   chooseLibraryAlbumEdition,
+  getLibraryMediaFile,
+  LIBRARY_TRACK_LIST_RULE,
   linkLibraryAlbumTrack,
   markLibraryMediaFilesUnavailable,
   removeLibraryAlbumTracksWithoutAvailableMedia,
   removeLibraryArtistIfEmpty,
   removeLibraryTrackIfNoAvailableMedia,
+  reparentLibraryAlbum,
   upsertLibraryAlbum,
   upsertLibraryArtist,
   upsertLibraryTrack,
 } from "./libraryMediaStore.ts";
+import { albumTagCredits } from "./libraryTrackLookup.ts";
 import {
   clearLibraryManagement,
   getLibraryManagementEntry,
@@ -49,6 +55,7 @@ import {
 } from "./libraryManagementStore.ts";
 import { cancelDownloadWorkForJobs } from "./downloadJobs/downloadCancellationService.ts";
 import { restoreDownloadJobCancellations } from "./downloadJobs/downloadCancellation.ts";
+import { retagLibraryAlbum } from "./libraryFiles/editionRetag.ts";
 import { removeEmptiedFolder, removeSidecars } from "./libraryFiles/fileTransfer.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
 import { libraryFolderOwner, readOnlyFolderPaths } from "./libraryFolders.ts";
@@ -126,7 +133,7 @@ type AlbumMetadata = LibraryMetadata & {
   edition?: string | null;
   requestedRelease?: string | null;
   trackListComplete?: boolean;
-  trackList?: { release?: string | null } | null;
+  trackList?: { release?: string | null; rule?: number | null } | null;
   secondaryTypes?: string[];
   genres?: string[];
   images?: unknown[] | null;
@@ -394,7 +401,10 @@ function mapLibraryAlbum(
     statistics: {
       trackCount,
       trackFileCount: availableFiles.length,
-      sizeOnDisk: availableFiles.reduce((total, file) => total + Number(file.size || 0), 0),
+      sizeOnDisk: availableFiles.reduce(
+        (total, file) => total + (file.source === "friend" ? 0 : Number(file.size || 0)),
+        0,
+      ),
       percentOfTracks: trackCount > 0 ? Math.round((availableFiles.length / trackCount) * 100) : 0,
     },
   };
@@ -497,9 +507,15 @@ const trackAlbumOwnerNames = (library: LibraryCollection, track: LibraryTrackRec
     .map((album) => library.artists.find((artist) => artist.id === album.artistId)?.name)
     .filter((name): name is string => Boolean(name));
 
+const isLibraryFile = (filePath: string) =>
+  ["aurral", "readonly"].some((source) => getLibraryMediaFile({ source, path: filePath }));
+
+// A done job describes one file, so a name or ID match never takes a job whose
+// file the Library still has somewhere else.
 async function removeLibraryDownloadJobs(
   library: LibraryCollection,
   tracks: LibraryTrackRecord[],
+  filePaths: string[],
   { albumMbids = [] }: { albumMbids?: (string | null)[] } = {},
 ) {
   const normalize = (value: unknown) =>
@@ -515,10 +531,14 @@ async function removeLibraryDownloadJobs(
   }));
   const albumKeys = new Set([albumMbids].flat().map(normalize).filter(Boolean));
   const albumKey = albumKeys.size > 0;
-  const jobs = downloadTracker.getAll();
-  const removedJobIds = new Set<string | null | undefined>();
-  for (const job of jobs) {
-    if (job.playlistType !== "library") continue;
+  const removedFiles = new Set(filePaths.map((filePath) => path.resolve(filePath)));
+  const removedJobIds: string[] = [];
+  for (const job of downloadTracker.getPlaylistSummaries("library")) {
+    const filePath = job.status === "done" ? path.resolve(job.finalPath) : null;
+    if (filePath && removedFiles.has(filePath)) {
+      removedJobIds.push(job.id);
+      continue;
+    }
     const jobTrackMbid = normalize(job.trackMbid);
     const belongsElsewhere =
       albumKey && normalize(job.albumMbid) && !albumKeys.has(normalize(job.albumMbid));
@@ -531,17 +551,15 @@ async function removeLibraryDownloadJobs(
             normalize(job.trackName) === track.title,
       );
     const matchesAlbum = albumKey && albumKeys.has(normalize(job.albumMbid));
-    if (matchesTrack || matchesAlbum) {
-      removedJobIds.add(job.id);
+    if ((matchesTrack || matchesAlbum) && !(filePath && isLibraryFile(filePath))) {
+      removedJobIds.push(job.id);
     }
   }
   return dropDownloadJobs(removedJobIds);
 }
 
-async function dropDownloadJobs(jobIds: Set<string | null | undefined>) {
-  const jobsToRemove = downloadTracker
-    .getAll()
-    .filter((job) => jobIds.has(job.id) || jobIds.has(job.upgradeForJobId));
+async function dropDownloadJobs(jobIds: string[]) {
+  const jobsToRemove = downloadTracker.getWithUpgrades(jobIds);
   if (jobsToRemove.length === 0) return [];
   await cancelDownloadWorkForJobs(jobsToRemove);
   const committedPaths = new Set<string>();
@@ -594,17 +612,7 @@ async function deleteAurralLibraryFiles(paths: string[]) {
       .filter((filePath) => deletablePaths.has(filePath)),
   );
   await dropDownloadJobs(
-    new Set(
-      downloadTracker
-        .getAll()
-        .filter(
-          (job) =>
-            job.status === "done" &&
-            typeof job.finalPath === "string" &&
-            removedPaths.has(path.resolve(job.finalPath)),
-        )
-        .map((job) => job.id),
-    ),
+    downloadTracker.getDoneByFinalPaths([...removedPaths]).map((job) => job.id),
   );
   const emptiedFolders = new Set<string>();
   for (const filePath of reconciledPaths) {
@@ -725,6 +733,7 @@ export class LibraryManager {
       mbid: normalizedMbid,
       name,
       sortName: metadata?.sortName || name,
+      overwriteName: Boolean(metadata?.name),
       metadata: {
         ...(metadata || {}),
         id: normalizedMbid,
@@ -1532,10 +1541,8 @@ export class LibraryManager {
         const exclusions = indexArtistExclusions(mbid);
         const eligible = selectMonitoredReleases(
           news.map((release) => ({
+            ...release,
             id: release.releaseGroupMbid,
-            type: release.type,
-            secondaryTypes: release.secondaryTypes,
-            releaseStatuses: [],
             firstReleaseDate: release.releaseDate,
           })),
           effective.rules,
@@ -1871,13 +1878,23 @@ export class LibraryManager {
     if (!release || !listsEveryTrack(release)) {
       return { error: "The album has no such edition", statusCode: 422 };
     }
-    this._listAlbumRelease(
-      album,
-      group,
-      release,
-      this._albumEdition(library?.artists.find((entry) => entry.id === album.artistId) || null),
-    );
-    return { success: true, releaseMbid: release.id };
+    return serializeMonitoringUpdate(_albumMonitoringUpdates, album.id, async () => {
+      const current = libraryForAlbum(album.id);
+      const currentAlbum = current.albums.find((entry) => entry.id === album.id);
+      if (!currentAlbum?.releaseGroupMbid) {
+        return { error: "Album was not found in the library", statusCode: 404 };
+      }
+      this._listAlbumRelease(
+        currentAlbum,
+        group,
+        release,
+        this._albumEdition(
+          current.artists.find((entry) => entry.id === currentAlbum.artistId) || null,
+        ),
+      );
+      const retag = await retagLibraryAlbum(currentAlbum.id, group, release);
+      return { success: true, releaseMbid: release.id, retag };
+    });
   }
 
   _listAlbumRelease(
@@ -1970,9 +1987,12 @@ export class LibraryManager {
     deleteFiles: boolean,
   ) {
     const tracks = library.tracks.filter((track) => album.trackIds.includes(track.id));
+    const filePaths = tracks.flatMap((track) =>
+      track.files.filter((file) => file.source === "aurral" && file.path).map((file) => file.path),
+    );
     let committedPaths;
     try {
-      committedPaths = await removeLibraryDownloadJobs(library, tracks, {
+      committedPaths = await removeLibraryDownloadJobs(library, tracks, filePaths, {
         albumMbids: albumJobKeys(album),
       });
     } catch (error) {
@@ -1987,16 +2007,7 @@ export class LibraryManager {
         code: "download_cancellation_failed",
       };
     }
-    const paths = [
-      ...new Set([
-        ...tracks.flatMap((track) =>
-          track.files
-            .filter((file) => file.source === "aurral" && file.path)
-            .map((file) => file.path),
-        ),
-        ...committedPaths,
-      ]),
-    ];
+    const paths = [...new Set([...filePaths, ...committedPaths])];
     if (deleteFiles) {
       const error = await deleteAurralLibraryFiles(paths);
       if (error) {
@@ -2024,6 +2035,48 @@ export class LibraryManager {
     });
     const library = libraryForArtist(artist.id);
     for (const album of library.albums) {
+      const otherCreditedMbids = (album.creditedArtistMbids ?? []).filter(
+        (mbid) => mbid && mbid !== artist.mbid,
+      );
+      if (otherCreditedMbids.length > 0) {
+        const existingTarget = otherCreditedMbids
+          .map((mbid) =>
+            db
+              .prepare<[string], Pick<LibraryArtistsRow, "id">>(
+                "SELECT id FROM library_artists WHERE mbid = ?",
+              )
+              .get(mbid),
+          )
+          .find((row): row is Pick<LibraryArtistsRow, "id"> => Boolean(row));
+        let targetArtistId = existingTarget?.id ?? null;
+        if (targetArtistId === null) {
+          const tagCredits = albumTagCredits(album);
+          const orderedMbids = tagCredits.mbids.filter((mbid) => mbid !== artist.mbid);
+          const nextMbid = orderedMbids[0] ?? otherCreditedMbids[0]!;
+          const tagIndex = tagCredits.mbids.indexOf(nextMbid);
+          let nextName = tagIndex >= 0 ? (tagCredits.names[tagIndex] ?? null) : null;
+          if (!nextName) {
+            const lookedUp = await metadataLookups
+              .add(() => getMetadataArtistByMbid(nextMbid))
+              .catch(() => null);
+            nextName = lookedUp?.name?.trim() || null;
+          }
+          const fallbackName = album.albumArtist || artist.name;
+          targetArtistId = nextName
+            ? upsertLibraryArtist({
+                identityKey: buildIdentityKey("mbid", nextMbid),
+                mbid: nextMbid,
+                name: nextName,
+              }).id
+            : upsertLibraryArtist({
+                identityKey: buildFallbackIdentityKey("artist", fallbackName),
+                mbid: null,
+                name: fallbackName,
+              }).id;
+        }
+        reparentLibraryAlbum(album.id, targetArtistId);
+        continue;
+      }
       const result = await this._removeAlbumContents(album, library, deleteFiles);
       if (result.error) {
         return {
@@ -2240,6 +2293,71 @@ export class LibraryManager {
       (userRequest ? "monitored" : getLibraryManagementEntry("album", existing?.id)?.monitorMode) ||
       null;
     const saveAlbum = () => {
+      const existingTrackMetaStmt = db.prepare<[string | null], { metadata_json: string | null }>(
+        "SELECT metadata_json FROM library_tracks WHERE identity_key = ?",
+      );
+      const preparedTracks = tracks.map((track) => {
+        const identityKey = buildIdentityKey("recording", track.trackMbid);
+        const existingMetadataJson = existingTrackMetaStmt.get(identityKey)?.metadata_json ?? null;
+        let storedDurationMs: number | null = null;
+        let storedCredits: string[] = [];
+        if (existingMetadataJson) {
+          try {
+            const parsed: unknown = JSON.parse(existingMetadataJson);
+            if (isRecord(parsed)) {
+              const ms = Number(parsed.durationMs);
+              if (Number.isFinite(ms) && ms > 0) storedDurationMs = ms;
+              if (Array.isArray(parsed.credits)) {
+                storedCredits = parsed.credits
+                  .map((credit) =>
+                    String(
+                      typeof credit === "string"
+                        ? credit
+                        : (isRecord(credit) ? credit.name : "") || "",
+                    ).trim(),
+                  )
+                  .filter((name) => Boolean(name) && !isVariousArtistsCredit(name));
+              }
+            }
+          } catch {}
+        }
+        const incomingCredits = (track.credits ?? [])
+          .map((credit) => String(credit?.name || "").trim())
+          .filter((name) => Boolean(name) && !isVariousArtistsCredit(name));
+        const durationMs =
+          track.durationMs != null && Number(track.durationMs) > 0
+            ? Number(track.durationMs)
+            : storedDurationMs;
+        const credits = incomingCredits.length > 0 ? incomingCredits : storedCredits;
+        return { track, identityKey, durationMs, credits };
+      });
+      const liveAlbumMetadata = db
+        .prepare<[string | null], { metadata_json: string | null }>(
+          "SELECT metadata_json FROM library_albums WHERE identity_key = ?",
+        )
+        .get(buildIdentityKey("release-group", normalizedAlbumMbid))?.metadata_json;
+      const existingTrackList = (() => {
+        if (liveAlbumMetadata) {
+          try {
+            const parsed: unknown = JSON.parse(liveAlbumMetadata);
+            if (isRecord(parsed) && isRecord(parsed.trackList)) {
+              return {
+                release:
+                  typeof parsed.trackList.release === "string" ? parsed.trackList.release : null,
+                rule: typeof parsed.trackList.rule === "number" ? parsed.trackList.rule : null,
+              };
+            }
+          } catch {}
+        }
+        return existingAlbum?.metadata?.trackList;
+      })();
+      const isLegacyAlbum =
+        Boolean(existingTrackList?.release) &&
+        (existingTrackList?.rule ?? 0) < LIBRARY_TRACK_LIST_RULE;
+      const trackListRule =
+        isLegacyAlbum && preparedTracks.some((entry) => entry.durationMs == null)
+          ? (existingTrackList?.rule ?? 2)
+          : LIBRARY_TRACK_LIST_RULE;
       const albumRecord = upsertLibraryAlbum({
         identityKey: buildIdentityKey("release-group", normalizedAlbumMbid),
         releaseGroupMbid: normalizedAlbumMbid,
@@ -2258,6 +2376,7 @@ export class LibraryManager {
           requestedRelease: selectedRelease?.id || null,
           trackList: {
             release: selectedRelease?.id || null,
+            rule: trackListRule,
             recordings: tracks.map((track) => track.trackMbid),
           },
           albumType: metadata?.type || "Album",
@@ -2268,19 +2387,24 @@ export class LibraryManager {
         },
       });
 
-      for (const track of tracks) {
+      for (const { track, identityKey, durationMs, credits } of preparedTracks) {
         const aliases = compilation ? trackArtist(track)?.aliases : undefined;
+        const creditedIds = track.credits?.length
+          ? track.credits.map((credit) => credit.mbid)
+          : [track.artistId || (compilation ? null : artist.mbid)];
         const trackRecord = upsertLibraryTrack({
-          identityKey: buildIdentityKey("recording", track.trackMbid),
+          identityKey,
           mbid: track.trackMbid,
           title: track.title,
           artistName: trackArtistName(track) || artist.name || providerArtist?.name || null,
+          artistMbids: creditedIds,
           metadata: {
             id: track.trackMbid,
             foreignRecordingId: track.trackMbid,
             foreignTrackId: track.id || track.trackMbid,
             librarySource: "aurral",
-            durationMs: track.durationMs,
+            ...(durationMs != null && { durationMs }),
+            ...(credits.length > 0 && { credits }),
             mediumNumber: track.mediumNumber,
             trackNumber: track.trackPosition || track.trackNumber || 0,
             ...(aliases?.length && { artistAliases: aliases }),
@@ -2317,7 +2441,7 @@ export class LibraryManager {
             return saveAlbum();
           })
           .immediate()
-      : saveAlbum();
+      : db.transaction(saveAlbum).immediate();
     if (!albumRecord) return { status: "skipped" };
     return this._finishAlbum(albumRecord.id, options);
   }
@@ -2455,11 +2579,13 @@ export class LibraryManager {
       const track = library.tracks.find((entry) => String(entry.id) === String(id));
       if (!track) return { success: false, code: "not_found", error: "Track not found" };
 
-      const aurralFiles = track.files.filter((file) => file.source === "aurral" && file.path);
-      if (aurralFiles.length > 0) {
+      const filePaths = track.files
+        .filter((file) => file.source === "aurral" && file.path)
+        .map((file) => file.path);
+      if (filePaths.length > 0) {
         let committedPaths;
         try {
-          committedPaths = await removeLibraryDownloadJobs(library, [track]);
+          committedPaths = await removeLibraryDownloadJobs(library, [track], filePaths);
         } catch (error) {
           const failure = asAppError(error);
           logger.error(
@@ -2472,7 +2598,7 @@ export class LibraryManager {
             error: failure?.message,
           };
         }
-        const paths = [...new Set([...aurralFiles.map((file) => file.path), ...committedPaths])];
+        const paths = [...new Set([...filePaths, ...committedPaths])];
         try {
           const error = await deleteAurralLibraryFiles(paths);
           if (error) {

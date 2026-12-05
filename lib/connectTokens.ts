@@ -5,8 +5,10 @@ export const CONNECT_SLUG_HOLD_MS = 90 * 24 * 60 * 60 * 1000;
 export const CONNECT_TRIAL_MS = 14 * 24 * 60 * 60 * 1000;
 export const CONNECT_TICKET_TTL_MS = 15 * 60 * 1000;
 export const CONNECT_ASSERTION_TTL_MS = 60 * 1000;
+export const FRIEND_LIBRARY_TOKEN_TTL_MS = 10 * 60 * 1000;
 export const CONNECT_MAX_SERVERS_DEFAULT = 3;
 export const CONNECT_MAX_USERS_PER_SERVER = 10;
+export const CONNECT_MAX_FRIEND_SHARES = 5;
 
 const CLOCK_SKEW_SECONDS = 30;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -44,6 +46,17 @@ export interface AuthAssertionPayload {
   sub: string;
   handle: string;
   jti: string;
+  iat: number;
+  exp: number;
+  auth_time?: number;
+}
+
+export interface FriendLibraryTokenPayload {
+  typ: "aurral-friend-library";
+  iss: string;
+  aud: string;
+  sub: string;
+  grantId: string;
   iat: number;
   exp: number;
 }
@@ -140,7 +153,11 @@ export function parseAuthAssertion(value: unknown): AuthAssertionPayload | null 
     value.jti.length < 8 ||
     value.jti.length > 128 ||
     !isFiniteNumber(value.iat) ||
-    !isFiniteNumber(value.exp)
+    !isFiniteNumber(value.exp) ||
+    (value.auth_time !== undefined &&
+      (!isFiniteNumber(value.auth_time) ||
+        !Number.isInteger(value.auth_time) ||
+        value.auth_time <= 0))
   ) {
     return null;
   }
@@ -151,6 +168,31 @@ export function parseAuthAssertion(value: unknown): AuthAssertionPayload | null 
     sub: value.sub,
     handle: value.handle,
     jti: value.jti,
+    iat: value.iat,
+    exp: value.exp,
+    ...(value.auth_time !== undefined && { auth_time: value.auth_time }),
+  };
+}
+
+export function parseFriendLibraryToken(value: unknown): FriendLibraryTokenPayload | null {
+  if (!isRecord(value)) return null;
+  if (
+    value.typ !== "aurral-friend-library" ||
+    !isNonEmptyString(value.iss) ||
+    !isNonEmptyString(value.aud, 64) ||
+    !isNonEmptyString(value.sub, 128) ||
+    !isNonEmptyString(value.grantId, 128) ||
+    !isFiniteNumber(value.iat) ||
+    !isFiniteNumber(value.exp)
+  ) {
+    return null;
+  }
+  return {
+    typ: "aurral-friend-library",
+    iss: value.iss,
+    aud: value.aud,
+    sub: value.sub,
+    grantId: value.grantId,
     iat: value.iat,
     exp: value.exp,
   };
@@ -174,6 +216,7 @@ export function toBase64Url(bytes: Uint8Array): string {
 }
 
 export function fromBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
+  if (value === "") return new Uint8Array(0);
   if (!BASE64URL_PATTERN.test(value)) return null;
   const padded =
     value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (value.length % 4)) % 4);
@@ -242,13 +285,12 @@ export async function signConnectToken<T extends object>(
   const key =
     typeof privateJwkRaw === "string"
       ? await parseEd25519PrivateJwk(privateJwkRaw)
-      : {
-          privateJwk: {
-            ...privateJwkRaw,
-            kid: privateJwkRaw.kid ?? (await computeKid(privateJwkRaw.x)),
-          },
-        };
+      : (() => {
+          const parsed = parseConnectPrivateJwk(privateJwkRaw);
+          return parsed ? { privateJwk: parsed } : null;
+        })();
   if (!key) throw new Error("Invalid Connect Ed25519 signing key");
+  const kid = key.privateJwk.kid ?? (await computeKid(key.privateJwk.x));
   const cryptoKey = await crypto.subtle.importKey(
     "jwk",
     {
@@ -261,9 +303,7 @@ export async function signConnectToken<T extends object>(
     false,
     ["sign"],
   );
-  const headerPart = toBase64Url(
-    encoder.encode(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: key.privateJwk.kid })),
-  );
+  const headerPart = toBase64Url(encoder.encode(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid })));
   const payloadPart = toBase64Url(encoder.encode(JSON.stringify(payload)));
   const signingInput = encoder.encode(`${headerPart}.${payloadPart}`);
   const signature = await crypto.subtle.sign("Ed25519", cryptoKey, signingInput);
@@ -327,6 +367,7 @@ export async function verifyConnectToken<
   if (!payload) return null;
 
   const nowSeconds = Math.floor((options.nowMs ?? Date.now()) / 1000);
+  if (payload.exp <= payload.iat) return null;
   if (payload.exp <= nowSeconds - CLOCK_SKEW_SECONDS) return null;
   if (payload.iat > nowSeconds + CLOCK_SKEW_SECONDS) return null;
   if (options.expectedIss && payload.iss !== options.expectedIss) return null;
@@ -349,6 +390,7 @@ export function normalizeLanHints(hints: readonly string[]): string[] {
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     if (url.username || url.password || url.search || url.hash) continue;
     if (url.pathname && url.pathname !== "/") continue;
+    if (url.origin.length > 128) continue;
     if (seen.has(url.origin)) continue;
     seen.add(url.origin);
     normalized.push(url.origin);

@@ -6,6 +6,11 @@ import { flowPlaylistConfig } from "./flowPlaylistConfig.ts";
 import { downloadTracker } from "../downloadJobs/downloadTracker.ts";
 import { writePlaylistArtworkWebpFromBuffer } from "../playlistArtwork.ts";
 import {
+  playlistCoverColorFor,
+  playlistLayoutForMixId,
+  type PlaylistCoverLayout,
+} from "../playlistCoverTemplates.ts";
+import {
   playlistArtistSignature,
   readPlaylistImageBuffer,
   renderPickedPlaylistCover,
@@ -143,7 +148,11 @@ export class PlaylistManager {
       await this._ensureFlowArtwork(id, names.get(id) ?? entity.name, flow ? "Flow" : "Playlist");
       const tracks = await collectPlaylistFileTracks(id);
       const filePath = path.join(this.libraryRoot, fileName);
-      if (await writePlaylistFile(filePath, buildPlaylistFile(tracks), { force: rewrite })) {
+      const content = buildPlaylistFile(tracks, {
+        directory: this.libraryRoot,
+        relativeRoot: this.downloadRoot,
+      });
+      if (await writePlaylistFile(filePath, content, { force: rewrite })) {
         changed.push(id);
         uploads.push({ title: playlistTitle(fileName), path: filePath, empty: !tracks.length });
         if (!rewrite)
@@ -212,7 +221,7 @@ export class PlaylistManager {
       if (state.mode === "artist" || state.mode === "simple") {
         const title = this.getArtworkContextForPlaylistId(playlistId)?.title;
         const moved = oldPath !== newPath;
-        if (!title || !state.template) return;
+        if (!title) return;
         if (
           moved &&
           (await fs.access(newPath).then(
@@ -226,7 +235,8 @@ export class PlaylistManager {
             outputPath: newPath,
             title,
             artists: this._artworkArtists(playlistId),
-            pick: { style: state.mode, artistKey: state.artistKey, template: state.template },
+            layout: this._artworkLayout(playlistId),
+            pick: this._artworkPick(playlistId, state.mode, state),
             keepPhoto: true,
           });
           if (moved) await fs.unlink(oldPath).catch(() => {});
@@ -296,6 +306,7 @@ export class PlaylistManager {
           outputPath: path.join(this.libraryRoot, `${baseName}.webp`),
           title: context?.title || playlistName,
           artists,
+          layout: this._artworkLayout(playlistId),
           previous: state,
           style: state?.mode === "simple" ? "simple" : "artist",
         });
@@ -446,7 +457,7 @@ export class PlaylistManager {
       mode: "original",
       sourceUrl,
       artistKey: null,
-      template: null,
+      color: null,
       fallbackSignature: null,
     });
     return outputPath;
@@ -469,7 +480,7 @@ export class PlaylistManager {
         mode: "upload",
         sourceUrl: null,
         artistKey: null,
-        template: null,
+        color: null,
         fallbackSignature: null,
       });
       return outputPath;
@@ -496,7 +507,7 @@ export class PlaylistManager {
         mode: "removed",
         sourceUrl: null,
         artistKey: null,
-        template: null,
+        color: null,
         fallbackSignature: null,
       });
       return removed;
@@ -506,9 +517,19 @@ export class PlaylistManager {
   getArtworkPick(playlistId: string): PlaylistCoverPick | null {
     const state = getPlaylistArtworkState(playlistId);
     if (state?.mode !== "artist" && state?.mode !== "simple") return null;
-    return state.template
-      ? { style: state.mode, artistKey: state.artistKey, template: state.template }
-      : null;
+    return this._artworkPick(playlistId, state.mode, state);
+  }
+
+  _artworkPick(
+    playlistId: string,
+    style: PlaylistArtworkStyle,
+    state: Pick<PlaylistArtworkState, "artistKey" | "color">,
+  ): PlaylistCoverPick {
+    return {
+      style,
+      artistKey: state.artistKey,
+      color: state.color ?? playlistCoverColorFor(playlistId),
+    };
   }
 
   async shuffleArtwork(
@@ -525,9 +546,21 @@ export class PlaylistManager {
     return pick;
   }
 
+  _artworkLayout(playlistId: string): PlaylistCoverLayout {
+    const source = flowPlaylistConfig.getStaticPlaylist(playlistId)?.importSource;
+    return source?.provider === "aurral-mix" && source.externalId
+      ? playlistLayoutForMixId(source.externalId)
+      : "cover";
+  }
+
   async previewArtwork(playlistId: string, title: string, pick: PlaylistCoverPick) {
     if (!this.getArtworkContextForPlaylistId(playlistId)) throw new Error("Playlist not found");
-    return renderPickedPlaylistCover({ title, artists: this._artworkArtists(playlistId), pick });
+    return renderPickedPlaylistCover({
+      title,
+      artists: this._artworkArtists(playlistId),
+      pick,
+      layout: this._artworkLayout(playlistId),
+    });
   }
 
   async generateArtwork(
@@ -546,6 +579,7 @@ export class PlaylistManager {
         title: context.title,
         artists: this._artworkArtists(playlistId),
         style,
+        layout: this._artworkLayout(playlistId),
         pick,
         previous: getPlaylistArtworkState(playlistId),
       });

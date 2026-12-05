@@ -10,9 +10,11 @@ import {
   flowPlaylistConfig,
   normalizeImportSource,
 } from "../../../services/playlists/flowPlaylistConfig.ts";
+import { pinnedLibraryPath } from "../../../services/playlists/libraryTrackPin.ts";
 import {
   dedupePlaylistTracks,
   normalizePlaylistTrack,
+  type PlaylistTrack,
 } from "../../../services/playlists/playlistTracks.ts";
 import { playlistOperationQueue } from "../../../services/playlists/playlistOperationQueue.ts";
 import { reorderStaticPlaylistTracks } from "../../../services/playlists/playlistOperations.ts";
@@ -29,6 +31,7 @@ import {
   requirePlaylistAccess,
 } from "./utils.ts";
 import { asAppError } from "../../../../lib/errors.ts";
+import { hasPermission } from "../../../services/auth.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { errorStatus } from "../../shared/errorStatus.ts";
 import type { Context } from "hono";
@@ -69,6 +72,8 @@ const playlistTrack = v.object({
   libraryJobId: text,
   membershipId: text,
   path: text,
+  libraryTrackId: text,
+  libraryAlbumId: text,
 });
 const playlistTracks = v.nullish(v.array(playlistTrack));
 
@@ -108,17 +113,24 @@ const playlistUpdate = v.object({
   ),
 });
 
+type QueuedTrack = Partial<PlaylistTrack> & { path?: string };
+
+const tracksToQueue = (tracks: v.InferOutput<typeof playlistTracks>) =>
+  (tracks ?? []).flatMap((track): QueuedTrack[] => {
+    const normalized = normalizePlaylistTrack(track);
+    const pinned = pinnedLibraryPath(track);
+    if (pinned) return [{ ...normalized, path: pinned }];
+    if (!normalized) return [];
+    return typeof track.path === "string" ? [{ ...normalized, path: track.path }] : [normalized];
+  });
+
 async function createStaticPlaylist<E extends AppEnv>(
   c: Context<E>,
   user: RequestUser,
   { name, sourceName, sourceFlowId, tracks, downloadMissing }: v.InferOutput<typeof playlistInput>,
 ) {
   const safeName = String(name || "").trim();
-  const normalizedTracks = (tracks ?? []).flatMap((track) => {
-    const normalized = normalizePlaylistTrack(track);
-    if (!normalized) return [];
-    return typeof track.path === "string" ? [{ ...normalized, path: track.path }] : [normalized];
-  });
+  const normalizedTracks = tracksToQueue(tracks);
 
   if (!safeName) {
     return c.json({ error: "name is required" }, 400);
@@ -300,7 +312,7 @@ const staticPlaylistRoutes = new Hono<AppEnv>()
           return c.json({ error: "Playlist not found" }, 404);
         }
         const { tracks } = c.req.valid("json");
-        const normalizedTracks = Array.isArray(tracks) ? dedupePlaylistTracks(tracks) : [];
+        const normalizedTracks = tracksToQueue(tracks);
         if (tracks?.length && normalizedTracks.length === 0) {
           return c.json(
             { error: "tracks are invalid", message: "Add at least one valid track" },
@@ -475,7 +487,9 @@ const staticPlaylistRoutes = new Hono<AppEnv>()
       if (!playlist) {
         return c.json({ error: "Playlist not found" }, 404);
       }
-      if (!playlist.tracks.some((track) => track.canonicalJobId === jobId)) {
+      if (
+        !playlist.tracks.some((track) => (track.canonicalJobId || track.membershipId) === jobId)
+      ) {
         return c.json({ error: "Track not found" }, 404);
       }
       const result = await playlistOperationQueue.enqueuePayload({
@@ -518,28 +532,45 @@ const staticPlaylistRoutes = new Hono<AppEnv>()
       );
     }
   })
-  .delete("/:playlistId", requirePlaylistAccess, async (c) => {
-    try {
-      const playlistId = c.req.param("playlistId");
-      const { playlist, canManage } = getManagedStaticPlaylist(c.var.user, playlistId);
-      if (!playlist) return c.json({ error: "Playlist not found" }, 404);
-      if (!canManage) return ownerOnly(c);
-      const deleted = await playlistOperationQueue.enqueuePayload({
-        kind: "static-playlist-delete",
-        label: `static-playlist:${playlistId}:delete`,
-        playlistId,
-      });
-      return c.json(
-        { success: true, playlistId, queued: true, operationId: deleted.operationId },
-        200,
-      );
-    } catch (error) {
-      return c.json(
-        { error: "Failed to delete playlist", message: asAppError(error)?.message },
-        500,
-      );
-    }
-  })
+  .delete(
+    "/:playlistId",
+    requirePlaylistAccess,
+    validate("query", v.object({ deleteTracks: v.optional(v.string()) })),
+    async (c) => {
+      try {
+        const playlistId = c.req.param("playlistId");
+        const { playlist, canManage } = getManagedStaticPlaylist(c.var.user, playlistId);
+        if (!playlist) return c.json({ error: "Playlist not found" }, 404);
+        if (!canManage) return ownerOnly(c);
+        const deleteTracks = c.req.valid("query").deleteTracks === "true";
+        if (
+          deleteTracks &&
+          !hasPermission(c.var.user, "deleteTrack") &&
+          !hasPermission(c.var.user, "deleteAlbum")
+        ) {
+          return c.json(
+            { error: "Forbidden", message: "Permission required: deleteTrack or deleteAlbum" },
+            403,
+          );
+        }
+        const deleted = await playlistOperationQueue.enqueuePayload({
+          kind: "static-playlist-delete",
+          label: `static-playlist:${playlistId}:delete`,
+          playlistId,
+          dropFiles: deleteTracks,
+        });
+        return c.json(
+          { success: true, playlistId, queued: true, operationId: deleted.operationId },
+          200,
+        );
+      } catch (error) {
+        return c.json(
+          { error: "Failed to delete playlist", message: asAppError(error)?.message },
+          500,
+        );
+      }
+    },
+  )
   .post("/:playlistId/sync", requirePlaylistAccess, async (c) => {
     try {
       const { playlist, canManage } = getManagedStaticPlaylist(

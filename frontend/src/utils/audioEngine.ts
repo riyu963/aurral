@@ -105,6 +105,12 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   let snapshot: AudioSnapshot = IDLE_SNAPSHOT;
   let playAttempt = 0;
   const listeners = new Set<() => void>();
+  const seekListeners = new Set<() => void>();
+  const loudnessCache = new Map<string, number>();
+
+  const emitSeek = () => {
+    for (const listener of seekListeners) listener();
+  };
 
   const readSnapshot = (): AudioSnapshot => {
     if (!current) return IDLE_SNAPSHOT;
@@ -130,10 +136,19 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     node.volume = current ? volumeFor(current) : volume;
   };
 
+  const rememberLoudness = (src: string, loudness: Loudness) => {
+    void loudness.lufs.then((lufs) => {
+      if (lufs !== null) loudnessCache.set(src, lufs);
+      if (current?.loudness === loudness) current.loudness = null;
+      if (preloaded?.loudness === loudness) preloaded.loudness = null;
+    });
+  };
+
   const requestLoudness = (entry: { src: string; loudness: Loudness | null }) => {
-    if (leveling && !entry.loudness && isOwnStream(entry.src)) {
-      entry.loudness = fetchLoudness(entry.src);
-    }
+    if (!leveling || entry.loudness || !isOwnStream(entry.src)) return;
+    if (loudnessCache.has(entry.src)) return;
+    entry.loudness = fetchLoudness(entry.src);
+    rememberLoudness(entry.src, entry.loudness);
   };
 
   const levelWhenKnown = (entry: AudioEntry) => {
@@ -234,6 +249,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   for (const event of ["waiting", "seeked", "durationchange"]) {
     node.addEventListener(event, emit);
   }
+  node.addEventListener("seeked", emitSeek);
 
   const discardPreload = () => {
     if (!preloaded) return;
@@ -245,6 +261,12 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    subscribeSeek(listener: () => void) {
+      seekListeners.add(listener);
+      return () => {
+        seekListeners.delete(listener);
+      };
     },
     getSnapshot() {
       return snapshot;
@@ -263,10 +285,11 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       startAt?: number;
     }) {
       const upcoming = preloaded?.src === src ? preloaded : null;
-      const loudness = upcoming?.loudness ?? null;
+      const loudness = upcoming?.loudness ?? (current?.src === src ? current.loudness : null);
       if (upcoming) upcoming.loudness = null;
       discardPreload();
-      current?.loudness?.controller.abort();
+      if (current?.loudness !== loudness) current?.loudness?.controller.abort();
+      const cachedLufs = loudnessCache.get(src);
       const entry: AudioEntry = {
         src,
         wantsPlay: autoplay,
@@ -276,7 +299,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
         playing: false,
         started: false,
         handlers: { onEnd, onStart, onPlayed, onLoadError },
-        gain: null,
+        gain: cachedLufs === undefined ? null : levelingGain(cachedLufs),
         loudness,
         tracker: createPlayTracker(),
       };
@@ -317,11 +340,13 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       const target = Math.max(0, position);
       if (!current.loaded || node.readyState < HAVE_METADATA) {
         current.startAt = target;
+        emitSeek();
         return;
       }
       try {
         node.currentTime = target;
       } catch {}
+      emitSeek();
     },
     getPosition() {
       if (!current) return 0;

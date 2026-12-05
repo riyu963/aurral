@@ -17,15 +17,16 @@ import {
 
 const GROUP_ORDER = ["mood", "decade", "genre"] as const;
 
-export function usePlaylistShelf(scope?: ShelfScope) {
+export function usePlaylistShelf(scope?: ShelfScope, { enabled = true } = {}) {
   const { user } = useAuth();
-  return useQuery(playlistShelfQueryOptions(user?.id, scope));
+  return useQuery({ ...playlistShelfQueryOptions(user?.id, scope), enabled });
 }
 
-export function useMadeForYou() {
+export function useMadeForYou({ enabled = true } = {}) {
   const { user } = useAuth();
   return useQuery({
     ...madeForYouQueryOptions(user?.id),
+    enabled,
     select: ({ discovery, mixes }) => {
       const isBlend = (mix: (typeof mixes)[number]) =>
         [BLEND_MIX_PREFIX, FRIEND_BLEND_MIX_PREFIX].some((prefix) => mix.id.startsWith(prefix));
@@ -44,8 +45,11 @@ export function useMadeForYou() {
 }
 
 export function useCommunityPlaylists() {
-  const { user } = useAuth();
-  return useQuery(communityPlaylistsQueryOptions(user?.id));
+  const { user, hasFeature } = useAuth();
+  return useQuery({
+    ...communityPlaylistsQueryOptions(user?.id),
+    enabled: hasFeature("communityPlaylists"),
+  });
 }
 
 export function usePlaylistCategories() {

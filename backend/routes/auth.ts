@@ -19,6 +19,7 @@ import {
 import {
   getApiKey,
   isApiKeyManagedByEnv,
+  isCrossSite,
   rotateApiKey,
   buildPermissions,
 } from "../services/auth.ts";
@@ -29,6 +30,7 @@ import {
   OIDC_APP_REDIRECTS,
   clearedOidcTransactionCookie,
   exchangeOidcCallback,
+  isOidcOnly,
   startOidcLogin,
 } from "../services/oidcAuth.ts";
 import {
@@ -36,6 +38,16 @@ import {
   exchangeGoogleCallback,
   startGoogleAuth,
 } from "../services/googleAuth.ts";
+import {
+  clearedHubTransactionCookie,
+  completeDesktopHubSignIn,
+  exchangeHubSignInCallback,
+  handleHubSignInCallback,
+  HubSignInError,
+  startDesktopHubSignIn,
+  startHubSignIn,
+} from "../services/hubSignIn.ts";
+import { requestCredentials } from "./shared/requestCredentials.ts";
 import { logger } from "../services/logger.ts";
 import { ConnectAuthError, exchangeConnectAssertion } from "../services/connect/connectAuth.ts";
 import { getConnectConfig } from "../services/connect/connectStore.ts";
@@ -85,6 +97,12 @@ const pairBody = v.object({ code: v.string() });
 const connectExchangeBody = v.object({
   assertion: v.pipe(v.string(), v.minLength(16), v.maxLength(4096)),
 });
+const desktopHubStartBody = v.object({ returnTo: v.string() });
+const desktopHubCompleteBody = v.object({
+  code: v.string(),
+  state: v.string(),
+  verifier: v.string(),
+});
 const sessionParam = v.object({ id: v.pipe(v.string(), v.toNumber(), v.integer()) });
 
 type SignedInUser = NonNullable<ReturnType<typeof userOps.getUserById>>;
@@ -116,6 +134,15 @@ export default new Hono<AppEnv>()
   .basePath("/auth")
   .post("/login", validate("json", loginBody), (c) => {
     try {
+      if (isOidcOnly()) {
+        return c.json(
+          {
+            error: "password_sign_in_disabled",
+            message: "Password sign-in is turned off. Sign in with SSO.",
+          },
+          403,
+        );
+      }
       const body = c.req.valid("json");
       const username = (body.username || "").trim().toLowerCase();
       const password = body.password || "";
@@ -222,11 +249,8 @@ export default new Hono<AppEnv>()
   })
   .post("/reauth", requireAuth, validate("json", reauthBody), (c) => {
     const token = bearerToken(c);
-    if (!token) {
-      return c.json({ error: "Reauthentication requires an active session" }, 400);
-    }
     const user = userOps.getUserById(c.var.user.id);
-    if (!user) {
+    if (!user || user.status !== "active") {
       return c.json({ error: "Current password is incorrect" }, 400);
     }
     if (!user.hasLocalPassword) {
@@ -242,8 +266,26 @@ export default new Hono<AppEnv>()
     if (!verifyPassword(c.req.valid("json").currentPassword || "", user.passwordHash)) {
       return c.json({ error: "Current password is incorrect" }, 400);
     }
-    touchReauth(token);
-    return c.json({ success: true }, 200);
+    if (token && getSessionByToken(token)) {
+      touchReauth(token);
+      return c.json({ success: true }, 200);
+    }
+    if (isOidcOnly()) {
+      return c.json(
+        {
+          error: "password_sign_in_disabled",
+          message: "Password sign-in is turned off. Sign in with SSO.",
+        },
+        403,
+      );
+    }
+    const session = createSession(
+      user.id,
+      c.var.clientIp || null,
+      c.req.header("user-agent") || null,
+      { reauthenticated: true },
+    );
+    return c.json({ success: true, token: session.token }, 200);
   })
   .get("/api-key", requireAuth, requireAdmin, (c) =>
     c.json({ apiKey: getApiKey(), managedByEnv: isApiKeyManagedByEnv() }, 200),
@@ -345,6 +387,121 @@ export default new Hono<AppEnv>()
       const failure = asAppError(error);
       return c.json(
         { error: failure?.message || "Google exchange failed" },
+        exchangeStatus(failure),
+      );
+    }
+  })
+  .get("/hub/login", async (c) => {
+    const trustedProxy = c.var.clientIp !== c.var.peerIp;
+    const forwardedHost = trustedProxy
+      ? (c.req.header("x-forwarded-host")?.split(",")[0] ?? "").trim()
+      : "";
+    const host = forwardedHost || (c.req.header("host") ?? "").trim();
+    const protocol = c.var.protocol === "https" ? "https" : "http";
+    const basePath = c.req.query("base_path") ?? "";
+    const safePrefix =
+      basePath && basePath !== "/" && basePath.startsWith("/") && !basePath.startsWith("//")
+        ? basePath.replace(/\/+$/, "")
+        : "";
+    try {
+      const login = await startHubSignIn({
+        origin: `${protocol}://${host}`,
+        basePath: safePrefix,
+        secure: isSecure(c),
+      });
+      if (!login) {
+        return c.redirect(
+          `${safePrefix}/sso/complete#error=${encodeURIComponent("Sign in with aurral.org is turned off on this server.")}&provider=hub`,
+          302,
+        );
+      }
+      c.header("Set-Cookie", login.cookie);
+      return c.redirect(login.authUrl, 302);
+    } catch (error) {
+      const message =
+        error instanceof HubSignInError ? error.message : "Couldn't start aurral.org sign-in.";
+      logger.warn("auth", "Hub sign-in start failed:", { message });
+      return c.redirect(
+        `${safePrefix}/sso/complete#error=${encodeURIComponent(message)}&provider=hub`,
+        302,
+      );
+    }
+  })
+  .get("/hub/callback", async (c) => {
+    try {
+      const { code, basePath } = await handleHubSignInCallback({
+        code: c.req.query("code"),
+        state: c.req.query("state"),
+        cookieHeader: c.req.header("cookie"),
+      });
+      return c.redirect(
+        `${basePath}/sso/complete#code=${encodeURIComponent(code)}&provider=hub`,
+        302,
+      );
+    } catch (error) {
+      const message =
+        error instanceof HubSignInError ? error.message : "Sign in with aurral.org failed.";
+      const basePath = error instanceof HubSignInError ? error.basePath : "";
+      logger.warn("auth", "Hub sign-in callback failed:", { message });
+      c.header("Set-Cookie", clearedHubTransactionCookie(isSecure(c)));
+      return c.redirect(
+        `${basePath}/sso/complete#error=${encodeURIComponent(message)}&provider=hub`,
+        302,
+      );
+    }
+  })
+  .post("/hub/exchange", validate("json", exchangeBody), (c) => {
+    if (isCrossSite(requestCredentials(c))) {
+      return c.json({ error: "Cross-site sign-in exchange is not allowed" }, 403);
+    }
+    try {
+      const result = exchangeHubSignInCallback(c.req.valid("json").code, exchangeRequest(c));
+      c.header("Set-Cookie", clearedHubTransactionCookie(isSecure(c)));
+      return c.json(result, 200);
+    } catch (error) {
+      c.header("Set-Cookie", clearedHubTransactionCookie(isSecure(c)));
+      if (error instanceof HubSignInError) {
+        return c.json({ error: error.message }, error.status);
+      }
+      const failure = asAppError(error);
+      return c.json({ error: failure?.message || "Hub exchange failed" }, exchangeStatus(failure));
+    }
+  })
+  .post("/hub/desktop/start", validate("json", desktopHubStartBody), async (c) => {
+    try {
+      const started = await startDesktopHubSignIn({ returnTo: c.req.valid("json").returnTo });
+      if (!started) {
+        return c.json({ error: "Sign in with aurral.org is turned off on this server." }, 403);
+      }
+      return c.json(started, 200);
+    } catch (error) {
+      if (error instanceof HubSignInError) {
+        return c.json({ error: error.message }, error.status);
+      }
+      logger.warn("auth", "Desktop hub sign-in start failed:", {
+        message: asAppError(error)?.message,
+      });
+      return c.json({ error: "Couldn't start aurral.org sign-in." }, 500);
+    }
+  })
+  .post("/hub/desktop/complete", validate("json", desktopHubCompleteBody), async (c) => {
+    try {
+      const { code, state, verifier } = c.req.valid("json");
+      const result = await completeDesktopHubSignIn({
+        code,
+        state,
+        verifier,
+        ip: c.var.clientIp || null,
+        userAgent: c.req.header("user-agent") || null,
+      });
+      return c.json(result, 200);
+    } catch (error) {
+      if (error instanceof HubSignInError) {
+        return c.json({ error: error.message }, error.status);
+      }
+      const failure = asAppError(error);
+      return c.json(
+        { error: failure?.message || "Sign in with aurral.org failed." },
         exchangeStatus(failure),
       );
     }

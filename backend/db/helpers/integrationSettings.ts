@@ -29,8 +29,13 @@ export const integrationSettingsSchema = v.looseObject({
   webhooks: lenient(listOf(webhookSchema)),
   slskd: service({
     enabled: flag,
+    mode: lenient(v.picklist(["managed", "external"])),
     url: text,
     apiKey: text,
+    username: text,
+    password: text,
+    managedPort: count,
+    promptDismissed: flag,
     priority: count,
     albumPriority: count,
     preferredFormat: text,
@@ -106,7 +111,6 @@ export const integrationSettingsSchema = v.looseObject({
   metadata: service({ baseUrl: text }),
   general: service({ apiKey: text }),
   google: service({ enabled: flag, clientId: text, clientSecret: text, redirectUri: text }),
-  musicbrainz: service({ email: text }),
 });
 
 export type StoredIntegrations = v.InferOutput<typeof integrationSettingsSchema>;

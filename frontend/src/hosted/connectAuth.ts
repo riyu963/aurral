@@ -1,3 +1,4 @@
+import type { AurralDesktop } from "../../../lib/desktop.ts";
 import { isRecord } from "../../../lib/isRecord.ts";
 
 export function connectAddressFromHash(hash: string): string | null {
@@ -44,11 +45,20 @@ export interface ConnectDiscoveredServer {
 
 export interface ConnectDiscoveryResult {
   account: { id: string; handle: string | null };
+  hasLinkedServers: boolean | null;
   servers: ConnectDiscoveredServer[];
 }
 
+export interface ConnectReauthTarget {
+  returnTo: string | null;
+  instanceId: string | null;
+  serverAddress: string | null;
+  expectedUserId: number | null;
+  expectedUsername: string | null;
+}
+
 export type ConnectExchangeResult =
-  | { ok: true; sessionToken: string; username: string }
+  | { ok: true; address: string; sessionToken: string; username: string; userId?: number }
   | {
       ok: false;
       reason:
@@ -132,24 +142,87 @@ export function consumeHostedLoginNotice(address: string): string | null {
   return null;
 }
 
-export async function startConnectSignIn() {
+export function normalizeConnectReturnTo(path: string | null | undefined): string | null {
+  if (!path || !path.startsWith("/") || path.startsWith("//") || /[\r\n\\]/.test(path)) {
+    return null;
+  }
+  const pathname = path.split(/[?#]/, 1)[0] ?? "";
+  if (pathname === "/connect" || pathname === "/connect/callback" || pathname === "/pair") {
+    return null;
+  }
+  return path;
+}
+
+async function authorizeUrl(
+  clientId: "hosted" | "desktop",
+  redirectUri: string,
+  options?: Partial<ConnectReauthTarget>,
+) {
   const codeVerifier = randomBase64Url(32);
-  const codeChallenge = await sha256Base64Url(codeVerifier);
   const state = randomBase64Url(16);
-  const redirectUri = connectRedirectUri();
-  sessionStorage.setItem(PKCE_KEY, JSON.stringify({ codeVerifier, state, redirectUri }));
+  const returnTo = normalizeConnectReturnTo(options?.returnTo);
+  const instanceId =
+    typeof options?.instanceId === "string" && options.instanceId.trim()
+      ? options.instanceId.trim()
+      : null;
+  const serverAddress =
+    typeof options?.serverAddress === "string" && options.serverAddress.trim()
+      ? options.serverAddress.trim()
+      : null;
+  const expectedUserId =
+    typeof options?.expectedUserId === "number" && Number.isInteger(options.expectedUserId)
+      ? options.expectedUserId
+      : null;
+  const expectedUsername =
+    typeof options?.expectedUsername === "string" && options.expectedUsername.trim()
+      ? options.expectedUsername.trim().toLowerCase()
+      : null;
+  sessionStorage.setItem(
+    PKCE_KEY,
+    JSON.stringify({
+      codeVerifier,
+      state,
+      redirectUri,
+      returnTo,
+      instanceId,
+      serverAddress,
+      expectedUserId,
+      expectedUsername,
+    }),
+  );
   const url = new URL(`${HUB_ORIGIN}/connect/authorize`);
-  url.searchParams.set("client_id", "hosted");
+  url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
-  url.searchParams.set("code_challenge", codeChallenge);
+  url.searchParams.set("code_challenge", await sha256Base64Url(codeVerifier));
   url.searchParams.set("state", state);
-  window.location.assign(url.toString());
+  return url.toString();
+}
+
+export async function startConnectSignIn(options?: Partial<ConnectReauthTarget>) {
+  window.location.assign(await authorizeUrl("hosted", connectRedirectUri(), options));
+}
+
+export async function signInWithDesktop(
+  bridge: AurralDesktop,
+): Promise<{ ok: true; session: ConnectSession } | { ok: false; cancelled: boolean }> {
+  const redirectUri = await bridge.invoke("signIn:begin");
+  const outcome = await bridge.invoke("signIn:finish", await authorizeUrl("desktop", redirectUri));
+  if ("error" in outcome) return { ok: false, cancelled: outcome.error === "cancelled" };
+  const result = await completeConnectCallback(outcome.code, outcome.state);
+  return result.ok ? { ok: true, session: result.session } : { ok: false, cancelled: false };
 }
 
 export async function completeConnectCallback(
   code: string,
   state: string,
-): Promise<{ ok: true; session: ConnectSession } | { ok: false }> {
+): Promise<
+  | {
+      ok: true;
+      session: ConnectSession;
+      reauth: ConnectReauthTarget | null;
+    }
+  | { ok: false }
+> {
   let stored: unknown = null;
   try {
     stored = JSON.parse(sessionStorage.getItem(PKCE_KEY) || "null");
@@ -184,7 +257,23 @@ export async function completeConnectCallback(
   }
   const session: ConnectSession = { token: body.token, expiresAt: body.expiresAt, handle: null };
   writeConnectSession(session);
-  return { ok: true, session };
+  const returnTo =
+    typeof stored.returnTo === "string" ? normalizeConnectReturnTo(stored.returnTo) : null;
+  const instanceId = typeof stored.instanceId === "string" ? stored.instanceId : null;
+  const serverAddress = typeof stored.serverAddress === "string" ? stored.serverAddress : null;
+  const expectedUserId =
+    typeof stored.expectedUserId === "number" && Number.isInteger(stored.expectedUserId)
+      ? stored.expectedUserId
+      : null;
+  const expectedUsername =
+    typeof stored.expectedUsername === "string" && stored.expectedUsername.trim()
+      ? stored.expectedUsername.trim().toLowerCase()
+      : null;
+  const reauth =
+    returnTo || instanceId || serverAddress || expectedUserId !== null || expectedUsername
+      ? { returnTo, instanceId, serverAddress, expectedUserId, expectedUsername }
+      : null;
+  return { ok: true, session, reauth };
 }
 
 const parseDiscoveredServer = (value: unknown): ConnectDiscoveredServer | null => {
@@ -244,7 +333,9 @@ export async function fetchConnectServers(
   const servers = body.servers
     .map(parseDiscoveredServer)
     .filter((entry): entry is ConnectDiscoveredServer => entry !== null);
-  return { ok: true, data: { account: { id, handle }, servers } };
+  const hasLinkedServers =
+    typeof body.hasLinkedServers === "boolean" ? body.hasLinkedServers : null;
+  return { ok: true, data: { account: { id, handle }, hasLinkedServers, servers } };
 }
 
 export async function signOutConnect() {
@@ -259,10 +350,45 @@ export async function signOutConnect() {
   }).catch(() => undefined);
 }
 
-export async function exchangeServerSession(
+async function postAssertionExchange(
+  baseUrl: string,
+  assertion: string,
+  timeoutMs: number,
+): Promise<Response | null> {
+  return fetch(`${baseUrl}/api/auth/connect-exchange`, {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ assertion }),
+    signal: AbortSignal.timeout(timeoutMs),
+  }).catch(() => null);
+}
+
+function parseSessionResponse(
+  body: unknown,
+): { sessionToken: string; username: string; userId?: number } | null {
+  const user = isRecord(body) && isRecord(body.user) ? body.user : null;
+  if (!isRecord(body) || typeof body.token !== "string" || typeof user?.username !== "string") {
+    return null;
+  }
+  const userId = typeof user.id === "number" && Number.isInteger(user.id) ? user.id : undefined;
+  return {
+    sessionToken: body.token,
+    username: user.username,
+    ...(userId !== undefined && { userId }),
+  };
+}
+
+async function requestConnectAssertion(
   clientToken: string,
-  server: Pick<ConnectDiscoveredServer, "instanceId" | "connectUrl">,
-): Promise<ConnectExchangeResult> {
+  instanceId: string,
+): Promise<
+  | { ok: true; token: string }
+  | {
+      ok: false;
+      reason: "unauthorized" | "subscription_required" | "account_not_linked" | "failed";
+    }
+> {
   const assertionRes = await fetch(`${HUB_ORIGIN}/v1/connect/assertions`, {
     method: "POST",
     credentials: "omit",
@@ -270,7 +396,7 @@ export async function exchangeServerSession(
       Authorization: `Bearer ${clientToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ instanceId: server.instanceId }),
+    body: JSON.stringify({ instanceId }),
     signal: AbortSignal.timeout(15_000),
   }).catch(() => null);
 
@@ -290,14 +416,29 @@ export async function exchangeServerSession(
   if (!isRecord(assertionBody) || typeof assertionBody.token !== "string") {
     return { ok: false, reason: "failed" };
   }
+  return { ok: true, token: assertionBody.token };
+}
 
-  const exchangeRes = await fetch(`${server.connectUrl}/api/auth/connect-exchange`, {
-    method: "POST",
-    credentials: "omit",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ assertion: assertionBody.token }),
-    signal: AbortSignal.timeout(15_000),
-  }).catch(() => null);
+export async function exchangeServerSession(
+  clientToken: string,
+  server: Pick<ConnectDiscoveredServer, "instanceId" | "connectUrl">,
+  options: { preferredAddress?: string | null } = {},
+): Promise<ConnectExchangeResult> {
+  let assertion = await requestConnectAssertion(clientToken, server.instanceId);
+  if (!assertion.ok) return assertion;
+
+  const preferred = options.preferredAddress?.trim() || null;
+  if (preferred && preferred !== server.connectUrl) {
+    const lanRes = await postAssertionExchange(preferred, assertion.token, 5_000);
+    if (lanRes?.ok) {
+      const parsed = parseSessionResponse(await lanRes.json().catch(() => null));
+      if (parsed) return { ok: true, address: preferred, ...parsed };
+    }
+    assertion = await requestConnectAssertion(clientToken, server.instanceId);
+    if (!assertion.ok) return assertion;
+  }
+
+  const exchangeRes = await postAssertionExchange(server.connectUrl, assertion.token, 15_000);
 
   if (!exchangeRes) return { ok: false, reason: "offline" };
   if (exchangeRes.status === 503) return { ok: false, reason: "offline" };
@@ -313,13 +454,52 @@ export async function exchangeServerSession(
     return { ok: false, reason: "failed" };
   }
 
-  const user = isRecord(exchangeBody) && isRecord(exchangeBody.user) ? exchangeBody.user : null;
-  if (
-    !isRecord(exchangeBody) ||
-    typeof exchangeBody.token !== "string" ||
-    typeof user?.username !== "string"
-  ) {
-    return { ok: false, reason: "failed" };
+  const parsed = parseSessionResponse(exchangeBody);
+  if (!parsed) return { ok: false, reason: "failed" };
+  return { ok: true, address: server.connectUrl, ...parsed };
+}
+
+export async function approveConnectLink(
+  clientToken: string,
+  code: string,
+): Promise<{ ok: true } | { ok: false; reason: "unauthorized" | "failed" }> {
+  const response = await fetch(`${HUB_ORIGIN}/v1/connect/links/approve`, {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${clientToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ code }),
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => null);
+  if (!response) return { ok: false, reason: "failed" };
+  if (response.status === 401) {
+    writeConnectSession(null);
+    return { ok: false, reason: "unauthorized" };
   }
-  return { ok: true, sessionToken: exchangeBody.token, username: user.username };
+  const body: unknown = response.ok ? await response.json().catch(() => null) : null;
+  if (!isRecord(body) || body.ok !== true) return { ok: false, reason: "failed" };
+  return { ok: true };
+}
+
+export async function removeConnectServer(
+  clientToken: string,
+  instanceId: string,
+): Promise<{ ok: true } | { ok: false; reason: "unauthorized" | "failed" }> {
+  const response = await fetch(
+    `${HUB_ORIGIN}/v1/connect/servers/${encodeURIComponent(instanceId)}`,
+    {
+      method: "DELETE",
+      credentials: "omit",
+      headers: { Authorization: `Bearer ${clientToken}` },
+      signal: AbortSignal.timeout(15_000),
+    },
+  ).catch(() => null);
+  if (!response) return { ok: false, reason: "failed" };
+  if (response.status === 401) {
+    writeConnectSession(null);
+    return { ok: false, reason: "unauthorized" };
+  }
+  return response.ok ? { ok: true } : { ok: false, reason: "failed" };
 }
