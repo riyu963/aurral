@@ -1,13 +1,11 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
 import { db } from "../config/db-sqlite.ts";
-import { resolveAurralDataDir } from "../config/data-dir.ts";
 import type { LibraryAlbumsRow, LibraryTracksRow } from "../db/rows.ts";
 import type { DownloadJob } from "./downloadJobs/downloadTracker.ts";
 import { ACTIVE_JOB_STATUSES, indexAlbumJobs, jobMatchesTrack } from "./albumJobs.ts";
 import { recordMissingTrackSearch } from "./aurralHistoryService.ts";
 import { AURRAL_ALBUM_CONDITION, monitoredTrackCondition } from "./monitoring.ts";
 import { isAnyDownloadSourceConfigured } from "./downloadSourceService.ts";
+import { isLibraryFailure } from "./library/shared.ts";
 import { libraryManager } from "./libraryManager.ts";
 import { albumIsOwned } from "./albumOwnership.ts";
 import { albumMediaCondition } from "./libraryQueryService.ts";
@@ -130,7 +128,7 @@ function selectDueAlbums() {
 async function searchAlbumMissingTracks(album: CandidateAlbum) {
   try {
     const result = await libraryManager.searchAlbumMissingTracks(album.id);
-    if (result?.error) {
+    if (isLibraryFailure(result)) {
       logger.warn("library", "Missing-track search could not search an album", {
         albumId: album.id,
         message: result.error,
@@ -141,7 +139,7 @@ async function searchAlbumMissingTracks(album: CandidateAlbum) {
         albumName: album.title,
         artistName: album.artistName,
         artistMbid: album.artistMbid,
-        queuedTrackCount: result?.queuedTrackCount,
+        queuedTrackCount: result.queuedTrackCount,
       });
     }
   } catch (error) {
@@ -153,17 +151,8 @@ async function searchAlbumMissingTracks(album: CandidateAlbum) {
   markSearchedStmt.run(Date.now(), album.id);
 }
 
-/**
- * Fork option: the hourly re-search can be paused with MISSING_TRACK_SEARCH=off, or without a restart by
- * creating a file named pause-missing-search in the data dir. Manual searches, Retry and upgrades still run.
- */
-function missingTrackSearchPaused() {
-  if (/^(0|off|false|no)$/i.test(process.env.MISSING_TRACK_SEARCH?.trim() ?? "")) return true;
-  return existsSync(path.join(resolveAurralDataDir(), "pause-missing-search"));
-}
-
 export async function runMissingTrackSearch() {
-  if (!isAnyDownloadSourceConfigured() || missingTrackSearchPaused()) return 0;
+  if (!isAnyDownloadSourceConfigured()) return 0;
   const dueAlbums = selectDueAlbums();
   for (const album of dueAlbums) await searchAlbumMissingTracks(album);
   return dueAlbums.length;

@@ -24,13 +24,20 @@ People connect Aurral to real libraries and services users run themselves. We ma
 
 Aurral is the product. Every integration is an add-on a user may never connect, and none of them gets to make Aurral slower, flakier, or more complicated for everyone else. A small native feature that always works beats a deep integration that breaks when another app ships an update. Specialized integrations live in plugins that admins add themselves, so core stays minimal and reliable.
 
-### 5. Opinionated by design
+### 5. Opinionated by design (Product scope)
 
-Aurral is for people who want an easy, reliable way to get music, wrapped in a modern, Spotify-like app. It does not compete with Lidarr. Lidarr power users have Lidarr, and it serves them well. Pick one good default over a setting, and leave out a feature whose only case is that Lidarr has it.
+Read [Product scope](docs/src/content/docs/scope.mdx) (`https://docs.aurral.org/scope/`) before proposing, building, or triaging any feature. It is the canonical rulebook for what belongs in Aurral.
+
+- **North star:** Replace Spotify for the average user. Someone should be able to install Aurral Desktop (or a single Docker container), optionally sign in with Aurral Connect, and have a music app that just works. We are the app you use to get friends and family off streaming apps and onto self-hosting.
+- **What we are not:** We are not Navidrome (audiophile library server / virtual libraries / endless server knobs), not Lidarr (release profiles / indexer / tracker micromanagement), and not MusicBrainz Picard (manual tag editor / file workstation).
+- **Strict scope gate:** Every feature, setting, context menu item, and integration must directly make finding and listening to music simpler and more polished for the average user. Pick one good default over a setting, and one obvious way over three. If something doesn't pass this test, push back, decline it, or point it to the [plugin system](docs/architecture/0010-plugins.md) — even if the diff is small.
+- **Nothing already in Aurral is safe:** Existing features are not grandfathered in. If something no longer fits or adds clutter/maintenance drag, sunsetting it from core (so a user can pick it up as a plugin) is a valid and encouraged move.
 
 ## A note from the maintainers
 
 We like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
+
+Fix bugs at the root or at the boundary, not by chasing symptoms. Before patching a failure, ask why the bad state can exist at all and whether fixing the boundary or collapsing to one source of truth eliminates the whole class of bug. Do not stack bandaids on top of a broken boundary: caches in front of slow queries, extra counters bypassing a limit instead of fixing the scheduler, fallback reads, sync or healing glue, or special-case filters that leave the real problem behind. If the clean fix means reshaping a boundary instead of tacking on more code, do that, or pitch it first if the scope grows.
 
 Channel both "measure twice, cut once" and "yagni." Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
 
@@ -115,7 +122,7 @@ The most common defect is a change that works on the path you tested and is miss
 
 ## Verifying
 
-- Before you push, run `pnpm run check`. It runs format, lint, UI lint, the `rows.ts` freshness check, typecheck, and the unsafe-`any` ratchet against `lint-any-baseline.json`. Then run `pnpm test`, plus `pnpm run test:integration` for integration behavior, `pnpm run build` for frontend build changes, and `pnpm run docs:build` for docs. For changes to downloads, integrations, plugins, or sign-in, run `pnpm eden test`, which runs the end-to-end journeys against a new Eden with every service.
+- Before you push, run `pnpm run check`. It runs format, lint, UI lint, the `rows.ts` freshness check, and typecheck. Then run `pnpm test`, plus `pnpm run test:integration` for integration behavior, `pnpm run build` for frontend build changes, and `pnpm run docs:build` for docs. For changes to downloads, integrations, plugins, or sign-in, run `pnpm eden test`, which runs the end-to-end journeys against a new Eden with every service.
 - While you iterate, run `pnpm exec vp test run <files>`, adding `-t "<name>"` for big files, and `pnpm run typecheck`.
 - The pre-commit hook runs `vp check --fix` on staged files and adds its fixes to the commit. It also blocks commits to `main`, so commit on a branch. Do not skip it with `--no-verify`.
 - Backend behavior changes ship with focused tests for that behavior.
@@ -187,6 +194,7 @@ The backend (`backend/server.ts`) is Hono on Node with one SQLite database, `aur
 ## Taste
 
 - Read the [design bible](docs/src/content/docs/development/ui-design-system.mdx) before any UI change. It is the single source for how Aurral looks and behaves. Match it instead of inventing, and update it when a pattern changes. `pnpm run lint:ui` enforces the tokens; the rest is on you.
+- Solve problems at the boundary instead of layering workarounds on top. If you are adding a cache, fallback, retry, or special-case filter to hide a deeper issue, stop and fix the underlying constraint.
 - Keep core behavior direct and testable.
 - Warnings and errors mean an admin should act. Expected outcomes, like a rejected candidate, a search reaching its own deadline, or a request the client abandoned, log at info.
 - React effects are for synchronizing with something outside React. Derive in render and act in handlers instead of syncing state, but don't hide real lifecycle work in refs or stores to dodge one.

@@ -6,7 +6,6 @@ import type { libraryManager } from "../libraryManager.ts";
 import { acquireReleaseMetadataLease } from "../releaseMetadataLease.ts";
 import type { EnqueueOptions, Queue } from "./queue.ts";
 import {
-  audioCheckTaskQueue,
   inboxTaskQueue,
   maintenanceTaskQueue,
   playbackTaskQueue,
@@ -27,7 +26,7 @@ type RunContext = {
   signal?: AbortSignal;
   lease?: ReleaseMetadataLease;
 };
-type QueueKey = "system" | "playback" | "maintenance" | "inbox" | "releaseMetadata" | "audioCheck";
+type QueueKey = "system" | "playback" | "maintenance" | "inbox" | "releaseMetadata";
 
 interface SystemTaskDefinition {
   queue: QueueKey;
@@ -190,8 +189,10 @@ const SYSTEM_TASKS = {
   "qbittorrent-cleanup": {
     queue: "maintenance",
     label: "qBittorrent cleanup",
-    description: "Removes imported torrents once qBittorrent stops seeding them.",
+    description:
+      "Removes imported torrents once qBittorrent stops seeding them, and old Aurral tags.",
     schedule: { everyMs: HOUR },
+    startup: { delayMs: 30_000, priority: -5 },
     async run() {
       const { removeSeededTorrents } = await import("../qbittorrentSource.ts");
       await removeSeededTorrents();
@@ -320,7 +321,7 @@ const SYSTEM_TASKS = {
     startup: { delayMs: 30_000, priority: -5 },
     async run() {
       const { dbOps } = await import("../../db/helpers/index.ts");
-      if (dbOps.getSettings().integrations?.slskd?.mode !== "managed") return;
+      if (dbOps.getSettings().integrations.slskd?.mode !== "managed") return;
       const { checkManagedSlskdUpdate, isManagedSlskdInstalled, isManagedSlskdSupported } =
         await import("../managedSlskd.ts");
       if (!isManagedSlskdSupported() || !isManagedSlskdInstalled()) return;
@@ -406,17 +407,6 @@ const SYSTEM_TASKS = {
     async run() {
       const { runMissingTrackSearch } = await import("../missingTrackSearch.ts");
       await runMissingTrackSearch();
-    },
-  },
-  "audio-integrity-scan": {
-    queue: "audioCheck",
-    label: "Library audio check",
-    description: "Checks Library files for damaged audio, ten minutes at a time.",
-    schedule: { everyMs: 15 * MINUTE },
-    interruptible: true,
-    async run(_payload, { signal }) {
-      const { runAudioCheckSlice } = await import("../audioIntegrityScan.ts");
-      await runAudioCheckSlice({ signal });
     },
   },
   "aurral-monitoring-apply": {
@@ -509,7 +499,6 @@ const QUEUES: Record<QueueKey, Queue<SystemTask>> = {
   maintenance: maintenanceTaskQueue,
   inbox: inboxTaskQueue,
   releaseMetadata: releaseMetadataQueue,
-  audioCheck: audioCheckTaskQueue,
 };
 
 export const SYSTEM_TASK_QUEUES = Object.values(QUEUES);

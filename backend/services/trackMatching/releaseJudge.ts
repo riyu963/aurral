@@ -15,9 +15,9 @@ import {
 } from "./nativeMatcher.ts";
 import {
   labelContradictions,
+  type NameList,
   prepareVariantRequest,
   RELEASE_MIX_VARIANTS,
-  type NameList,
 } from "./semanticPolicy.ts";
 import {
   coreAlbumTitle,
@@ -46,6 +46,7 @@ const PLACEHOLDER_TITLE = /^(?:audio\s*)?track\s*\d{1,3}$/u;
 type ReleaseManifestTrack = Pick<
   BuiltReleaseManifestTrack,
   | "title"
+  | "titleAliases"
   | "artists"
   | "artistAliases"
   | "durationMs"
@@ -56,7 +57,10 @@ type ReleaseManifestTrack = Pick<
   | "recordingMbidAliases"
 >;
 
-type ReleaseManifest = Pick<BuiltReleaseManifest, "title" | "artistNames" | "secondaryTypes"> & {
+type ReleaseManifest = Pick<
+  BuiltReleaseManifest,
+  "title" | "albumAliases" | "artistNames" | "secondaryTypes"
+> & {
   tracks: ReleaseManifestTrack[];
 };
 
@@ -81,7 +85,9 @@ type ReleaseListing = {
   files?: ReleaseListingFile[];
 };
 
-type JudgedListing = Omit<ReleaseListing, "files"> & { files: ReleaseListingFile[] };
+type JudgedListing = Omit<ReleaseListing, "files"> & {
+  files: ReleaseListingFile[];
+};
 
 type Policy = typeof MATCH_POLICY;
 type Position = ReturnType<typeof comparePosition>;
@@ -145,15 +151,23 @@ function namesArtist(label: string | null | undefined, performers: string[], thr
 // An artist label that names no one on the release claims another artist.
 // "Various Artists" names no one.
 function artistConflict(label: string | null | undefined, performers: string[], policy: Policy) {
-  if (!label || isVariousArtistsCredit(label) || performers.length === 0) return false;
+  if (!label || isVariousArtistsCredit(label) || performers.length === 0) {
+    return false;
+  }
   return (
     !namesArtist(label, performers, policy.minArtistNonConflictSimilarity) &&
     !performers.some((name) => otherScript(label, name))
   );
 }
 
-function releaseName(manifest: ReleaseManifest) {
-  return normalizeMatchText(coreAlbumTitle(manifest.title));
+function releaseNames(manifest: ReleaseManifest) {
+  return [
+    ...new Set(
+      [manifest.title, ...(manifest.albumAliases || [])]
+        .map((title) => normalizeMatchText(coreAlbumTitle(title)))
+        .filter(Boolean),
+    ),
+  ];
 }
 
 // The parts of an album label that name an album: what is left after the
@@ -171,8 +185,12 @@ function albumClaims(label: string | null | undefined, performers: string[], pol
     .map((words) => {
       let start = 0;
       let end = words.length;
-      while (start < end && isReleaseNoiseWord(words[start] ?? "")) start += 1;
-      while (end > start && isReleaseNoiseWord(words[end - 1] ?? "")) end -= 1;
+      while (start < end && isReleaseNoiseWord(words[start] ?? "")) {
+        start += 1;
+      }
+      while (end > start && isReleaseNoiseWord(words[end - 1] ?? "")) {
+        end -= 1;
+      }
       return words.slice(start, end).join(" ");
     })
     .filter(Boolean);
@@ -200,12 +218,12 @@ function albumConflict(
   performers: string[],
   policy: Policy,
 ) {
-  const release = releaseName(manifest);
+  const releases = releaseNames(manifest);
   const claims = albumClaims(label, performers, policy);
   return (
-    Boolean(release) &&
+    releases.length > 0 &&
     claims.length > 0 &&
-    !claims.some((claim) => namesAlbum(claim, release, policy))
+    !claims.some((claim) => releases.some((release) => namesAlbum(claim, release, policy)))
   );
 }
 
@@ -220,8 +238,10 @@ function labelVariants(prepared: VariantPrep, listing: JudgedListing) {
 }
 
 function trackRequest(manifest: ReleaseManifest, track: ReleaseManifestTrack) {
+  const titleAliases = names(track.titleAliases);
   const request = {
     title: track.title,
+    titleAliases,
     artists: names(track.artists),
     artistAliases: names(track.artistAliases),
     durationMs: track.durationMs,
@@ -240,6 +260,7 @@ function trackRequest(manifest: ReleaseManifest, track: ReleaseManifestTrack) {
       .map(readRecordingMbid)
       .filter(Boolean),
     title: titleFacts(track.title),
+    titles: [track.title, ...titleAliases].map(titleFacts),
   };
 }
 
@@ -310,21 +331,14 @@ function fileCandidate(listing: JudgedListing, file: ReleaseListingFile, labelAr
   };
 }
 
-// A release track and a file are the same place on the release when nothing
-// contradicts them, a known length agrees within the selection window, and
-// something names the recording: its ID, its title with its length or its
-// place, or, for a file with no readable title from the release's artist,
-// its place and length.
-function judgePair(
-  context: JudgeContext,
-  entry: TrackEntry,
-  trackIndex: number,
-  file: ReleaseListingFile,
+function buildBlockedPairEdge(
   fileIndex: number,
+  trackIndex: number,
+  blockers: string[],
+  named: boolean,
+  position: Position | null,
 ): PairEdge {
-  const { listing, policy, labelArtists, artistVouched, ordered, fileTitles, labels } = context;
-  const { track } = entry;
-  const blocked = (blockers: string[], named: boolean, position: Position | null): PairEdge => ({
+  return {
     fileIndex,
     trackIndex,
     blockers,
@@ -333,47 +347,103 @@ function judgePair(
     eligible: false,
     sameSong: false,
     score: 0,
-  });
-  const fileTitle = fileTitles[fileIndex] ?? titleFacts(file.title);
-  const titled = readsAsTitle(entry.title, fileTitle);
-  const recordingId = readRecordingMbid(file.recordingMbid);
-  const sameRecording = Boolean(recordingId) && entry.recordingIds.includes(recordingId);
-  const isrcRecordingId = readRecordingMbid(file.isrcRecordingMbid);
-  const sameIsrc = Boolean(isrcRecordingId) && entry.recordingIds.includes(isrcRecordingId);
-  const similarTitle =
-    titled && keySimilarity(entry.title.key, fileTitle.key) >= policy.minTitleSimilarity;
-  if (titled && !similarTitle && !sameRecording && !sameIsrc)
-    return blocked(["title"], false, null);
-  const position = comparePosition(track, file, ordered ? trackIndex + 1 : null);
-  if (position === "different" && !sameIsrc)
-    return blocked(["position"], similarTitle || sameRecording, position);
-  const candidate = fileCandidate(listing, file, labelArtists);
-  const comparison = compareRecording(
-    entry.request,
-    titled ? candidate : { ...candidate, title: null, versionTitle: file.title },
-    policy,
-    entry.prepared,
-    labels,
-  );
-  const blockers = comparison.contradictions.filter(
-    (variant) => !RELEASE_MIX_VARIANTS.has(variant),
-  );
-  const gap = comparison.durationGapMs;
-  // The ISRC names the recording, but length still has to fit the selected
-  // track window, the same way it does for a recording ID.
-  if (gap != null && gap > policy.selectedDurationGapMs && !blockers.includes("duration"))
-    blockers.push("duration");
-  const recording = comparison.evidence.includes("recording-mbid");
-  const titleEvidence = comparison.evidence.includes("title");
-  const exactTitle = comparison.titleSimilarity === 1;
-  const placed = position === "same";
-  const identity =
+  };
+}
+
+function hasPairRecordingIdentity(params: {
+  recording: boolean;
+  sameIsrc: boolean;
+  titleEvidence: boolean;
+  exactTitle: boolean;
+  titled: boolean;
+  placed: boolean;
+  gap: number | null;
+  artistVouched: boolean;
+  hasArtistEvidence: boolean;
+}) {
+  const {
+    recording,
+    sameIsrc,
+    titleEvidence,
+    exactTitle,
+    titled,
+    placed,
+    gap,
+    artistVouched,
+    hasArtistEvidence,
+  } = params;
+  return (
     recording ||
     sameIsrc ||
     (titleEvidence && gap != null) ||
     (exactTitle && placed) ||
-    (!titled && placed && gap != null && (artistVouched || comparison.evidence.includes("artist")));
-  const implausible = implausibleBitrateKbps({ ...file, trackTitle: track.title }) != null;
+    (!titled && placed && gap != null && (artistVouched || hasArtistEvidence))
+  );
+}
+
+function collectPairBlockers(
+  comparison: ReturnType<typeof compareRecording>,
+  sameIsrc: boolean,
+  policy: Policy,
+) {
+  const blockers = comparison.contradictions.filter(
+    (variant) => !RELEASE_MIX_VARIANTS.has(variant),
+  );
+  // An unambiguous ISRC names the recording, so its length only has to fit
+  // the matcher's full window. Other identity stays on the selected window.
+  const durationLimitMs = sameIsrc ? policy.maxDurationGapMs : policy.selectedDurationGapMs;
+  if (
+    comparison.durationGapMs != null &&
+    comparison.durationGapMs > durationLimitMs &&
+    !blockers.includes("duration")
+  ) {
+    blockers.push("duration");
+  }
+  return blockers;
+}
+
+function scoreMatchedPairEdge(params: {
+  fileIndex: number;
+  trackIndex: number;
+  file: ReleaseListingFile;
+  trackTitle: string;
+  position: Position;
+  titled: boolean;
+  sameIsrc: boolean;
+  artistVouched: boolean;
+  policy: Policy;
+  comparison: ReturnType<typeof compareRecording>;
+}): PairEdge {
+  const {
+    fileIndex,
+    trackIndex,
+    file,
+    trackTitle,
+    position,
+    titled,
+    sameIsrc,
+    artistVouched,
+    policy,
+    comparison,
+  } = params;
+  const blockers = collectPairBlockers(comparison, sameIsrc, policy);
+  const gap = comparison.durationGapMs;
+  const recording = comparison.evidence.includes("recording-mbid");
+  const titleEvidence = comparison.evidence.includes("title");
+  const exactTitle = comparison.titleSimilarity === 1;
+  const placed = position === "same";
+  const identity = hasPairRecordingIdentity({
+    recording,
+    sameIsrc,
+    titleEvidence,
+    exactTitle,
+    titled,
+    placed,
+    gap,
+    artistVouched,
+    hasArtistEvidence: comparison.evidence.includes("artist"),
+  });
+  const implausible = implausibleBitrateKbps({ ...file, trackTitle }) != null;
   return {
     fileIndex,
     trackIndex,
@@ -388,6 +458,69 @@ function judgePair(
     durationGapMs: gap,
     titleSimilarity: comparison.titleSimilarity,
   };
+}
+
+function matchesRecordingIdList(id: string | null | undefined, recordingIds: (string | null)[]) {
+  const normalized = readRecordingMbid(id);
+  return normalized !== null && recordingIds.includes(normalized);
+}
+
+// A release track and a file are the same place on the release when nothing
+// contradicts them, a known length agrees within the selection window, and
+// something names the recording: its ID, its title with its length or its
+// place, or, for a file with no readable title from the release's artist,
+// its place and length.
+function judgePair(
+  context: JudgeContext,
+  entry: TrackEntry,
+  trackIndex: number,
+  file: ReleaseListingFile,
+  fileIndex: number,
+): PairEdge {
+  const { listing, policy, labelArtists, artistVouched, ordered, fileTitles, labels } = context;
+  const { track } = entry;
+  const fileTitle = fileTitles[fileIndex] ?? titleFacts(file.title);
+  const titled = entry.titles.some((title) => readsAsTitle(title, fileTitle));
+  const sameRecording = matchesRecordingIdList(file.recordingMbid, entry.recordingIds);
+  const sameIsrc = matchesRecordingIdList(file.isrcRecordingMbid, entry.recordingIds);
+  const similarTitle = entry.titles.some(
+    (title) =>
+      readsAsTitle(title, fileTitle) &&
+      keySimilarity(title.key, fileTitle.key) >= policy.minTitleSimilarity,
+  );
+  if (titled && !similarTitle && !sameRecording && !sameIsrc) {
+    return buildBlockedPairEdge(fileIndex, trackIndex, ["title"], false, null);
+  }
+  const position = comparePosition(track, file, ordered ? trackIndex + 1 : null);
+  if (position === "different" && !sameIsrc) {
+    return buildBlockedPairEdge(
+      fileIndex,
+      trackIndex,
+      ["position"],
+      similarTitle || sameRecording,
+      position,
+    );
+  }
+  const candidate = fileCandidate(listing, file, labelArtists);
+  const comparison = compareRecording(
+    entry.request,
+    titled ? candidate : { ...candidate, title: null, versionTitle: file.title },
+    policy,
+    entry.prepared,
+    labels,
+  );
+  return scoreMatchedPairEdge({
+    fileIndex,
+    trackIndex,
+    file,
+    trackTitle: track.title,
+    position,
+    titled,
+    sameIsrc,
+    artistVouched,
+    policy,
+    comparison,
+  });
 }
 
 // A file that names a track at its place but missed the selection window, or
@@ -426,15 +559,97 @@ function labelRejection(
       })
     : null;
   if (product) return { reason: "other-product", markers: [product] };
-  if (artistConflict(listing.artistLabel, performers, policy))
+  if (artistConflict(listing.artistLabel, performers, policy)) {
     return { reason: "artist-conflict", markers: [] };
+  }
   const variants = labelVariants(prepared, listing);
-  if (variants.length) return { reason: "unrequested-variant", markers: variants };
+  if (variants.length) {
+    return { reason: "unrequested-variant", markers: variants };
+  }
   const albums = [listing.albumLabel, ...listing.files.map((file) => file.album)].filter(Boolean);
   if ([...new Set(albums)].some((album) => albumConflict(album, manifest, performers, policy))) {
     return { reason: "album-conflict", markers: [] };
   }
   return null;
+}
+
+function classifyUnassignedReleaseFiles(params: {
+  unassignedFileIndexes: number[];
+  edges: PairEdge[][];
+  judged: PairEdge[][];
+  missing: number[];
+  copiesForTrack: number[][];
+  policy: Policy;
+}) {
+  const { unassignedFileIndexes, edges, judged, missing, copiesForTrack, policy } = params;
+  const extras: number[] = [];
+  for (const fileIndex of unassignedFileIndexes) {
+    const copyOf = edges
+      .flatMap((trackEdges) => trackEdges)
+      .filter((edge) => edge.fileIndex === fileIndex && edge.sameSong)
+      .map((edge) => edge.trackIndex);
+    const [onlyCopyOf] = copyOf;
+    if (copyOf.length === 1 && onlyCopyOf !== undefined) {
+      copiesForTrack[onlyCopyOf]?.push(fileIndex);
+    }
+    // A paired track's song whose length misses the window, such as a VBR
+    // MP3 beside its FLAC, is another copy, though not one to download.
+    const unverified = judged.some(
+      (trackEdges, trackIndex) =>
+        failedPairing(trackEdges[fileIndex], policy) &&
+        (missing.includes(trackIndex) || trackEdges[fileIndex]?.sameSong === true),
+    );
+    if (copyOf.length === 0 && !unverified) extras.push(fileIndex);
+  }
+  return extras;
+}
+
+function buildReleaseJudgeContext(
+  manifest: ReleaseManifest,
+  listing: ReleaseListing,
+  performers: string[],
+  policy: Policy,
+): JudgeContext {
+  const files = listing.files || [];
+  const artistVouched =
+    Boolean(listing.artistLabel) &&
+    !isVariousArtistsCredit(listing.artistLabel) &&
+    namesArtist(listing.artistLabel, performers, policy.minArtistSimilarity);
+  return {
+    listing: { ...listing, files },
+    policy,
+    labelArtists: artistVouched ? [listing.artistLabel] : [],
+    artistVouched,
+    ordered: manifest.tracks.every((track) => Number(track.trackNumber) > 0),
+    fileTitles: files.map((file) => titleFacts(file.title)),
+    labels: new Map(),
+  };
+}
+
+function hasMultipleImplausibleFiles(edges: PairEdge[][]) {
+  // A peer who shares generated silence at the release's lengths mixes it
+  // with real files, so two such copies of release tracks condemn the folder.
+  // One is a damaged or silent track, which the download check refuses alone.
+  return (
+    new Set(
+      edges.flatMap((trackEdges) =>
+        trackEdges.filter((edge) => edge.implausible).map((edge) => edge.fileIndex),
+      ),
+    ).size > 1
+  );
+}
+
+function buildAssignedTrackMappings(
+  trackCount: number,
+  pairs: { trackIndex: number; fileIndex: number; score: number }[],
+) {
+  const fileForTrack: (number | null)[] = Array.from({ length: trackCount }, () => null);
+  for (const pair of pairs) fileForTrack[pair.trackIndex] = pair.fileIndex;
+  const copiesForTrack: number[][] = fileForTrack.map((fileIndex) =>
+    fileIndex == null ? [] : [fileIndex],
+  );
+  const fit = pairs.length ? pairs.reduce((sum, pair) => sum + pair.score, 0) / pairs.length : 0;
+  return { fileForTrack, copiesForTrack, fit };
 }
 
 // Judges whether a listing holds the requested release: every track of the
@@ -447,22 +662,10 @@ export function judgeRelease(
   listing: ReleaseListing,
   policy: Policy = MATCH_POLICY,
 ) {
-  const files = listing.files || [];
   const performers = performerNames(manifest);
-  const artistVouched =
-    Boolean(listing.artistLabel) &&
-    !isVariousArtistsCredit(listing.artistLabel) &&
-    namesArtist(listing.artistLabel, performers, policy.minArtistSimilarity);
   const prepared = preparedRequest(manifest);
-  const context: JudgeContext = {
-    listing: { ...listing, files },
-    policy,
-    labelArtists: artistVouched ? [listing.artistLabel] : [],
-    artistVouched,
-    ordered: manifest.tracks.every((track) => Number(track.trackNumber) > 0),
-    fileTitles: files.map((file) => titleFacts(file.title)),
-    labels: new Map(),
-  };
+  const context = buildReleaseJudgeContext(manifest, listing, performers, policy);
+  const { files } = context.listing;
   const judged = prepared.tracks.map((entry, trackIndex) =>
     files.map((file, fileIndex) => judgePair(context, entry, trackIndex, file, fileIndex)),
   );
@@ -472,45 +675,22 @@ export function judgeRelease(
       .sort((left, right) => right.score - left.score || left.fileIndex - right.fileIndex),
   );
   const assignment = pairTracksWithFiles(edges, files.length);
-  const fileForTrack: (number | null)[] = manifest.tracks.map(() => null);
-  for (const pair of assignment.pairs) fileForTrack[pair.trackIndex] = pair.fileIndex;
-
-  const copiesForTrack: number[][] = fileForTrack.map((fileIndex) =>
-    fileIndex == null ? [] : [fileIndex],
+  const { fileForTrack, copiesForTrack, fit } = buildAssignedTrackMappings(
+    manifest.tracks.length,
+    assignment.pairs,
   );
   const missing = assignment.unassignedTrackIndexes;
-  const extras: number[] = [];
-  for (const fileIndex of assignment.unassignedFileIndexes) {
-    const copyOf = edges
-      .flatMap((trackEdges) => trackEdges)
-      .filter((edge) => edge.fileIndex === fileIndex && edge.sameSong)
-      .map((edge) => edge.trackIndex);
-    const [onlyCopyOf] = copyOf;
-    if (copyOf.length === 1 && onlyCopyOf !== undefined)
-      copiesForTrack[onlyCopyOf]?.push(fileIndex);
-    // A paired track's song whose length misses the window, such as a VBR
-    // MP3 beside its FLAC, is another copy, though not one to download.
-    const unverified = judged.some(
-      (trackEdges, trackIndex) =>
-        failedPairing(trackEdges[fileIndex], policy) &&
-        (missing.includes(trackIndex) || trackEdges[fileIndex]?.sameSong === true),
-    );
-    if (copyOf.length === 0 && !unverified) extras.push(fileIndex);
-  }
-  const fit = assignment.pairs.length
-    ? assignment.pairs.reduce((sum, pair) => sum + pair.score, 0) / assignment.pairs.length
-    : 0;
+  const extras = classifyUnassignedReleaseFiles({
+    unassignedFileIndexes: assignment.unassignedFileIndexes,
+    edges,
+    judged,
+    missing,
+    copiesForTrack,
+    policy,
+  });
 
   const label = labelRejection(manifest, prepared.label, context.listing, performers, policy);
-  // A peer who shares generated silence at the release's lengths mixes it
-  // with real files, so two such copies of release tracks condemn the folder.
-  // One is a damaged or silent track, which the download check refuses alone.
-  const implausible =
-    new Set(
-      edges.flatMap((trackEdges) =>
-        trackEdges.filter((edge) => edge.implausible).map((edge) => edge.fileIndex),
-      ),
-    ).size > 1;
+  const implausible = hasMultipleImplausibleFiles(edges);
   const unplaced = judged.filter((_, trackIndex) => missing.includes(trackIndex)).flat();
   const markers = [...new Set([...(label?.markers || []), ...variantMarkers(unplaced)])];
   if (!label && !implausible && missing.length === 0) {
@@ -551,6 +731,8 @@ export function releaseHolds(
   policy: Policy = MATCH_POLICY,
 ) {
   const verdict = judgeRelease(manifest, listing, policy);
-  if (verdict.kind !== "exact" && verdict.reason !== "missing-tracks") return false;
+  if (verdict.kind !== "exact" && verdict.reason !== "missing-tracks") {
+    return false;
+  }
   return verdict.fileForTrack[index] != null;
 }

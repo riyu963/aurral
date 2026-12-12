@@ -1,3 +1,4 @@
+import { finalizeQualityUpgradeFailure } from "./qualityUpgradeOutcome.ts";
 import { isRecord } from "../../lib/isRecord.ts";
 import type { PipelinePayload } from "./downloadPipeline.ts";
 import path from "node:path";
@@ -14,8 +15,6 @@ import {
   type JobFields,
 } from "./downloadJobs/downloadTracker.ts";
 import { assignDownloadedAlbumFiles } from "./albumReleaseAssignment.ts";
-import { recordDownloadHistory } from "./downloadHistory.ts";
-import { recordSlskdTransferOutcome } from "./slskdTransferHistory.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
 import {
@@ -39,11 +38,13 @@ import {
 } from "./downloadJobs/downloadCancellation.ts";
 import { downloadDestinationForJob } from "./downloadJobs/downloadOwnership.ts";
 import { attemptRelease } from "./releaseResolver.ts";
+import { recordAlbumFileRejections } from "./downloadHistory.ts";
 
 type AlbumGrabCandidate = { raw?: unknown; releaseVerified?: unknown };
 
 type AlbumGrabPayload = Parameters<typeof recordAlbumGrabPhase>[0] & {
   downloadAttemptId?: string | null;
+  albumResearch?: boolean;
   heldForReview?: HeldForReviewDraft | null;
   candidate?: AlbumGrabCandidate | null;
   candidates?: AlbumGrabCandidate[];
@@ -53,8 +54,7 @@ type AlbumGrabPayload = Parameters<typeof recordAlbumGrabPhase>[0] & {
 const NOT_IN_ALBUM_REASON = "Track was not in the album download";
 const NO_RELEASE_FILLED_REASON = "No release from this source filled the missing tracks";
 
-const albumGroupJobIds = (payload: AlbumGrabPayload) =>
-  payload?.albumGroupJobIds || [payload?.jobId];
+const albumGroupJobIds = (payload: AlbumGrabPayload) => payload.albumGroupJobIds || [payload.jobId];
 
 const sameRequest = (job: DownloadJob, leader: DownloadJob) =>
   leader.upgradeForJobId
@@ -106,60 +106,6 @@ export function deniedAlbumSources(jobs: JobFields<"deniedRemoteSources">[], sou
     ),
   );
 }
-
-type AlbumFileRejection = { jobId: string; reason: string; filePath: string | null };
-
-// Rejected album files count against the Soulseek user who shared them, like a rejected track
-// download: one strike per bad file, or one for the whole folder when the release itself failed.
-// Each rejection also goes into the download history.
-export function recordAlbumFileRejections(
-  payload: AlbumGrabPayload,
-  source: string,
-  rejected: AlbumFileRejection[],
-) {
-  if (rejected.length === 0) return;
-  const candidate = getPayloadCandidate(payload);
-  const raw = isRecord(candidate?.raw) ? candidate.raw : null;
-  const user = typeof raw?.user === "string" ? raw.user : null;
-  const files = Array.isArray(raw?.files) ? raw.files.filter(isRecord) : [];
-  const remoteFile = (jobId: string, filePath: string | null) => {
-    const listed = files.find((entry) => entry.jobId === jobId)?.file;
-    if (typeof listed === "string") return listed;
-    return filePath ? path.basename(filePath) : null;
-  };
-  const soulseek = source === "soulseek" || source === "slskd";
-  const historySource = soulseek ? "slskd" : source;
-  const releaseTitle = typeof raw?.title === "string" ? raw.title : null;
-  let releaseCounted = false;
-  for (const { jobId, reason, filePath } of rejected) {
-    const job = downloadTracker.getJob(jobId);
-    const file = remoteFile(jobId, filePath);
-    recordDownloadHistory("rejected", job ?? { id: jobId }, {
-      source: historySource,
-      remoteUsername: soulseek ? user : null,
-      remoteFilename: file,
-      releaseTitle: soulseek ? null : releaseTitle,
-      reason,
-    });
-    if (!soulseek || !user) continue;
-    if (!filePath) {
-      if (releaseCounted) continue;
-      releaseCounted = true;
-    }
-    recordSlskdTransferOutcome({
-      job,
-      candidate: { raw: { user, file: filePath ? file : albumFolder(files) } },
-      status: "validation_failed",
-      reason,
-      sourcePath: filePath,
-    });
-  }
-}
-
-const albumFolder = (files: Record<string, unknown>[]) => {
-  const first = files.find((entry) => typeof entry.file === "string")?.file;
-  return typeof first === "string" ? first.replace(/[\\/][^\\/]*$/, "") : null;
-};
 
 // Blocks the attempted release for every track it did not fill. Each source
 // decides whether the exclusion also applies to individual track downloads.
@@ -221,13 +167,17 @@ export async function nextAlbumSource(payload: PipelinePayload, reason = NO_RELE
   return next ? regroupAlbumGrab(next, remaining) : null;
 }
 
-function giveBack(
+async function giveBack(
   payload: AlbumGrabPayload,
   jobs: DownloadJob[],
   reason: string | null,
   reasons = new Map<string, string>(),
   options: { asRetryCycle?: boolean } = {},
 ) {
+  if (payload.albumResearch) {
+    for (const job of jobs) await finalizeQualityUpgradeFailure(job, reasons.get(job.id) || reason);
+    return;
+  }
   let released = false;
   for (const job of jobs) {
     released =
@@ -240,12 +190,12 @@ function giveBack(
 
 // The attempt tried its release for these tracks, so each searches for
 // itself from now on.
-export function releaseAlbumGrabJobs(
+export async function releaseAlbumGrabJobs(
   payload: AlbumGrabPayload,
   reason: string | null = null,
   reasons = new Map<string, string>(),
 ) {
-  giveBack(
+  await giveBack(
     payload,
     heldAlbumGrabJobs(payload).filter((job) => job.id !== payload.jobId),
     reason,
@@ -255,24 +205,28 @@ export function releaseAlbumGrabJobs(
 
 // The attempt ended before its source judged the release, so these tracks
 // can still start another attempt.
-export function returnUntriedAlbumGrabJobs(
+export async function returnUntriedAlbumGrabJobs(
   payload: AlbumGrabPayload,
   jobs: DownloadJob[],
   reason: string,
   { retry = false } = {},
 ) {
   for (const job of jobs) downloadTracker.setAlbumGrabAttempted(job.id, false);
-  giveBack(payload, jobs, reason, new Map(), { asRetryCycle: retry });
+  await giveBack(payload, jobs, reason, new Map(), { asRetryCycle: retry });
 }
 
-export function fallbackAlbumGrabToTracks<Payload extends AlbumGrabPayload>(
+export async function fallbackAlbumGrabToTracks<Payload extends AlbumGrabPayload>(
   payload: Payload,
   reason: string | null = null,
   reasons = new Map<string, string>(),
 ) {
   recordAlbumGrabPhase(payload, reason || "Album attempt ended; searching for missing tracks");
   downloadTracker.endUpgradeReleaseDownload(payload.downloadAttemptId);
-  releaseAlbumGrabJobs(payload, reason, reasons);
+  if (payload.albumResearch) {
+    await giveBack(payload, heldAlbumGrabJobs(payload), reason, reasons);
+    return null;
+  }
+  await releaseAlbumGrabJobs(payload, reason, reasons);
   return {
     ...payload,
     albumGrab: false,
@@ -301,17 +255,158 @@ export function fallbackAlbumGrabToTracks<Payload extends AlbumGrabPayload>(
   };
 }
 
+type AssignedAlbumMatch = Awaited<
+  ReturnType<typeof assignDownloadedAlbumFiles>
+>["accepted"][number];
+
+const orNull = <T>(value: T | null | undefined) => value ?? null;
+
+function buildAlbumGrabMetadata(payloadJobId: string, importedSource: string) {
+  const grabLeader = downloadTracker.getJob(payloadJobId);
+  return {
+    downloadSource: grabLeader?.downloadSource || importedSource,
+    downloadClient: grabLeader?.downloadClient || importedSource,
+    releaseGuid: orNull(grabLeader?.releaseGuid),
+    releaseTitle: orNull(grabLeader?.releaseTitle),
+    indexerId: orNull(grabLeader?.indexerId),
+    indexerName: orNull(grabLeader?.indexerName),
+    remoteUsername: orNull(grabLeader?.remoteUsername),
+  };
+}
+
+async function commitAcceptedAlbumTrack({
+  payloadJobId,
+  peerPayload,
+  job,
+  match,
+  playlistRoot,
+  source,
+  albumMetadata,
+  inPlace,
+  preserveSource,
+  album,
+}: {
+  payloadJobId: string;
+  peerPayload: PipelinePayload & { destination: string };
+  job: DownloadJob;
+  match: AssignedAlbumMatch;
+  playlistRoot: string;
+  source: string;
+  albumMetadata: ReturnType<typeof buildAlbumGrabMetadata>;
+  inPlace: boolean;
+  preserveSource: boolean;
+  album: string | null;
+}) {
+  const ext = path.extname(match.filePath).toLowerCase() || ".flac";
+  const destination = joinUnderRoot(playlistRoot, peerPayload.destination);
+  const placed = match.trackNumber
+    ? { ...job, trackNumber: match.trackNumber, discNumber: match.discNumber }
+    : job;
+  const finalPath = path.join(destination, buildTrackFileName(placed, ext));
+  return withPipelineCommitLock(peerPayload, async () => {
+    const committedFinalPath = inPlace
+      ? match.filePath
+      : await commitDownloadedFile(match.filePath, finalPath, { preserveSource });
+    if (!inPlace) {
+      await writeImportedFileMetadata(committedFinalPath, buildResolvedJobTrack(placed), {
+        source,
+        jobId: job.id,
+      });
+    }
+    if (job.id !== payloadJobId || !job.downloadSource) {
+      downloadTracker.updateDownloadMetadata(job.id, albumMetadata);
+    }
+    const currentJob = downloadTracker.getJob(job.id) ?? job;
+    return finalizePipelineJobSuccess({
+      downloadTracker,
+      job: currentJob,
+      committedFinalPath,
+      inPlace,
+      album,
+      quality: match.validation.quality,
+    });
+  });
+}
+
+async function importAcceptedAlbumTrack({
+  payload,
+  match,
+  playlistRoot,
+  source,
+  importedSource,
+  albumMetadata,
+  inPlace,
+  preserveSource,
+  album,
+  onImported,
+  reasons,
+}: {
+  payload: PipelinePayload;
+  match: AssignedAlbumMatch;
+  playlistRoot: string;
+  source: string;
+  importedSource: string;
+  albumMetadata: ReturnType<typeof buildAlbumGrabMetadata>;
+  inPlace: boolean;
+  preserveSource: boolean;
+  album: string | null;
+  onImported?: () => void;
+  reasons: Map<string, string>;
+}) {
+  const job = downloadTracker.getJob(match.jobId);
+  if (!job || (job.status !== "pending" && job.status !== "downloading")) return;
+  const peerPayload = {
+    ...payload,
+    jobId: job.id,
+    playlistId: job.playlistId || job.playlistType,
+    playlistGeneration: job.playlistGeneration,
+    destination: downloadDestinationForJob(job),
+  };
+  if (!isPipelinePayloadActive(peerPayload)) return;
+  try {
+    const committed = await commitAcceptedAlbumTrack({
+      payloadJobId: payload.jobId,
+      peerPayload,
+      job,
+      match,
+      playlistRoot,
+      source,
+      albumMetadata,
+      inPlace,
+      preserveSource,
+      album,
+    });
+    if (committed.cancelled) return;
+    onImported?.();
+    const updatedJob = downloadTracker.getJob(job.id);
+    if (updatedJob?.status === "done") recordAlbumTrackState(updatedJob, importedSource);
+  } catch (error) {
+    reasons.set(job.id, "Album file import failed");
+    logger.warn(source, "Album file import failed", {
+      jobId: job.id,
+      reason: safeLogDiagnostic(error),
+    });
+  }
+}
+
+async function finalizeAlbumGrabOutcome<Payload extends PipelinePayload>(
+  payload: Payload,
+  resetFields: Record<string, unknown>,
+  reasons: Map<string, string>,
+) {
+  const next = continueAlbumGrab(payload, resetFields) || (await nextAlbumSource(payload));
+  if (next) return next;
+  const leader = downloadTracker.getJob(payload.jobId);
+  if (leader?.status === "done") {
+    await releaseAlbumGrabJobs(payload, NOT_IN_ALBUM_REASON, reasons);
+    return null;
+  }
+  return fallbackAlbumGrabToTracks(payload, NOT_IN_ALBUM_REASON, reasons);
+}
+
 export async function finishAlbumGrab<Payload extends PipelinePayload>(
   payload: Payload,
-  {
-    filePaths,
-    inPlace = false,
-    preserveSource = false,
-    source,
-    album = null,
-    resetFields = {},
-    onImported,
-  }: {
+  options: {
     filePaths?: string[];
     inPlace?: boolean;
     preserveSource?: boolean;
@@ -321,6 +416,11 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
     onImported?: () => void;
   },
 ) {
+  const { filePaths, source, onImported } = options;
+  const inPlace = Boolean(options.inPlace);
+  const preserveSource = Boolean(options.preserveSource);
+  const album = orNull(options.album);
+  const resetFields = options.resetFields ?? {};
   const jobs = albumGrabJobs(payload);
   if (jobs.length === 0) return null;
   recordAlbumGrabQueued(payload, jobs);
@@ -336,7 +436,12 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
     manifest,
     verified: getPayloadCandidate<AlbumGrabCandidate>(payload)?.releaseVerified === true,
   });
-  recordAlbumFileRejections(payload, source, assigned.rejected);
+  recordAlbumFileRejections(
+    getPayloadCandidate<AlbumGrabCandidate>(payload)?.raw,
+    source,
+    jobs,
+    assigned.rejected,
+  );
   if (assigned.rejected.length > 0) {
     logger.info(source, "Album files failed verification", {
       jobId: payload.jobId,
@@ -352,78 +457,24 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
   );
   const playlistRoot = resolveDownloadRoot();
   const importedSource = source === "soulseek" ? "slskd" : source;
-  const grabLeader = downloadTracker.getJob(payload.jobId);
-  const albumMetadata = {
-    downloadSource: grabLeader?.downloadSource || importedSource,
-    downloadClient: grabLeader?.downloadClient || importedSource,
-    releaseGuid: grabLeader?.releaseGuid ?? null,
-    releaseTitle: grabLeader?.releaseTitle ?? null,
-    indexerId: grabLeader?.indexerId ?? null,
-    indexerName: grabLeader?.indexerName ?? null,
-    remoteUsername: grabLeader?.remoteUsername ?? null,
-  };
+  const albumMetadata = buildAlbumGrabMetadata(payload.jobId, importedSource);
   for (const match of assigned.accepted) {
-    const job = downloadTracker.getJob(match.jobId);
-    if (!job || !["pending", "downloading"].includes(job.status)) continue;
-    const peerPayload = {
-      ...payload,
-      jobId: job.id,
-      playlistId: job.playlistId || job.playlistType,
-      playlistGeneration: job.playlistGeneration,
-      destination: downloadDestinationForJob(job),
-    };
-    if (!isPipelinePayloadActive(peerPayload)) continue;
-    try {
-      const ext = path.extname(match.filePath).toLowerCase() || ".flac";
-      const destination = joinUnderRoot(playlistRoot, peerPayload.destination);
-      const placed = match.trackNumber
-        ? { ...job, trackNumber: match.trackNumber, discNumber: match.discNumber }
-        : job;
-      const finalPath = path.join(destination, buildTrackFileName(placed, ext));
-      const committed = await withPipelineCommitLock(peerPayload, async () => {
-        const committedFinalPath = inPlace
-          ? match.filePath
-          : await commitDownloadedFile(match.filePath, finalPath, { preserveSource });
-        if (!inPlace)
-          await writeImportedFileMetadata(committedFinalPath, buildResolvedJobTrack(placed), {
-            source,
-            jobId: job.id,
-          });
-        if (job.id !== payload.jobId || !job.downloadSource) {
-          downloadTracker.updateDownloadMetadata(job.id, albumMetadata);
-        }
-        const currentJob = downloadTracker.getJob(job.id) ?? job;
-        return finalizePipelineJobSuccess({
-          downloadTracker,
-          job: currentJob,
-          committedFinalPath,
-          inPlace,
-          album,
-          quality: match.validation.quality,
-          audioOk: match.validation.audioOk === true,
-        });
-      });
-      if (committed.cancelled) continue;
-      onImported?.();
-      const updatedJob = downloadTracker.getJob(job.id);
-      if (updatedJob?.status === "done") recordAlbumTrackState(updatedJob, importedSource);
-    } catch (error) {
-      reasons.set(job.id, "Album file import failed");
-      logger.warn(source, "Album file import failed", {
-        jobId: job.id,
-        reason: safeLogDiagnostic(error),
-      });
-    }
+    await importAcceptedAlbumTrack({
+      payload,
+      match,
+      playlistRoot,
+      source,
+      importedSource,
+      albumMetadata,
+      inPlace,
+      preserveSource,
+      album,
+      onImported,
+      reasons,
+    });
   }
   if (assigned.accepted.length === 0 || (filePaths || []).length > assigned.unreadableCount) {
     blockAlbumGrabSource(payload, albumGrabJobs(payload));
   }
-  const next = continueAlbumGrab(payload, resetFields) || (await nextAlbumSource(payload));
-  if (next) return next;
-  const leader = downloadTracker.getJob(payload.jobId);
-  if (leader?.status === "done") {
-    releaseAlbumGrabJobs(payload, NOT_IN_ALBUM_REASON, reasons);
-    return null;
-  }
-  return fallbackAlbumGrabToTracks(payload, NOT_IN_ALBUM_REASON, reasons);
+  return finalizeAlbumGrabOutcome(payload, resetFields, reasons);
 }

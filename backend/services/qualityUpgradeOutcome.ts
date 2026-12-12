@@ -10,7 +10,6 @@ import { adoptLibraryFileIdentity } from "./libraryFiles/fileIdentity.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
-import { rememberCheckedDownload } from "./audioIntegrityScan.ts";
 import { removeSidecars, transferSidecars } from "./libraryFiles/fileTransfer.ts";
 
 type AudioQuality = ReturnType<typeof classifyAudioQuality>;
@@ -59,7 +58,6 @@ export async function finalizeQualityUpgradeSuccess(
   upgradeJob: QualityJob,
   finalPath: string,
   quality: AudioQuality | null | undefined,
-  { audioOk = false }: { audioOk?: boolean } = {},
 ) {
   const original = downloadTracker.getJob(upgradeJob.upgradeForJobId);
   if (!original?.finalPath) {
@@ -90,7 +88,6 @@ export async function finalizeQualityUpgradeSuccess(
       });
     });
   }
-  if (audioOk) await rememberCheckedDownload(upgradedPath);
   recordDownloadHistory("upgraded", downloadTracker.getJob(upgradeJob.id), {
     finalPath: upgradedPath,
     quality,
@@ -127,11 +124,11 @@ export async function finalizeQualityUpgradeFailure(
   upgradeJob: QualityJob,
   message?: string | null,
 ) {
-  const original = downloadTracker.getJob(upgradeJob?.upgradeForJobId);
-  if (original && !upgradeJob?.manualReplacementSearch) {
+  const original = downloadTracker.getJob(upgradeJob.upgradeForJobId);
+  if (original && !upgradeJob.manualReplacementSearch) {
     downloadTracker.markQualityUpgradeChecked(original.id);
   }
-  if (upgradeJob?.id) downloadTracker.removeJob(upgradeJob.id);
+  if (upgradeJob.id) downloadTracker.removeJob(upgradeJob.id);
   if (!original) return;
   recordTrackJobActivity({
     jobId: upgradeJob.id,

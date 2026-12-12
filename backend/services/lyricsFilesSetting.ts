@@ -4,6 +4,7 @@
 
 import { db } from "../config/db-sqlite.ts";
 import type { SettingsRow } from "../db/rows.ts";
+import { libraryFolderOwner } from "./libraryFolders.ts";
 
 const KEY = "lyrics:saveFiles";
 
@@ -19,3 +20,7 @@ export const savesLyricsFiles = () => read.get(KEY)?.value !== "false";
 export function setSavesLyricsFiles(on: boolean) {
   write.run(KEY, on ? "true" : "false");
 }
+
+/** Who owns the folder a lyrics file would go in; nobody while saving lyrics files is off. */
+export const lyricsFolderOwner = (filePath: string) =>
+  savesLyricsFiles() ? libraryFolderOwner(filePath) : null;

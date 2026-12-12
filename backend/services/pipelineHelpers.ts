@@ -10,7 +10,6 @@ import {
 import { recordRequestGroupDownloaded } from "./aurralHistoryRequests.ts";
 import { emitPluginEvent } from "./plugins/pluginEvents.ts";
 import { recordDownloadHistory } from "./downloadHistory.ts";
-import { rememberCheckedDownload } from "./audioIntegrityScan.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { logger } from "./logger.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
@@ -61,7 +60,7 @@ export function buildNextCandidatePayload(
     ...payload,
     phase: "download" as const,
     candidate: null,
-    candidateIndex: Number(payload?.candidateIndex || 0) + 1,
+    candidateIndex: Number(payload.candidateIndex || 0) + 1,
     pollAttempts: 0,
     ...sourceResetFields,
   };
@@ -161,10 +160,65 @@ type PipelineJobSuccessOptions = {
   inPlace?: boolean;
   album?: string | null;
   quality?: ReturnType<typeof classifyAudioQuality> | null;
-  // The download's audio passed the integrity check before it was filed.
-  audioOk?: boolean;
   onSuccess?: () => unknown;
 };
+
+async function runCommittedTrackPostActions(
+  job: PipelineSuccessJob,
+  committedFinalPath: string,
+  albumName: string | null | undefined,
+) {
+  if (!committedFinalPath) return;
+  if (job.trackName && job.artistName) {
+    const { saveSidecarLyrics } = await import("./lyricsService.ts");
+    void saveSidecarLyrics(committedFinalPath, {
+      artist: job.artistName,
+      title: job.trackName,
+      album: albumName,
+    }).catch((error: unknown) =>
+      logger.warn("lyrics", "Could not save the track's lyrics", {
+        path: committedFinalPath,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+  scheduleLibraryScan({
+    includeReadOnly: false,
+    changedPaths: [committedFinalPath],
+  });
+  void import("./managedSlskd.ts")
+    .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
+    .catch(() => undefined);
+}
+
+async function notifyCompletedTrack(
+  job: PipelineSuccessJob,
+  committedFinalPath: string,
+  albumName: string | null | undefined,
+) {
+  emitPluginEvent("download.finished", {
+    track: {
+      title: job.trackName,
+      artist: job.artistName,
+      album: albumName || null,
+      mbid: job.trackMbid ?? null,
+      path: committedFinalPath,
+    },
+    source: job.downloadSource ?? null,
+  });
+  if (committedFinalPath) {
+    const { notifyTrackAdded } = await import("./notificationService.ts");
+    notifyTrackAdded({
+      trackName: job.trackName,
+      artistName: job.artistName,
+      albumName,
+      filePath: committedFinalPath,
+    });
+  }
+  if (job.requestGroupId && committedFinalPath) {
+    await recordRequestGroupDownloaded(job.requestGroupId, committedFinalPath);
+  }
+}
 
 export async function recordPipelineJobSuccess({
   downloadTracker,
@@ -173,79 +227,31 @@ export async function recordPipelineJobSuccess({
   inPlace = false,
   album,
   quality,
-  audioOk = false,
   onSuccess,
 }: PipelineJobSuccessOptions) {
   if (job.upgradeForJobId) {
     if (onSuccess) await onSuccess();
-    await finalizeQualityUpgradeSuccess(job, committedFinalPath, quality, { audioOk });
+    await finalizeQualityUpgradeSuccess(job, committedFinalPath, quality);
     return false;
   }
-  if (
-    downloadTracker.setDone(
-      job.id,
-      committedFinalPath,
-      job.albumName || album,
-      inPlace ? committedFinalPath : null,
-    ) === false
-  )
-    return false;
+  const albumName = job.albumName || album;
+  const markedDone = downloadTracker.setDone(
+    job.id,
+    committedFinalPath,
+    albumName,
+    inPlace ? committedFinalPath : null,
+  );
+  if (markedDone === false) return false;
   if (quality) downloadTracker.updateQuality(job.id, quality);
-  if (audioOk) await rememberCheckedDownload(committedFinalPath);
   recordDownloadHistory("downloaded", downloadTracker.getJob(job.id), {
     finalPath: committedFinalPath,
     quality,
   });
 
-  if (committedFinalPath && job.trackName && job.artistName) {
-    const { saveSidecarLyrics } = await import("./lyricsService.ts");
-    void saveSidecarLyrics(committedFinalPath, {
-      artist: job.artistName,
-      title: job.trackName,
-      album: job.albumName || album,
-    }).catch((error: unknown) =>
-      logger.warn("lyrics", "Could not save the track's lyrics", {
-        path: committedFinalPath,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  }
-
-  if (committedFinalPath) {
-    scheduleLibraryScan({
-      includeReadOnly: false,
-      changedPaths: [committedFinalPath],
-    });
-    void import("./managedSlskd.ts")
-      .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
-      .catch(() => undefined);
-  }
-
+  await runCommittedTrackPostActions(job, committedFinalPath, albumName);
   if (onSuccess) await onSuccess();
-  emitPluginEvent("download.finished", {
-    track: {
-      title: job.trackName ?? null,
-      artist: job.artistName ?? null,
-      album: job.albumName || album || null,
-      mbid: job.trackMbid ?? null,
-      path: committedFinalPath,
-    },
-    source: job.downloadSource ?? null,
-  });
-
-  if (committedFinalPath) {
-    const { notifyTrackAdded } = await import("./notificationService.ts");
-    notifyTrackAdded({
-      trackName: job.trackName,
-      artistName: job.artistName,
-      albumName: job.albumName || album,
-      filePath: committedFinalPath,
-    });
-  }
-
   recordTrackJobCompleted(downloadTracker.getJob(job.id) ?? job);
-  if (job.requestGroupId && committedFinalPath)
-    await recordRequestGroupDownloaded(job.requestGroupId, committedFinalPath);
+  await notifyCompletedTrack(job, committedFinalPath, albumName);
   return true;
 }
 

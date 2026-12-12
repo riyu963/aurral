@@ -7,8 +7,7 @@ import { asAppError } from "../../lib/errors.ts";
 import { getSong, resolveStreamPath } from "./subsonicLibraryService.ts";
 import { lrclibGetLyrics } from "./apiClients/lrclib.ts";
 import { parseFriendMediaPath } from "./friendLibraries/friendLibraryStore.ts";
-import { libraryFolderOwner } from "./libraryFolders.ts";
-import { savesLyricsFiles } from "./lyricsFilesSetting.ts";
+import { lyricsFolderOwner } from "./lyricsFilesSetting.ts";
 
 type LyricLine = { start?: number; value: string };
 type Lyrics = { lang: string; synced: boolean; offset?: number; line: LyricLine[] };
@@ -24,11 +23,8 @@ const WORD_TIMESTAMP = / ?<\d+:[0-5]\d(?:\.\d{1,3})?> ?/g;
 const withoutWordTimestamps = (text: string) =>
   text.replace(WORD_TIMESTAMP, (stamp) => (stamp.trim() === stamp ? "" : " "));
 
-function textLyrics(text: string | undefined): Omit<Lyrics, "lang"> | null {
-  const lines = withoutWordTimestamps(String(text || ""))
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/);
-  const timed = [];
+function parseTimedLyrics(lines: string[]) {
+  const timed: { start: number; value: string }[] = [];
   let offset = 0;
   for (const line of lines) {
     const offsetTag = /\[offset:([+-]?\d+)\]/i.exec(line);
@@ -44,9 +40,15 @@ function textLyrics(text: string | undefined): Omit<Lyrics, "lang"> | null {
       });
     }
   }
-  if (timed.length) {
-    return { synced: true, offset, line: timed.sort((a, b) => a.start - b.start) };
-  }
+  return timed.length ? { offset, line: timed.sort((a, b) => a.start - b.start) } : null;
+}
+
+function textLyrics(text: string | undefined): Omit<Lyrics, "lang"> | null {
+  const lines = withoutWordTimestamps(String(text || ""))
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/);
+  const timed = parseTimedLyrics(lines);
+  if (timed) return { synced: true, ...timed };
   const line = lines
     .filter((value) => !/^\s*\[[a-z]+:.*\]\s*$/i.test(value))
     .map((value) => ({ value: value.trim() }));
@@ -60,15 +62,20 @@ function embeddedLyrics(tag: ILyricsTag): Omit<Lyrics, "lang"> | null {
   if (synchronized.length) {
     const synced =
       tag.timeStampFormat === 2 &&
-      synchronized.every((entry) => Number.isFinite(entry.timestamp) && entry.timestamp! >= 0);
-    const line = synchronized.map((entry) => {
+      synchronized.every(
+        (entry) =>
+          typeof entry.timestamp === "number" &&
+          Number.isFinite(entry.timestamp) &&
+          entry.timestamp >= 0,
+      );
+    const line: LyricLine[] = synchronized.map((entry) => {
       const text = withoutWordTimestamps(entry.text);
       return {
         ...(synced && { start: entry.timestamp }),
         value: text === entry.text ? text : text.trim(),
       };
     });
-    if (synced) line.sort((a, b) => a.start! - b.start!);
+    if (synced) line.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
     return { synced, line };
   }
   return textLyrics(tag.text);
@@ -142,9 +149,8 @@ export async function saveSidecarLyrics(
   filePath: string,
   track: { artist?: string | null; title?: string | null; album?: string | null },
 ) {
-  if (!savesLyricsFiles()) return false;
   if (!track.artist?.trim() || !track.title?.trim()) return false;
-  if (libraryFolderOwner(filePath) !== "aurral") return false;
+  if (lyricsFolderOwner(filePath) !== "aurral") return false;
   if ((await localLyrics(filePath)).length) return false;
   const durationSec = await parseFile(filePath, { duration: true, skipCovers: true })
     .then((metadata) => metadata.format.duration ?? null)

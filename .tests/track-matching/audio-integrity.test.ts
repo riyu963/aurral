@@ -1,104 +1,119 @@
+// A Soulseek copy keeps the uploader's size and tags even when a frame inside
+// it is damaged, so the only evidence is the decoder. These cases generate real
+// audio with ffmpeg and damage the frame data, never the header.
+
+import { test, afterAll } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import path from "node:path";
-import { promisify } from "node:util";
-import { afterAll, beforeAll, test } from "vite-plus/test";
-import { checkAudioIntegrity } from "../../backend/services/audioIntegrity.ts";
+import { join } from "node:path";
 import {
-  POST_DOWNLOAD_DECISIONS,
-  validateDownloadedTrackFile,
-} from "../../backend/services/trackMatching/index.ts";
+  checkAudioIntegrity,
+  classifyDecodeRun,
+  type DecodeRun,
+} from "../../backend/services/trackMatching/audioIntegrity.ts";
 
-const run = promisify(execFile);
-let folder = "";
-const encoded = new Map<string, Buffer>();
+const hasFfmpeg = (() => {
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
-// Noise compresses like real music, so a flipped byte lands in residual data, not a constant block.
-async function encode(extension: string, codecArgs: string[]) {
-  const file = path.join(folder, `source${extension}`);
-  await run("ffmpeg", [
-    ...["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi"],
-    ...["-i", "anoisesrc=d=4:c=pink:a=0.3", "-ac", "2", ...codecArgs, file],
-  ]);
-  encoded.set(extension, await readFile(file));
+const fixtureDir = hasFfmpeg ? mkdtempSync(join(tmpdir(), "aurral-audio-integrity-")) : null;
+afterAll(() => {
+  if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+});
+
+function makeFlac(fileName: string) {
+  assert.ok(fixtureDir);
+  const filePath = join(fixtureDir, fileName);
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "anoisesrc=d=5:c=pink:r=44100",
+      "-ac",
+      "2",
+      "-c:a",
+      "flac",
+      filePath,
+    ],
+    { stdio: "ignore" },
+  );
+  return filePath;
 }
 
-beforeAll(async () => {
-  folder = await mkdtemp(path.join(tmpdir(), "aurral-audio-integrity-"));
-  await encode(".flac", ["-sample_fmt", "s16"]);
-  await encode(".mp3", ["-b:a", "192k"]);
-  await encode(".opus", ["-b:a", "96k"]);
+// Frame data starts after the tag and STREAMINFO, so damaging the middle of the
+// file leaves a readable container with a frame the decoder cannot accept.
+function damageFrames(filePath: string) {
+  const bytes = readFileSync(filePath);
+  const start = Math.floor(bytes.length / 2);
+  for (let index = start; index < start + 1024 && index < bytes.length; index += 1) {
+    bytes[index] = (bytes[index] ?? 0) ^ 0xff;
+  }
+  writeFileSync(filePath, bytes);
+}
+
+test(
+  "a download that decodes cleanly passes the integrity check",
+  { skip: !hasFfmpeg },
+  async () => {
+    const filePath = makeFlac("clean.flac");
+
+    const result = await checkAudioIntegrity(filePath);
+
+    assert.equal(result.status, "clean");
+  },
+);
+
+test("a download with a damaged frame is reported as corrupt", { skip: !hasFfmpeg }, async () => {
+  const filePath = makeFlac("damaged.flac");
+  damageFrames(filePath);
+
+  const result = await checkAudioIntegrity(filePath);
+
+  assert.equal(result.status, "corrupt");
+  assert.ok(result.status === "corrupt" && result.reason.length > 0);
 });
 
-afterAll(() => rm(folder, { recursive: true, force: true }));
-
-const flipByte = (buf: Buffer, at = 0.6) => {
-  const copy = Buffer.from(buf);
-  const offset = Math.floor(copy.length * at);
-  copy[offset] = copy[offset]! ^ 0x5a;
-  return copy;
-};
-const insert = (buf: Buffer, at: number, extra: Buffer) =>
-  Buffer.concat([
-    buf.subarray(0, Math.floor(buf.length * at)),
-    extra,
-    buf.subarray(Math.floor(buf.length * at)),
-  ]);
-const garbage = Buffer.from(Array.from({ length: 700 }, (_, i) => (i * 37 + 11) & 0xff));
-
-const zeroFlacMd5 = (buf: Buffer) => {
-  const copy = Buffer.from(buf);
-  copy.fill(0, 8 + 18, 8 + 34); // STREAMINFO is the first block: "fLaC" + 4-byte header
-  return copy;
-};
-
-const CASES: [name: string, extension: string, damage: (buf: Buffer) => Buffer, status: string][] =
-  [
-    ["a good FLAC", ".flac", (buf) => buf, "ok"],
-    ["a FLAC with one flipped byte", ".flac", (buf) => flipByte(buf), "damaged"],
-    [
-      "a FLAC without its stored MD5 and one flipped byte",
-      ".flac",
-      (buf) => flipByte(zeroFlacMd5(buf)),
-      "damaged",
-    ],
-    ["a cut-off FLAC", ".flac", (buf) => buf.subarray(0, Math.floor(buf.length * 0.7)), "damaged"],
-    ["a FLAC with junk appended", ".flac", (buf) => Buffer.concat([buf, garbage]), "ok"],
-    ["a good MP3", ".mp3", (buf) => buf, "ok"],
-    [
-      "a cut-off MP3",
-      ".mp3",
-      (buf) => buf.subarray(0, Math.floor(buf.length * 0.7) + 3),
-      "damaged",
-    ],
-    ["an MP3 with garbage inside the audio", ".mp3", (buf) => insert(buf, 0.5, garbage), "damaged"],
-    ["an MP3 with junk appended", ".mp3", (buf) => Buffer.concat([buf, garbage]), "ok"],
-    ["a good Opus", ".opus", (buf) => buf, "ok"],
-    ["an Opus with one flipped byte", ".opus", (buf) => flipByte(buf), "damaged"],
-    ["a cut-off Opus", ".opus", (buf) => buf.subarray(0, Math.floor(buf.length * 0.7)), "damaged"],
-    ["an empty file", ".flac", () => Buffer.alloc(0), "damaged"],
-    ["text named .flac", ".flac", () => Buffer.from("not audio at all"), "damaged"],
-  ];
-
-test.each(CASES)("%s is judged correctly", async (name, extension, damage, status) => {
-  const file = path.join(folder, `${name.replace(/\W+/g, "-")}${extension}`);
-  await writeFile(file, damage(encoded.get(extension)!));
-  const checked = await checkAudioIntegrity(file);
-  assert.equal(checked.status, status, `${name}: ${checked.reason ?? checked.notes.join("; ")}`);
-  if (status === "damaged") assert.ok(checked.reason);
-});
-
-test("a download with damaged audio fails validation so the pipeline tries another file", async () => {
-  const file = path.join(folder, "download.flac");
-  await writeFile(file, flipByte(encoded.get(".flac")!));
-  const validation = await validateDownloadedTrackFile({
-    request: { artistName: "Pink Noise", trackName: "Noise", durationMs: 4000 },
-    filePath: file,
-    source: "slskd",
+test("a decoder that never read the file is not evidence of damage", () => {
+  const run = (overrides: Partial<DecodeRun> = {}): DecodeRun => ({
+    code: 0,
+    stderr: "",
+    decodedUs: 0,
+    unavailable: false,
+    timedOut: false,
+    ...overrides,
   });
-  assert.equal(validation.decision, POST_DOWNLOAD_DECISIONS.FAILED);
-  assert.equal(validation.valid, false);
-  assert.match(String(validation.reason), /damaged audio/);
+
+  // A folder that times out, a wrapper on PATH, and a path that vanished all
+  // end without any stream time: the file is left exactly as it was.
+  assert.equal(
+    classifyDecodeRun(run({ code: 1, stderr: "Connection timed out" })).status,
+    "unchecked",
+  );
+  assert.equal(
+    classifyDecodeRun(
+      run({ code: 127, stderr: "[in#0 @ 0x1] Error opening input: No such file or directory" }),
+    ).status,
+    "unchecked",
+  );
+
+  // The decoder reached the audio and still complained: that is the damage.
+  const corrupt = classifyDecodeRun(
+    run({ decodedUs: 537143, stderr: "[flac @ 0x1] CRC error at PTS 64512" }),
+  );
+  assert.equal(corrupt.status, "corrupt");
+  assert.match(corrupt.status === "corrupt" ? corrupt.reason : "", /CRC error/);
+
+  assert.equal(classifyDecodeRun(run({ decodedUs: 2000000 })).status, "clean");
+  assert.equal(classifyDecodeRun(run({ unavailable: true })).status, "unchecked");
+  assert.equal(classifyDecodeRun(run({ timedOut: true })).status, "unchecked");
 });

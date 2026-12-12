@@ -4,6 +4,7 @@ import * as v from "valibot";
 import { resolveAurralDataDir } from "../../config/data-dir.ts";
 
 export const PLUGIN_API_VERSION = 1;
+export const DEFAULT_PLUGIN_PRIORITY = 30;
 export const PLUGIN_MAIN = "index.js";
 export const PLUGIN_ACTION_TARGETS = ["playlist", "album", "artist", "track"] as const;
 export const PLUGIN_EVENTS = [
@@ -33,6 +34,7 @@ const settingSchema = v.object({
   type: v.picklist(["text", "password", "number", "boolean"]),
   required: v.optional(v.boolean(), false),
   help: v.optional(text(300)),
+  placeholder: v.optional(text(60)),
 });
 
 const actionSchema = v.object({
@@ -59,6 +61,7 @@ export const pluginManifestSchema = v.object({
   api: v.pipe(v.number(), v.integer()),
   description: v.optional(text(300)),
   repository: v.optional(v.pipe(v.string(), v.url(), v.startsWith("https://"))),
+  priority: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(1000))),
   settings: v.optional(v.pipe(v.array(settingSchema), v.maxLength(30), unique("key")), []),
   uses: v.optional(v.pipe(v.array(text(80)), v.maxLength(10)), []),
   actions: v.optional(v.pipe(v.array(actionSchema), v.maxLength(20), unique("id")), []),
@@ -78,6 +81,10 @@ export const pluginManifestSchema = v.object({
           files: v.optional(v.boolean(), false),
           upgrades: v.optional(v.boolean(), false),
           keeps: v.optional(v.boolean(), false),
+          input: v.optional(
+            v.nullable(v.object({ label: text(40), placeholder: v.optional(text(60)) })),
+            null,
+          ),
         }),
         v.check((source) => source.tracks || source.albums, "needs tracks or albums"),
         v.check((source) => !source.files || source.albums, "files needs albums"),
@@ -121,6 +128,11 @@ const ACTION_KINDS: Record<PluginActionTarget, string> = {
   track: "Track menu",
 };
 
+const downloadSourceLabel = (source: NonNullable<PluginManifest["downloadSource"]>) => {
+  if (!source.albums) return "Tracks";
+  return source.tracks ? "Tracks and albums" : "Albums";
+};
+
 export function pluginCapabilities(manifest: PluginManifest) {
   return [
     ...manifest.actions.map((action) => ({
@@ -133,11 +145,7 @@ export function pluginCapabilities(manifest: PluginManifest) {
       ? [
           {
             key: "downloadSource",
-            label: !manifest.downloadSource.albums
-              ? "Tracks"
-              : manifest.downloadSource.tracks
-                ? "Tracks and albums"
-                : "Albums",
+            label: downloadSourceLabel(manifest.downloadSource),
             kind: "Download source",
           },
         ]

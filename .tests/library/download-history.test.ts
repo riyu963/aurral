@@ -74,7 +74,8 @@ db.prepare(`
     'downloaded file contradicts the requested recording', 'Artist', 'Song', 'Album', 500)
 `).run();
 
-const { recordDownloadHistory } = await import("../../backend/services/downloadHistory.ts");
+const { recordAlbumFileRejections, recordDownloadHistory } =
+  await import("../../backend/services/downloadHistory.ts");
 const { api } = await import("../../backend/routes/api.ts");
 const {
   linkLibraryAlbumTrack,
@@ -196,6 +197,25 @@ test("the download history keeps what Aurral remembered, records new outcomes, a
       ["failed", "Missing"],
       ["downloaded", "Song"],
       ["rejected", "Song"],
+    ],
+  );
+
+  // a rejected album file names the Soulseek user and the file from the folder it came from
+  recordAlbumFileRejections(
+    { user: "foldersharer", files: [{ jobId: "upgrade-job", file: "Album\\01 Song.flac" }] },
+    "slskd",
+    [upgradeJob],
+    [{ jobId: "upgrade-job", reason: "downloaded file does not decode cleanly" }],
+  );
+  const [latest] = await history(`/library/tracks/${track.id}/download-history`);
+  assert.deepEqual(
+    [latest?.event, latest?.source, latest?.username, latest?.remoteFile, latest?.reason],
+    [
+      "rejected",
+      "slskd",
+      "foldersharer",
+      "Album\\01 Song.flac",
+      "downloaded file does not decode cleanly",
     ],
   );
 });

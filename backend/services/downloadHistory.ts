@@ -9,6 +9,7 @@
 import { db } from "../config/db-sqlite.ts";
 import type { DownloadJob } from "./downloadJobs/downloadTracker.ts";
 import { logger } from "./logger.ts";
+import { removeDroppedForkData } from "./forkCleanup.ts";
 
 export type DownloadHistoryEvent = "downloaded" | "upgraded" | "rejected" | "failed";
 
@@ -118,6 +119,8 @@ if (!tableExisted) {
   }
 }
 
+removeDroppedForkData();
+
 const insert = db.prepare(`
   INSERT INTO download_history (${COLUMNS})
   VALUES (@jobId, @event, @createdAt, @artistName, @trackName, @albumName, @albumMbid,
@@ -167,6 +170,43 @@ const text = (value: unknown) => {
 const count = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
 
+const jobColumns = (job: HistoryJob) => ({
+  jobId: job.id,
+  artistName: text(job.artistName),
+  trackName: text(job.trackName),
+  albumName: text(job.albumName),
+  albumMbid: text(job.albumMbid),
+  releaseMbid: text(job.releaseMbid),
+  trackMbid: text(job.trackMbid),
+});
+
+const qualityColumns = (quality: DownloadHistoryDetails["quality"]) => ({
+  qualityFormat: text(quality?.format),
+  qualityBitrateKbps: count(quality?.bitrateKbps),
+  qualitySampleRateHz: count(quality?.sampleRate),
+  qualityBitDepth: count(quality?.bitDepth),
+});
+
+// Only a finished download is the job's current attempt; otherwise the job may still describe an
+// earlier one, so the entry holds only what the caller passed.
+function sourceColumns(
+  event: DownloadHistoryEvent,
+  job: HistoryJob,
+  details: DownloadHistoryDetails,
+) {
+  const fromJob = event === "downloaded" || event === "upgraded";
+  const jobText = (value: unknown) => (fromJob ? text(value) : null);
+  const source = text(details.source) ?? text(job.downloadSource);
+  return {
+    source,
+    client: fromJob ? text(job.downloadClient) : source,
+    releaseTitle: text(details.releaseTitle) ?? jobText(job.releaseTitle),
+    indexerName: jobText(job.indexerName),
+    remoteUsername: text(details.remoteUsername) ?? jobText(job.remoteUsername),
+    remoteFilename: text(details.remoteFilename) ?? jobText(job.remoteFilename),
+  };
+}
+
 /** Never throws: the history is a record of what happened, not part of the download. */
 export function recordDownloadHistory(
   event: DownloadHistoryEvent,
@@ -174,39 +214,46 @@ export function recordDownloadHistory(
   details: DownloadHistoryDetails = {},
 ) {
   if (!job) return;
-  // Only a finished download is the job's current attempt; otherwise the job may still describe an
-  // earlier one, so the entry holds only what the caller passed.
-  const fromJob = event === "downloaded" || event === "upgraded";
-  const jobText = (value: unknown) => (fromJob ? text(value) : null);
   try {
-    const source = text(details.source) ?? text(job.downloadSource);
     insert.run({
-      jobId: job.id,
+      ...jobColumns(job),
+      ...sourceColumns(event, job, details),
+      ...qualityColumns(details.quality),
       event,
       createdAt: Date.now(),
-      artistName: text(job.artistName),
-      trackName: text(job.trackName),
-      albumName: text(job.albumName),
-      albumMbid: text(job.albumMbid),
-      releaseMbid: text(job.releaseMbid),
-      trackMbid: text(job.trackMbid),
       finalPath: text(details.finalPath),
-      source,
-      client: fromJob ? text(job.downloadClient) : source,
-      releaseTitle: text(details.releaseTitle) ?? jobText(job.releaseTitle),
-      indexerName: jobText(job.indexerName),
-      remoteUsername: text(details.remoteUsername) ?? jobText(job.remoteUsername),
-      remoteFilename: text(details.remoteFilename) ?? jobText(job.remoteFilename),
-      qualityFormat: text(details.quality?.format),
-      qualityBitrateKbps: count(details.quality?.bitrateKbps),
-      qualitySampleRateHz: count(details.quality?.sampleRate),
-      qualityBitDepth: count(details.quality?.bitDepth),
       reason: text(details.reason),
     });
   } catch (error) {
     logger.warn("downloads", "Could not record download history", {
       jobId: job.id,
       error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+/** Records each album file that failed verification, with the Soulseek user and file or the release. */
+export function recordAlbumFileRejections(
+  candidateRaw: unknown,
+  source: string,
+  jobs: HistoryJob[],
+  rejected: { jobId: string; reason: string }[],
+) {
+  if (rejected.length === 0) return;
+  const raw = isObject(candidateRaw) ? candidateRaw : {};
+  const files = Array.isArray(raw.files) ? raw.files.filter(isObject) : [];
+  const soulseek = source === "soulseek" || source === "slskd";
+  for (const { jobId, reason } of rejected) {
+    const listed = files.find((entry) => entry.jobId === jobId)?.file;
+    recordDownloadHistory("rejected", jobs.find((job) => job.id === jobId) ?? { id: jobId }, {
+      source: soulseek ? "slskd" : source,
+      remoteUsername: soulseek ? text(raw.user) : null,
+      remoteFilename: text(listed),
+      releaseTitle: soulseek ? null : text(raw.title),
+      reason,
     });
   }
 }

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { AlertCircle, Clock } from "../../components/icons";
 import { ModalShell } from "../../components/PlaylistModals";
@@ -78,68 +78,85 @@ function HistoryRow({ entry, showTrack }: { entry: Entry; showTrack: boolean }) 
   );
 }
 
+function HistoryBody({
+  history,
+  showTrack,
+}: {
+  history: UseQueryResult<{ entries: Entry[] }>;
+  showTrack: boolean;
+}) {
+  if (history.isPending) {
+    return (
+      <ul className="download-history" aria-label="Loading download history">
+        {[0, 1, 2].map((row) => (
+          <li key={row} className="download-history__row">
+            <div className="download-history__main">
+              <SkeletonText width="40%" />
+              <SkeletonText width="75%" />
+            </div>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  if (history.isError) {
+    return (
+      <StatePanel
+        icon={<AlertCircle />}
+        role="alert"
+        title="Couldn't load download history"
+        message="Aurral couldn't read where these files came from."
+        onRetry={() => history.refetch()}
+        retrying={history.isFetching}
+      />
+    );
+  }
+  if (history.data.entries.length === 0) {
+    return (
+      <StatePanel
+        icon={<Clock />}
+        title="No download history"
+        message="Aurral didn't download this, or it was downloaded before Aurral kept a history."
+      />
+    );
+  }
+  return (
+    <ul className="download-history">
+      {history.data.entries.map((entry) => (
+        <HistoryRow key={entry.id} entry={entry} showTrack={showTrack} />
+      ))}
+    </ul>
+  );
+}
+
 export default function DownloadHistoryModal({
   target,
   onClose,
 }: {
-  target: DownloadHistoryTarget | null;
+  target: DownloadHistoryTarget;
   onClose: () => void;
 }) {
   const history = useQuery({
-    queryKey: ["download-history", target?.kind, target?.id],
+    queryKey: ["download-history", target.kind, target.id],
     queryFn: ({ signal }) => {
-      const request = { param: { id: String(target!.id) } };
+      const request = { param: { id: String(target.id) } };
       const init = { init: { signal } };
       return parseResponse(
-        target!.kind === "album" ? albumHistory(request, init) : trackHistory(request, init),
+        target.kind === "album" ? albumHistory(request, init) : trackHistory(request, init),
       );
     },
-    enabled: Boolean(target),
     staleTime: 10_000,
   });
 
-  const entries = history.data?.entries ?? [];
   return (
     <ModalShell
-      open={Boolean(target)}
+      open
       title="Download history"
-      description={target?.title}
+      description={target.title}
       onClose={onClose}
       className="download-history-modal"
     >
-      {history.isPending ? (
-        <ul className="download-history" aria-label="Loading download history">
-          {[0, 1, 2].map((row) => (
-            <li key={row} className="download-history__row">
-              <div className="download-history__main">
-                <SkeletonText width="40%" />
-                <SkeletonText width="75%" />
-              </div>
-            </li>
-          ))}
-        </ul>
-      ) : history.isError ? (
-        <StatePanel
-          icon={<AlertCircle />}
-          role="alert"
-          title="Couldn't load download history"
-          message="Aurral couldn't read where these files came from."
-          onRetry={() => history.refetch()}
-          retrying={history.isFetching}
-        />
-      ) : entries.length === 0 ? (
-        <StatePanel
-          icon={<Clock />}
-          title="No download history"
-          message="Aurral didn't download this, or it was downloaded before Aurral kept a history."
-        />
-      ) : (
-        <ul className="download-history">
-          {entries.map((entry) => (
-            <HistoryRow key={entry.id} entry={entry} showTrack={target?.kind === "album"} />
-          ))}
-        </ul>
-      )}
+      <HistoryBody history={history} showTrack={target.kind === "album"} />
     </ModalShell>
   );
 }

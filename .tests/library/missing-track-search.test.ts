@@ -338,17 +338,6 @@ test("an album is due once its full interval has passed", async () => {
   const due = createAlbum({ lastSearchedAt: Date.now() - DAY_MS - 60 * 1000 });
   const almostDue = createAlbum({ lastSearchedAt: Date.now() - DAY_MS + 30 * 60 * 1000 });
 
-  // paused by the switch file in the data dir, or by MISSING_TRACK_SEARCH=off: nothing is searched
-  const { resolveAurralDataDir } = await import("../../backend/config/data-dir.ts");
-  const pauseFile = path.join(resolveAurralDataDir(), "pause-missing-search");
-  await fs.writeFile(pauseFile, "");
-  assert.equal(await runMissingTrackSearch(), 0);
-  await fs.rm(pauseFile);
-  vi.stubEnv("MISSING_TRACK_SEARCH", "off");
-  assert.equal(await runMissingTrackSearch(), 0);
-  vi.unstubAllEnvs();
-  assert.equal(albumJobs(due.albumMbid).length, 0);
-
   const searched = await runMissingTrackSearch();
 
   assert.equal(searched, 1);
@@ -591,6 +580,7 @@ test("searching an album leaves cancelled tracks alone, including an older cance
     albumJobs(albumMbid).find((job) => job.trackMbid === requireFixture(tracks[2]).mbid)?.status,
     "pending",
   );
+  assert.ok(!("error" in result), JSON.stringify(result));
   assert.equal(result.queuedTrackCount, 2);
 });
 
@@ -647,7 +637,9 @@ test("an album asked for before it comes out waits, then is searched once when i
   try {
     await libraryManager.addAlbum(artist.id, requireFixture(albumMbid), album.title, {});
     assert.equal(albumJobs(albumMbid).length, 0);
-    assert.equal(libraryManager.getAlbumStatus(album.id).status, "unreleased");
+    const status = libraryManager.getAlbumStatus(album.id);
+    assert.ok(!("error" in status), JSON.stringify(status));
+    assert.equal(status.status, "unreleased");
     assert.equal(await runMissingTrackSearch(), 0);
 
     vi.useFakeTimers({ toFake: ["Date"], now: releasedAt });

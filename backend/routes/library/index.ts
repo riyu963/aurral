@@ -3,11 +3,9 @@ import type { AppEnv } from "../../middleware/requestUser.ts";
 import albums from "./handlers/albums.ts";
 import artists from "./handlers/artists.ts";
 import artwork from "./handlers/artwork.ts";
-import audioCheck from "./handlers/audioCheck.ts";
 import downloadHistory from "./handlers/downloadHistory.ts";
 import downloads from "./handlers/downloads.ts";
 import lyricsFiles from "./handlers/lyricsFiles.ts";
-import statistics from "./handlers/statistics.ts";
 import files from "./handlers/files.ts";
 import libraryIndex from "./handlers/libraryIndex.ts";
 import matches from "./handlers/matches.ts";
@@ -28,7 +26,5 @@ export default new Hono<AppEnv>()
   .route("/", downloads)
   .route("/", misc)
   .route("/", files)
-  .route("/", audioCheck)
   .route("/", downloadHistory)
-  .route("/", lyricsFiles)
-  .route("/", statistics);
+  .route("/", lyricsFiles);
