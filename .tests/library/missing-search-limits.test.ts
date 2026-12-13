@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { afterAll, beforeAll, beforeEach, test, vi } from "vite-plus/test";
+import { cleanupIsolatedState, setupIsolatedBackend } from "../helpers/backendTestHarness.ts";
+import { utcDay } from "../../lib/releaseDate.ts";
+
+const [
+  state,
+  { db },
+  { dbOps },
+  libraryStore,
+  managementStore,
+  { downloadTracker },
+  { downloadWorker },
+  { runMissingTrackSearch },
+  { missingSearchInterval, missingSearchBudget },
+] = await setupIsolatedBackend(
+  "missing-search-limits",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/db/helpers/index.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/libraryManagementStore.ts"),
+  () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
+  () => import("../../backend/services/downloadJobs/downloadWorker.ts"),
+  () => import("../../backend/services/missingTrackSearch.ts"),
+  () => import("../../backend/services/missingSearchLimits.ts"),
+);
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NOW = Date.UTC(2026, 11, 13, 12);
+let sequence = 0;
+
+function dueAlbum({
+  releaseDate = null as string | null,
+  lastSearchedAt = NOW - 40 * DAY_MS,
+} = {}) {
+  sequence += 1;
+  const suffix = String(sequence).padStart(12, "0");
+  const artist = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:bbbbbbbb-bbbb-4bbb-8bbb-${suffix}`,
+    mbid: `bbbbbbbb-bbbb-4bbb-8bbb-${suffix}`,
+    name: `Limit Artist ${sequence}`,
+  });
+  const albumMbid = `cccccccc-cccc-4ccc-8ccc-${suffix}`;
+  const album = libraryStore.upsertLibraryAlbum({
+    identityKey: `release-group:${albumMbid}`,
+    mbid: albumMbid,
+    releaseGroupMbid: albumMbid,
+    artistId: artist.id,
+    title: `Limit Album ${sequence}`,
+    releaseDate,
+    metadata: { monitored: true, librarySource: "aurral" },
+  });
+  managementStore.setLibraryManagement({
+    entityKind: "album",
+    entityId: album.id,
+    monitorMode: null,
+  });
+  db.prepare(
+    "UPDATE library_management SET last_missing_search_at = ?, created_at = ? WHERE entity_kind = 'album' AND entity_id = ?",
+  ).run(lastSearchedAt, NOW - 365 * DAY_MS, album.id);
+  const trackMbid = `dddddddd-dddd-4ddd-8ddd-${suffix}`;
+  const track = libraryStore.upsertLibraryTrack({
+    identityKey: `recording:${trackMbid}`,
+    mbid: trackMbid,
+    title: "Missing Track",
+    artistName: artist.name,
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+  return albumMbid;
+}
+
+const searched = (albumMbid: string) =>
+  downloadTracker.getAll().some((job) => job.albumMbid === albumMbid);
+
+const originalSettings = dbOps.getSettings();
+const originalWorkerStart = downloadWorker.start;
+
+beforeAll(() => {
+  const settings = dbOps.getSettings();
+  dbOps.updateSettings({
+    ...settings,
+    integrations: {
+      ...settings.integrations,
+      slskd: { enabled: true, url: "http://127.0.0.1:9", apiKey: "test-key" },
+      ytdlp: { enabled: false },
+    },
+  });
+  downloadWorker.start = async () => {};
+});
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+  downloadTracker.clearAll();
+  for (const table of [
+    "library_management",
+    "library_album_tracks",
+    "library_albums",
+    "library_tracks",
+    "library_artists",
+  ])
+    db.prepare(`DELETE FROM ${table}`).run();
+  managementStore.invalidateLibraryManagementCache();
+});
+
+afterAll(async () => {
+  vi.useRealTimers();
+  downloadWorker.start = originalWorkerStart;
+  dbOps.updateSettings(originalSettings);
+  await cleanupIsolatedState(state);
+});
+
+test("a release more than three months old waits a month between searches; a newer or undated one waits a day", async () => {
+  const day = (offsetDays: number) => utcDay(NOW + offsetDays * DAY_MS);
+  const intervals = [
+    ["2026-09-12", 30],
+    ["2026-09-13", 1],
+    ["2026-11-13", 1],
+    ["2026", 1],
+    ["2026-08", 30],
+    ["2026-09", 1],
+    [null, 1],
+    ["not a date", 1],
+  ] as const;
+  for (const [releaseDate, days] of intervals)
+    assert.equal(missingSearchInterval(releaseDate, NOW) / DAY_MS, days, String(releaseDate));
+
+  const oldSearchedLately = dueAlbum({ releaseDate: day(-120), lastSearchedAt: NOW - 2 * DAY_MS });
+  const oldSearchedLongAgo = dueAlbum({
+    releaseDate: day(-120),
+    lastSearchedAt: NOW - 31 * DAY_MS,
+  });
+  const newSearchedLately = dueAlbum({ releaseDate: day(-30), lastSearchedAt: NOW - 2 * DAY_MS });
+  const undatedSearchedLately = dueAlbum({ lastSearchedAt: NOW - 2 * DAY_MS });
+
+  assert.equal(await runMissingTrackSearch(), 3);
+  assert.deepEqual(
+    [oldSearchedLately, oldSearchedLongAgo, newSearchedLately, undatedSearchedLately].map(searched),
+    [false, true, true, true],
+  );
+});
+
+test("at most 75 albums are searched in any 24 hours, those waiting longest first", async () => {
+  const albums = Array.from({ length: 80 }, (_, index) =>
+    dueAlbum({ lastSearchedAt: NOW - (100 - index) * DAY_MS }),
+  );
+
+  assert.equal(await runMissingTrackSearch(), 75);
+  assert.deepEqual(albums.map(searched), [...Array(75).fill(true), ...Array(5).fill(false)]);
+  assert.equal(missingSearchBudget(NOW), 0);
+
+  vi.setSystemTime(NOW + 23 * 60 * 60 * 1000);
+  assert.equal(await runMissingTrackSearch(), 0);
+
+  // the first 75 still have their downloads queued, so only the other 5 are due
+  vi.setSystemTime(NOW + DAY_MS + 1);
+  assert.equal(await runMissingTrackSearch(), 5);
+  assert.ok(albums.slice(75).every(searched));
+});

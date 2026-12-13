@@ -10,6 +10,7 @@ import { libraryManager } from "./libraryManager.ts";
 import { albumIsOwned } from "./albumOwnership.ts";
 import { albumMediaCondition } from "./libraryQueryService.ts";
 import { logger } from "./logger.ts";
+import { missingSearchBudget, missingSearchInterval } from "./missingSearchLimits.ts";
 import { isUnknownTitle } from "./trackMatching/titleText.ts";
 import { asAppError } from "../../lib/errors.ts";
 import { releasedSince, utcDay } from "../../lib/releaseDate.ts";
@@ -113,7 +114,7 @@ function selectDueAlbums() {
     })
     .filter(
       ({ album, jobs, lastActivityAt }) =>
-        (lastActivityAt <= dueBefore ||
+        (lastActivityAt <= now - missingSearchInterval(album.releaseDate, now) ||
           releasedSince(album.releaseDate, Math.max(lastActivityAt, album.addedAt), now)) &&
         !jobs.some(isActiveOrCancelled),
     )
@@ -122,7 +123,8 @@ function selectDueAlbums() {
     );
   return candidates
     .filter(({ album, jobs }) => hasSearchableMissingTrack(album, jobs))
-    .map(({ album }) => album);
+    .map(({ album }) => album)
+    .slice(0, missingSearchBudget(now));
 }
 
 async function searchAlbumMissingTracks(album: CandidateAlbum) {

@@ -17,6 +17,11 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 
 - **Settings → Library → Lyrics files** turns off saving each new download's lyrics as an `.lrc` file beside it. On by default, as upstream.
 
+### Missing-track search limits
+
+- **At most 75 albums are searched in any 24 hours** by the automatic hourly search for missing tracks, those waiting longest first. The rest wait for a later run. Retry, manual searches and upgrades aren't limited.
+- **Releases more than 3 months old are searched once a month** instead of once a day. A partial date counts as its last possible day ("2026" is 31 December 2026). Albums with no release date are still searched daily.
+
 ### Removed in the 3.4.0 update
 
 The Library background audio check, search pacing and back-off, Statistics, pausing the missing-track search, and the worker busy-database fix (upstream now ships it) were removed. Their stored data (the `audio_integrity` table, their settings, and queued audio-check jobs) is deleted when Aurral starts.
