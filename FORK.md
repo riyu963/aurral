@@ -19,8 +19,8 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 
 ### Missing-track search limits
 
-- **At most 75 albums are searched in any 24 hours** by the automatic hourly search for missing tracks, those waiting longest first. The rest wait for a later run. Retry, manual searches and upgrades aren't limited.
-- **Releases more than 3 months old are searched once a month** instead of once a day. A partial date counts as its last possible day ("2026" is 31 December 2026). Albums with no release date are still searched daily.
+- **At most 75 albums a day, 4 an hour.** The hourly automatic search takes those waiting longest first, so a backlog is spread over the day instead of searched in bulk. The 75 holds over any 24 hours. Retry and manual searches aren't limited.
+- **Releases more than 3 months old are searched once a month** instead of once a day. A partial date counts as its last possible day ("2026" is 31 December 2026), and albums with no release date are still searched daily.
 
 ### Removed in the 3.4.0 update
 

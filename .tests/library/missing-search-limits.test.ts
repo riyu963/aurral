@@ -12,7 +12,7 @@ const [
   { downloadTracker },
   { downloadWorker },
   { runMissingTrackSearch },
-  { missingSearchInterval, missingSearchBudget },
+  { missingSearchInterval },
 ] = await setupIsolatedBackend(
   "missing-search-limits",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -25,7 +25,8 @@ const [
   () => import("../../backend/services/missingSearchLimits.ts"),
 );
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const NOW = Date.UTC(2026, 11, 13, 12);
 let sequence = 0;
 
@@ -139,20 +140,21 @@ test("a release more than three months old waits a month between searches; a new
   );
 });
 
-test("at most 75 albums are searched in any 24 hours, those waiting longest first", async () => {
+test("the missing search takes 4 albums an hour, longest waiting first, and at most 75 in any 24 hours", async () => {
   const albums = Array.from({ length: 80 }, (_, index) =>
     dueAlbum({ lastSearchedAt: NOW - (100 - index) * DAY_MS }),
   );
 
-  assert.equal(await runMissingTrackSearch(), 75);
+  const perHour: number[] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    vi.setSystemTime(NOW + hour * HOUR_MS);
+    perHour.push(await runMissingTrackSearch());
+  }
+  assert.deepEqual(perHour, [...Array(18).fill(4), 3, ...Array(5).fill(0)]);
   assert.deepEqual(albums.map(searched), [...Array(75).fill(true), ...Array(5).fill(false)]);
-  assert.equal(missingSearchBudget(NOW), 0);
 
-  vi.setSystemTime(NOW + 23 * 60 * 60 * 1000);
-  assert.equal(await runMissingTrackSearch(), 0);
-
-  // the first 75 still have their downloads queued, so only the other 5 are due
+  // the first run's four searches leave the window; the searched albums still have downloads queued
   vi.setSystemTime(NOW + DAY_MS + 1);
-  assert.equal(await runMissingTrackSearch(), 5);
-  assert.ok(albums.slice(75).every(searched));
+  assert.equal(await runMissingTrackSearch(), 4);
+  assert.deepEqual(albums.slice(75).map(searched), [true, true, true, true, false]);
 });

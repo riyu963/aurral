@@ -323,7 +323,7 @@ test("a run searches every due album and leaves complete albums alone", async ()
     createAlbum({ tracks: ["available"] }),
     createAlbum({ tracks: ["available", "available"] }),
   ];
-  const due = Array.from({ length: 30 }, (_, index) =>
+  const due = Array.from({ length: 4 }, (_, index) =>
     createAlbum({ lastSearchedAt: Date.now() - (60 - index) * DAY_MS }),
   );
 
