@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { db } from "../../config/db-sqlite.ts";
+import { syncAlbumGenreIndex } from "../../config/library-genre-index.ts";
 import { artistMbidsFromTag, isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { isRecord } from "../../../lib/isRecord.ts";
 import { inOtherScript, isSilenceTrack, isUnknownTitle } from "../trackMatching/titleText.ts";
 import { isSameSongAtPlace, MATCH_POLICY } from "../trackMatching/nativeMatcher.ts";
 import { syncLibrarySearchAlbum } from "../librarySearchIndex.ts";
+import { albumIsMonitored } from "../albumOwnership.ts";
 import type { LibraryAlbumsRow, LibraryMediaFilesRow, LibraryTracksRow } from "../../db/rows.ts";
 import type {
   NormalizedAlbum,
@@ -38,6 +40,10 @@ export const TRACK_IS_LISTED = `(json_valid(album.metadata_json) AND EXISTS (
   SELECT 1 FROM json_each(album.metadata_json, '$.trackList.recordings') WHERE value = track.mbid
 ))`;
 
+const EDITION_LOCKED_CONDITION = `(json_valid(album.metadata_json)
+  AND (COALESCE(json_extract(album.metadata_json, '$.trackListComplete'), 0) = 1
+    OR json_extract(album.metadata_json, '$.requestedRelease') IS NOT NULL))`;
+
 const releaseTaggedAlbumStmt = db.prepare<[number], { 1: number }>(
   `SELECT 1 FROM library_album_tracks AS link
    JOIN library_media_files AS media ON media.track_id = link.track_id
@@ -63,8 +69,19 @@ export const LIBRARY_TRACK_LIST_RULE = 3;
 // Albums with a MusicBrainz release group whose track list Aurral has not
 // stored, or stored for other files or before they were retagged, with their
 // artist and the songs of their files. A requested album already has the
-// track list it was requested with.
+// track list it was requested with. An album already listed by the current
+// rules is looked at again only after its files or song links change, which
+// the database records in library_albums_changed. A mark is cleared only if it
+// is the one read here, so a change made in between by another process stays.
 export function getLibraryAlbumsToList() {
+  const changed = new Map(
+    db
+      .prepare<[], { albumId: number; version: number }>(
+        "SELECT album_id AS albumId, version FROM library_albums_changed",
+      )
+      .all()
+      .map(({ albumId, version }) => [albumId, version]),
+  );
   const albums = db
     .prepare<
       [],
@@ -81,8 +98,7 @@ export function getLibraryAlbumsToList() {
      FROM library_albums AS album
      LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
      WHERE album.release_group_mbid IS NOT NULL
-       AND NOT (json_valid(album.metadata_json)
-         AND COALESCE(json_extract(album.metadata_json, '$.trackListComplete'), 0) = 1)
+       AND NOT ${EDITION_LOCKED_CONDITION}
      ORDER BY album.id`,
     )
     .iterate();
@@ -100,12 +116,20 @@ export function getLibraryAlbumsToList() {
      ORDER BY media.path`,
   );
   const pending = [];
+  const current: [number, number][] = [];
   for (const { listedFor, listedRule, ...album } of albums) {
+    if (listedFor !== null && listedRule === LIBRARY_TRACK_LIST_RULE && !changed.has(album.id)) {
+      continue;
+    }
     const songs = albumFiles.all(album.id);
     const basis = createHash("sha1")
       .update(JSON.stringify(songs.map((file) => [file.path, file.mtimeMs])))
       .digest("hex");
     const filesChanged = listedFor !== basis;
+    const mark = changed.get(album.id);
+    if (mark !== undefined && !filesChanged && listedRule === LIBRARY_TRACK_LIST_RULE) {
+      current.push([album.id, mark]);
+    }
     if (filesChanged || listedRule !== LIBRARY_TRACK_LIST_RULE) {
       pending.push({
         ...album,
@@ -118,6 +142,14 @@ export function getLibraryAlbumsToList() {
         })),
       });
     }
+  }
+  if (current.length > 0) {
+    db.transaction(() => {
+      const clear = db.prepare<[number, number]>(
+        "DELETE FROM library_albums_changed WHERE album_id = ? AND version = ?",
+      );
+      for (const [albumId, version] of current) clear.run(albumId, version);
+    })();
   }
   return pending;
 }
@@ -189,6 +221,10 @@ export function assignLibraryAlbumReleaseGroup(albumId: number, releaseGroupMbid
       db.prepare<[string, number]>(
         "UPDATE library_albums SET release_group_mbid = ? WHERE id = ? AND release_group_mbid IS NULL",
       ).run(releaseGroupMbid, kept);
+      const updated = db
+        .prepare<[number], LibraryAlbumsRow>("SELECT * FROM library_albums WHERE id = ?")
+        .get(kept);
+      if (updated) syncAlbumGenreIndex(db, updated);
     }
     return kept;
   })();
@@ -245,6 +281,7 @@ export function setLibraryAlbumReleaseGroup(albumId: number, releaseGroupMbid: s
       .prepare<[number], LibraryAlbumsRow>("SELECT * FROM library_albums WHERE id = ?")
       .get(kept);
     if (!keptAlbum) return { error: "not_found" } as const;
+    syncAlbumGenreIndex(db, keptAlbum);
     return { album: keptAlbum, merged: kept !== album.id };
   })();
   if (result.album) {
@@ -821,7 +858,11 @@ function reconcileExistingPlacedTrack(
   return updated;
 }
 
-function upsertMissingListedTrack(album: LibraryAlbumsRow, track: PlannedReleaseTrack) {
+function upsertMissingListedTrack(
+  album: LibraryAlbumsRow,
+  track: PlannedReleaseTrack,
+  monitored: boolean,
+) {
   const key = buildIdentityKey("recording", track.mbid);
   const existing = db
     .prepare<[string | null], LibraryTracksRow>(
@@ -849,27 +890,38 @@ function upsertMissingListedTrack(album: LibraryAlbumsRow, track: PlannedRelease
     title: track.title,
     artistName: track.artistName || album.album_artist,
     artistMbids: track.artistMbids.length ? track.artistMbids : null,
+    monitored,
     ...(Object.keys(listedMetadata).length > 0 && { metadata: listedMetadata }),
   });
 }
 
 function applyAlbumTrackMoves(albumId: number, moves: TrackPositionMove[]) {
   if (moves.length === 0) return;
+  const readMonitored = db
+    .prepare<[number, number, number, number], number>(
+      `SELECT monitored FROM library_album_tracks
+       WHERE album_id = ? AND track_id = ? AND disc_number = ? AND track_number = ?`,
+    )
+    .pluck();
   const removePos = db.prepare<[number, number, number, number]>(
     `DELETE FROM library_album_tracks
      WHERE album_id = ? AND track_id = ? AND disc_number = ? AND track_number = ?`,
   );
-  const insertPos = db.prepare<[number, number, number, number, number]>(
+  const insertPos = db.prepare<[number, number, number, number, number, number]>(
     `INSERT OR IGNORE INTO library_album_tracks
-     (album_id, track_id, disc_number, track_number, created_at)
-     VALUES (?, ?, ?, ?, ?)`,
+     (album_id, track_id, disc_number, track_number, monitored, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
   );
   const timestamp = now();
-  for (const move of moves) {
+  const preserved = moves.map((move) => ({
+    move,
+    monitored: readMonitored.get(albumId, move.trackId, move.oldDisc, move.oldTrack) ?? 1,
+  }));
+  for (const { move } of preserved) {
     removePos.run(albumId, move.trackId, move.oldDisc, move.oldTrack);
   }
-  for (const move of moves) {
-    insertPos.run(albumId, move.trackId, move.discNumber, move.trackNumber, timestamp);
+  for (const { move, monitored } of preserved) {
+    insertPos.run(albumId, move.trackId, move.discNumber, move.trackNumber, monitored, timestamp);
   }
 }
 
@@ -878,6 +930,7 @@ function applyPlannedTrackList(
   tracks: PlannedReleaseTrack[],
   places: (LibraryAlbumTrack | null | undefined)[],
   adopt: boolean,
+  monitored: boolean,
 ) {
   const recordings: string[] = [];
   const moves: TrackPositionMove[] = [];
@@ -892,7 +945,7 @@ function applyPlannedTrackList(
       recordings.push(have?.mbid || track.mbid);
       continue;
     }
-    const row = upsertMissingListedTrack(album, track);
+    const row = upsertMissingListedTrack(album, track, monitored);
     inserts.push({ trackId: row.id, discNumber: track.discNumber, trackNumber: track.trackNumber });
     recordings.push(track.mbid);
   }
@@ -903,6 +956,7 @@ function applyPlannedTrackList(
       trackId: entry.trackId,
       discNumber: entry.discNumber,
       trackNumber: entry.trackNumber,
+      monitored,
     });
   }
   return { recordings, tracksUpdated };
@@ -963,9 +1017,13 @@ export function storeLibraryAlbumTrackList(
   });
   const stored = db.transaction(() => {
     const album = db
-      .prepare<[number], LibraryAlbumsRow>("SELECT * FROM library_albums WHERE id = ?")
+      .prepare<[number], LibraryAlbumsRow & { monitored: number; edition_locked: number }>(
+        `SELECT album.*, ${albumIsMonitored("album")} AS monitored, ${EDITION_LOCKED_CONDITION} AS edition_locked
+         FROM library_albums AS album
+         WHERE album.id = ?`,
+      )
       .get(albumId);
-    if (!album) return false;
+    if (!album || (!adopt && album.edition_locked)) return false;
     const previousTrackList = readPreviousTrackList(album.metadata_json);
     const isLegacyListing =
       Boolean(previousTrackList?.release) &&
@@ -975,7 +1033,13 @@ export function storeLibraryAlbumTrackList(
       albumTracksStmt.all(album.id),
       isLegacyListing,
     );
-    const { recordings, tracksUpdated } = applyPlannedTrackList(album, tracks, places, adopt);
+    const { recordings, tracksUpdated } = applyPlannedTrackList(
+      album,
+      tracks,
+      places,
+      adopt,
+      Boolean(album.monitored),
+    );
     const rule = deferredLegacyEvidence ? (previousTrackList?.rule ?? 2) : LIBRARY_TRACK_LIST_RULE;
     const albumRetitled = saveAlbumTrackListMetadata(album, release, basis, rule, recordings);
     return { retitled: albumRetitled || tracksUpdated, albumId: album.id };
@@ -998,7 +1062,7 @@ export function chooseLibraryAlbumEdition(
     if (!storeLibraryAlbumTrackList(albumId, { release, artistNameFor, adopt: true })) return false;
     db.prepare<[string, string, number, number]>(
       `UPDATE library_albums
-       SET metadata_json = json_set(metadata_json, '$.requestedRelease', ?, '$.edition', ?, '$.trackListComplete', json('true')),
+       SET metadata_json = json_set(metadata_json, '$.requestedRelease', ?, '$.edition', ?),
          updated_at = ?
        WHERE id = ?`,
     ).run(release.id, edition, now(), albumId);

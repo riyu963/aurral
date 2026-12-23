@@ -14,7 +14,7 @@ import {
 const [
   isolatedState,
   { db },
-  { dbOps },
+  { dbOps, userOps },
   { downloadTracker },
   { flowPlaylistConfig, invalidateFlowPlaylistConfigCache },
   { processPlaylistOperation },
@@ -208,6 +208,42 @@ test("asking for a track another playlist holds reuses its file without handing 
   assert.equal(vi.mocked(downloadWorker.start).mock.calls.length, 0);
 });
 
+test("saving a visible Flow track keeps a permanent copy when the Flow rotates", async () => {
+  const { requestLibraryTrack } = await import("../../backend/services/libraryTrackRequests.ts");
+  const { scanConfiguredLibrary } = await import("../../backend/services/libraryIndexService.ts");
+  const { withOwnedTracks } = await import("../../backend/services/queueTracks.ts");
+  const { writeFlacFixture } = await import("../helpers/flacFixture.ts");
+  const flow = createFlow();
+  flowPlaylistConfig.updateFlow(flow.id, { showInLibrary: true });
+  const file = path.join(
+    downloadRoot,
+    "_flows",
+    flow.id,
+    "Owned Artist",
+    "Album",
+    "Owned Track.flac",
+  );
+  await writeFlacFixture(file, {
+    artist: owned.artistName,
+    album: owned.albumName,
+    title: owned.trackName,
+    track: 1,
+  });
+  const flowJob = downloadTracker.addJob(owned, flow.id);
+  assert.ok(flowJob);
+  downloadTracker.setDone(flowJob, file, owned.albumName);
+  await scanConfiguredLibrary({ musicRoot: downloadRoot, changedPaths: [file] });
+  assert.equal(withOwnedTracks([owned])[0]?.owned, null);
+  const result = await requestLibraryTrack(owned);
+  assert.ok("reused" in result && result.reused, JSON.stringify(result));
+  const saved = downloadTracker.getJob(result.jobId)?.finalPath;
+  assert.ok(saved);
+  assert.equal(saved, path.join(downloadRoot, "Owned Artist", "Album", "Owned Track.flac"));
+  flowPlaylistConfig.updateFlow(flow.id, { showInLibrary: false });
+  await scanConfiguredLibrary({ musicRoot: downloadRoot, changedPaths: [file, saved] });
+  assert.ok(withOwnedTracks([owned])[0]?.owned);
+});
+
 test("downloading a flow without a download source explains what is missing", async () => {
   const flow = createFlow({ autoDownload: false });
 
@@ -217,25 +253,46 @@ test("downloading a flow without a download source explains what is missing", as
   assert.match((await response.json()).message, /download source/i);
 });
 
-test("a track that is not downloaded plays its Deezer preview", async () => {
+test("a track that is not downloaded plays its iTunes preview", async () => {
   const flow = createFlow({ autoDownload: false });
   await processPlaylistOperation({ kind: "manual-start-flow", flowId: flow.id });
   const job = downloadTracker
     .getByPlaylistType(flow.id)
     .find((entry) => entry.trackName === "New Track");
   assert.ok(job);
-  const clip = "https://cdnt-preview.dzcdn.net/42.mp3";
-  vi.spyOn(http, "get").mockImplementation(async (url) => ({
+  const clip = "https://audio-ssl.itunes.apple.com/itunes-assets/42.m4a";
+  vi.spyOn(http, "get").mockImplementation(async () => ({
     status: 200,
     statusText: "OK",
     headers: {},
-    data: String(url).endsWith("/search")
-      ? { data: [{ id: 42, title: "New Track", artist: { name: "New Artist" }, preview: clip }] }
-      : { id: 42, title: "New Track", preview: clip },
+    data: {
+      results: [
+        { trackId: 42, trackName: "New Track", artistName: "New Artist", previewUrl: clip },
+      ],
+    },
   }));
 
   const response = await requestPlaylists(`/stream/${job.id}`);
 
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), clip);
+});
+
+test("scheduled Flows recheck the owner's Flow and download permissions", async () => {
+  useIntegrations(slskd);
+  const owner = userOps.createUser("listener", "hash", "user", {
+    accessPlaylists: true,
+    accessFlows: true,
+    addAlbum: false,
+  });
+  assert.ok(owner);
+  const flow = flowPlaylistConfig.createFlow({ name: "Weekly", size: 2, ownerUserId: owner.id });
+  flowPlaylistConfig.setEnabled(flow.id, true);
+  const refresh = () =>
+    processPlaylistOperation({ kind: "scheduled-flow-refresh", flowId: flow.id });
+  await refresh();
+  assert.deepEqual(flowStatuses(flow.id), ["New Track:saved", "Owned Track:saved"]);
+  userOps.updateUser(owner.id, { permissions: { accessFlows: false } });
+  await refresh();
+  assert.equal(vi.mocked(flowTrackSource.buildFlowRunPlan).mock.calls.length, 1);
 });

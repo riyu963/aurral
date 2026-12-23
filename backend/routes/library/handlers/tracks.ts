@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import * as v from "valibot";
 import { libraryManager } from "../../../services/libraryManager.ts";
+import { getTrackUsage } from "../../../services/library/read.ts";
 import { cacheFor, noCache } from "../../../middleware/cacheHeaders.ts";
 import { hasPermission } from "../../../services/auth.ts";
 import { requireAdmin, requireAuth, requirePermission } from "../../../middleware/guards.ts";
@@ -106,11 +107,15 @@ const requireTrackDeletion = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
-const trackMonitoringInput = v.object({ monitored: v.optional(v.boolean()) });
+const trackMonitoringInput = v.object({
+  monitored: v.optional(v.boolean()),
+  albumId: v.optional(v.union([v.number(), v.string()])),
+});
 
 const queueQuery = v.object({ page: v.optional(v.string()), pageSize: v.optional(v.string()) });
 
 const trackQueueInput = v.object({
+  kind: v.optional(v.picklist(["tracks", "albums"])),
   source: v.optional(v.string()),
   query: v.optional(v.string()),
   genre: v.optional(v.string()),
@@ -137,6 +142,11 @@ const tracksQuery = v.object({
 
 export default new Hono<AppEnv>()
   .basePath("/library")
+  .get("/tracks/:id/usage", requireAuth, requireTrackDeletion, noCache, (c) => {
+    const usage = getTrackUsage(c.req.param("id"), c.var.user.id);
+    if (!usage) return c.json({ error: "Track not found" }, 404);
+    return c.json(usage, 200);
+  })
   .delete("/tracks/:id", requireAuth, requireTrackDeletion, async (c) => {
     try {
       const result = await libraryManager.deleteTrack(c.req.param("id"));
@@ -172,10 +182,11 @@ export default new Hono<AppEnv>()
     requirePermission("changeMonitoring"),
     validate("json", trackMonitoringInput),
     async (c) => {
-      const { monitored } = c.req.valid("json");
+      const { monitored, albumId } = c.req.valid("json");
       try {
         const result = await libraryManager.setTrackMonitoring(c.req.param("trackId"), {
           monitored,
+          albumId,
         });
         if (isFailure(result)) {
           const { error, statusCode, ...details } = result;
@@ -209,6 +220,7 @@ export default new Hono<AppEnv>()
     const input = c.req.valid("json");
     const user = c.var.user;
     const { trackIds, hasMore } = getLibraryTrackQueueIds({
+      kind: input.kind,
       source: input.source ?? null,
       query: input.query,
       genre: input.genre,

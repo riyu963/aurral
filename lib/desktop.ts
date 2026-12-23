@@ -15,7 +15,7 @@ export const DESKTOP_HUB_SIGN_IN_FEATURE = "desktopHubSignIn";
 
 export const DESKTOP_OIDC_SIGN_IN_FEATURE = "desktopOidcSignIn";
 
-export const SIGN_IN_CALLBACK_PATHS = [
+const SIGN_IN_CALLBACK_PATHS = [
   "/connect/callback",
   "/api/auth/hub/callback",
   "/api/auth/oidc/callback",
@@ -38,6 +38,8 @@ export type DesktopSettings = {
   runServer: boolean;
   shareOnNetwork: boolean;
   openAtLogin: boolean;
+  discordPresence: boolean;
+  closeToTray: boolean;
   updateChannel: UpdateChannel;
 };
 
@@ -122,7 +124,7 @@ export const parseServerProbe = (body: unknown): ServerProbe | null => {
   };
 };
 
-export type LocalRequest = {
+type LocalRequest = {
   url: string;
   method: "GET" | "POST" | "DELETE";
   headers: Record<string, string>;
@@ -135,9 +137,18 @@ export type SignInCallback = { code: string; state: string } | { error: string }
 
 export type MediaCommand = "toggle" | "next" | "previous";
 
-export type NowPlaying = { title: string; artist: string; playing: boolean } | null;
+export type NowPlaying = {
+  title: string;
+  artist: string;
+  album?: string;
+  artwork?: string;
+  playing: boolean;
+  positionMs?: number;
+  durationMs?: number;
+} | null;
 
 export type DesktopInvoke = {
+  "file:download": (url: string) => void;
   "app:info": () => DesktopInfo;
   "update:check": () => void;
   "update:download": (restartWhenReady: boolean) => void;
@@ -151,7 +162,12 @@ export type DesktopInvoke = {
   "server:request": (request: LocalRequest) => LocalResponse | null;
   "settings:get": () => DesktopSettings;
   "settings:update": (
-    patch: Partial<Pick<DesktopSettings, "shareOnNetwork" | "openAtLogin" | "updateChannel">>,
+    patch: Partial<
+      Pick<
+        DesktopSettings,
+        "shareOnNetwork" | "openAtLogin" | "discordPresence" | "closeToTray" | "updateChannel"
+      >
+    >,
   ) => DesktopSettings;
   "signIn:begin": (path?: SignInCallbackPath) => string;
   "signIn:finish": (authorizeUrl: string) => SignInCallback;
@@ -159,7 +175,7 @@ export type DesktopInvoke = {
   "folder:choose": () => string | null;
 };
 
-export type DesktopSend = {
+type DesktopSend = {
   "nowPlaying:set": (nowPlaying: NowPlaying) => void;
 };
 

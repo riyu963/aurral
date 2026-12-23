@@ -267,7 +267,7 @@ test("keeps flow tracks out of the library until a flow opts in", async () => {
   clearScheduledLibraryScan();
 });
 
-test("saving a flow as a playlist keeps each track's release and disc", async () => {
+test("saving a flow keeps its cover design and each track's release and disc", async () => {
   vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => null);
   vi.spyOn(playlistManager, "scheduleScanLibrary").mockImplementation(() => 1);
   const flow = flowPlaylistConfig.createFlow({
@@ -299,6 +299,7 @@ test("saving a flow as a playlist keeps each track's release and disc", async ()
   );
   assert.ok(flowJobId != null);
   downloadTracker.setDone(flowJobId, file);
+  await playlistManager.generateArtwork(flow.id, "simple");
   const response = await sendAs(
     testUser(1, { role: "admin" }),
     "POST",
@@ -308,6 +309,13 @@ test("saving a flow as a playlist keeps each track's release and disc", async ()
 
   assert.equal(response.status, 200);
   const playlistId = (await response.json()).playlist.id;
+  const pick = requireFixture(playlistManager.getArtworkPick(flow.id));
+  assert.deepEqual(playlistManager.getArtworkPick(playlistId), pick);
+  const artwork = requireFixture(await playlistManager.resolveArtworkFile(playlistId));
+  assert.deepEqual(
+    await fs.readFile(artwork.safePath),
+    await playlistManager.previewArtwork(playlistId, "Kept Mix", pick),
+  );
   const [track] = requireFixture(flowPlaylistConfig.getStaticPlaylist(playlistId)).tracks;
   assert.ok(track);
   assert.deepEqual(
@@ -575,7 +583,7 @@ test("a saved sidebar order keeps only playlists and flows the user can see", as
   const mine = flowPlaylistConfig.createStaticPlaylist({ name: "Mine", ownerUserId: owner.id });
   const theirs = flowPlaylistConfig.createStaticPlaylist({ name: "Theirs", ownerUserId: other.id });
   const flow = flowPlaylistConfig.createFlow({ name: "Weekly", ownerUserId: owner.id });
-  const app = signedInAs(testUser(owner.id)).route("/", api);
+  const app = signedInAs(owner).route("/", api);
 
   const saved = await app.request("/users/me/playlist-order", {
     method: "PUT",
@@ -682,8 +690,9 @@ test("preserves rich track metadata when static playlists are updated", () => {
   });
   assert.ok(updated != null);
 
-  const { membershipId, ...metadata } = requireFixture(updated.tracks[0]);
+  const { membershipId, addedAt, ...metadata } = requireFixture(updated.tracks[0]);
   assert.ok(membershipId);
+  assert.ok(addedAt);
   assert.deepEqual(metadata, {
     artistName: "Artist B",
     trackName: "Song B",
@@ -714,5 +723,87 @@ test("tracksShareMembership matches artist and song across album differences", (
       },
     ),
     true,
+  );
+});
+
+test("tracks keep the date they were added through edits, reorders and rewrites", () => {
+  const before = Date.now();
+  const playlist = flowPlaylistConfig.createStaticPlaylist({
+    name: "Dates",
+    tracks: [
+      { artistName: "Artist", trackName: "Imported", sourceAddedAt: 1_000 },
+      { artistName: "Artist", trackName: "Unknown to source", sourceAddedAt: "unknown" },
+      { artistName: "Artist", trackName: "No source date" },
+    ],
+  });
+  const appended = requireFixture(
+    flowPlaylistConfig.appendStaticPlaylistTracks(playlist.id, [
+      { artistName: "Artist", trackName: "Added later", addedAt: 2_000 },
+    ]),
+  );
+  const dates = () =>
+    Object.fromEntries(
+      (flowPlaylistConfig.getStaticPlaylist(playlist.id, true)?.tracks ?? []).map((track) => [
+        track.trackName,
+        track.addedAt,
+      ]),
+    );
+  const created = dates();
+  assert.equal(created.Imported, 1_000);
+  assert.equal(created["Unknown to source"], undefined);
+  assert.ok(Number(created["No source date"]) >= before);
+  assert.ok(Number(created["Added later"]) >= before);
+
+  const reversed = [...appended.tracks].reverse().map((track) => ({
+    ...track,
+    ...(track.trackName === "Imported" && { sourceAddedAt: 9_000 }),
+  }));
+  flowPlaylistConfig.updateStaticPlaylist(playlist.id, { tracks: reversed });
+  assert.deepEqual(dates(), created);
+
+  db.prepare("UPDATE playlist_tracks SET added_at = NULL WHERE playlist_id = ?").run(playlist.id);
+  invalidateFlowPlaylistConfigCache();
+  const legacy = requireFixture(flowPlaylistConfig.getStaticPlaylist(playlist.id, true)).tracks;
+  flowPlaylistConfig.updateStaticPlaylist(playlist.id, {
+    tracks: legacy.map((track) =>
+      track.trackName === "Imported" ? { ...track, sourceAddedAt: 3_000 } : track,
+    ),
+  });
+  assert.deepEqual(dates(), {
+    Imported: 3_000,
+    "Unknown to source": undefined,
+    "No source date": undefined,
+    "Added later": undefined,
+  });
+});
+
+test("playlist tracks report when they were added, or null before dates were recorded", async () => {
+  const track = (trackName: string, sourceAddedAt: number) => ({
+    artistName: "Artist",
+    trackName,
+    sourceAddedAt,
+    canonicalJobId: requireFixture(
+      downloadTracker.addJob({ artistName: "Artist", trackName }, "library"),
+    ),
+  });
+  const playlist = flowPlaylistConfig.createStaticPlaylist({
+    name: "Dated",
+    tracks: [track("Recorded", 1_000), track("Before upgrade", 2_000)],
+  });
+  db.prepare("UPDATE playlist_tracks SET added_at = NULL WHERE track_name = ?").run(
+    "Before upgrade",
+  );
+  invalidateFlowPlaylistConfigCache();
+
+  const response = await signedInAs(testUser(1, { role: "admin" }))
+    .route("/", api)
+    .request(`/playlists/jobs/${playlist.id}`);
+  const jobs = (await response.json()) as { trackName: string; addedAt: number | null }[];
+  assert.deepEqual(
+    jobs.map((job) => [job.trackName, job.addedAt]),
+    [
+      ["Recorded", 1_000],
+      ["Before upgrade", null],
+    ],
   );
 });

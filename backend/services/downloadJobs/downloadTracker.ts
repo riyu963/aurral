@@ -11,6 +11,7 @@ import type { DownloadSource } from "../download/downloadSource.ts";
 import {
   getQuickSearchSources,
   isAlbumGrabSourceConfigured,
+  isAlbumGrabSourceId,
   isAnyDownloadSourceConfigured,
   upgradeSourceIds,
 } from "../downloadSourceService.ts";
@@ -22,11 +23,14 @@ import {
   stringifyStringListJson,
   type DownloadTrackFields,
 } from "../downloadUtils.ts";
-import { buildTrackDestination } from "../downloadPaths.ts";
+import { buildTrackDestination, isFlowsPath } from "../downloadPaths.ts";
+import { resolveDownloadRoot } from "../downloadFolderConfig.ts";
+import { libraryFolderOwner } from "../libraryFolders.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { isPlaylistOwnerActive } from "./playlistOwnerStatus.ts";
 import { isDownloadOwnerProcess, requestDownloadOwner } from "./downloadOwnerClient.ts";
 import { logger } from "../logger.ts";
+import { emitPluginEvent } from "../plugins/pluginEvents.ts";
 import { getShareDownload } from "../shareLinks/downloadStore.ts";
 import { getFriendLibraryDownload } from "../friendLibraries/friendLibraryStore.ts";
 import { recordAlbumGrabQueued, recordAlbumTrackState } from "../albumGrabActivity.ts";
@@ -50,6 +54,7 @@ import {
   recordRejectedSource,
   type RejectedSourceEntry,
 } from "./rejectedSources.ts";
+import { withPlaylistMutationLock } from "./downloadLocks.ts";
 import { discardReviewFile, discardHeldFile } from "./reviewFiles.ts";
 import { markLibraryDownloadsChanged } from "./libraryDownloadsChanged.ts";
 
@@ -109,7 +114,7 @@ const mediaForCompletedPathStmt = db.prepare<
   LIMIT 1
 `);
 
-type PendingOptions = { asRetryCycle?: boolean; cause?: JobCause };
+type PendingOptions = { asRetryCycle?: boolean; cause?: JobCause; fromAlbumGrab?: boolean };
 type QualityUpdate = {
   tier?: string | null;
   format?: string | null;
@@ -118,6 +123,7 @@ type QualityUpdate = {
   bitDepth?: number | null;
   checkedAt?: number | null;
   upgradeCheckedAt?: number | null;
+  upgradeMisses?: number;
 };
 type AddJobOptions = {
   playlistId?: string;
@@ -186,6 +192,25 @@ const selectJobStmt = db.prepare<[string | null], DownloadJobsRow>(
 );
 const selectJobsByIdStmt = db.prepare<[string], DownloadJobsRow>(
   `SELECT * FROM ${JOBS_TABLE} WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`,
+);
+const selectJobStatusesByIdStmt = db.prepare<
+  [string],
+  Pick<DownloadJobsRow, "id" | "status" | "final_path">
+>(`SELECT id, status, final_path FROM ${JOBS_TABLE} WHERE id IN (SELECT value FROM json_each(?))`);
+const selectJobDurationsByIdStmt = db.prepare<
+  [string],
+  Pick<DownloadJobsRow, "id" | "duration_ms">
+>(`SELECT id, duration_ms FROM ${JOBS_TABLE} WHERE id IN (SELECT value FROM json_each(?))`);
+const selectDoneJobDurationsByPlaylistTypesStmt = db.prepare<
+  [string],
+  Pick<DownloadJobsRow, "owner_type" | "id" | "duration_ms">
+>(
+  `SELECT owner_type, id, duration_ms FROM ${JOBS_TABLE}
+   WHERE owner_type IN (SELECT value FROM json_each(?))
+     AND status = 'done'
+     AND final_path IS NOT NULL
+     AND final_path != ''
+   ORDER BY created_at ASC, rowid ASC`,
 );
 const selectExistingIdsStmt = db.prepare<[string], Pick<DownloadJobsRow, "id">>(
   `SELECT id FROM ${JOBS_TABLE} WHERE id IN (SELECT value FROM json_each(?))`,
@@ -278,83 +303,6 @@ const selectByStatusStmt = db.prepare<[string], DownloadJobsRow>(
    WHERE status IN (SELECT value FROM json_each(?))
    ORDER BY created_at ASC, rowid ASC`,
 );
-const selectMissingCandidatesStmt = db.prepare<[], DownloadJobsRow>(`
-  SELECT * FROM (
-    SELECT rowid AS sort_rowid, * FROM ${JOBS_TABLE}
-    WHERE status = 'failed' AND upgrade_for_job_id IS NULL
-    UNION ALL
-    SELECT rowid AS sort_rowid, * FROM ${JOBS_TABLE}
-    WHERE status = 'cancelled' AND request_group_id IS NULL AND upgrade_for_job_id IS NULL
-  )
-  ORDER BY created_at DESC, sort_rowid DESC
-`);
-const selectCutoffCandidatesStmt = db.prepare<[string, string], DownloadJobsRow>(
-  `SELECT * FROM ${JOBS_TABLE} INDEXED BY idx_download_jobs_done_quality
-   WHERE status = 'done'
-     AND upgrade_for_job_id IS NULL
-     AND final_path IS NOT NULL
-     AND (quality_tier IS NULL OR quality_tier NOT IN (SELECT value FROM json_each(?)))
-     AND NOT EXISTS (
-       SELECT 1 FROM ${JOBS_TABLE} AS preferred
-       WHERE preferred.status = 'done'
-         AND preferred.upgrade_for_job_id IS NULL
-         AND preferred.final_path = ${JOBS_TABLE}.final_path
-         AND preferred.quality_tier IN (SELECT value FROM json_each(?))
-         AND COALESCE(preferred.quality_checked_at, 0) >= COALESCE(${JOBS_TABLE}.quality_checked_at, 0)
-     )
-   ORDER BY created_at DESC, rowid DESC`,
-);
-const selectCutoffCandidatesInRootStmt = db.prepare<
-  [string, string, string, string, string],
-  DownloadJobsRow
->(
-  `SELECT * FROM ${JOBS_TABLE} INDEXED BY idx_download_jobs_done_quality
-   WHERE status = 'done'
-     AND upgrade_for_job_id IS NULL
-     AND final_path IS NOT NULL
-     AND (quality_tier IS NULL OR quality_tier NOT IN (SELECT value FROM json_each(?)))
-     AND NOT EXISTS (
-       SELECT 1 FROM ${JOBS_TABLE} AS preferred
-       WHERE preferred.status = 'done'
-         AND preferred.upgrade_for_job_id IS NULL
-         AND preferred.final_path = ${JOBS_TABLE}.final_path
-         AND preferred.quality_tier IN (SELECT value FROM json_each(?))
-         AND COALESCE(preferred.quality_checked_at, 0) >= COALESCE(${JOBS_TABLE}.quality_checked_at, 0)
-     )
-     AND (
-       final_path = ?
-       OR substr(final_path, 1, length(?)) = ?
-       OR instr(final_path, '..') > 0
-       OR (substr(final_path, 1, 1) != '/' AND substr(final_path, 2, 1) != ':')
-     )
-   ORDER BY created_at DESC, rowid DESC`,
-);
-const updateQualityByPathStmt = db.prepare<
-  [string | null, string | null, number | null, number | null, number | null, number, string]
->(
-  `UPDATE ${JOBS_TABLE}
-   SET quality_tier = ?, quality_format = ?, quality_bitrate_kbps = ?,
-       quality_sample_rate_hz = ?, quality_bit_depth = ?, quality_checked_at = ?
-   WHERE status = 'done' AND final_path = ?`,
-);
-const markQualityUpgradeCheckedByPathStmt = db.prepare<[number | null, string]>(
-  `UPDATE ${JOBS_TABLE}
-   SET quality_upgrade_checked_at = ?
-   WHERE status = 'done' AND final_path = ?`,
-);
-const selectActiveUpgradeTargetsStmt = db.prepare<
-  [],
-  Pick<DownloadJobsRow, "owner_id" | "owner_type" | "status"> & {
-    upgrade_for_job_id: NonNullable<DownloadJobsRow["upgrade_for_job_id"]>;
-    final_path: string | null;
-  }
->(
-  `SELECT upgrade.upgrade_for_job_id, upgrade.owner_id, upgrade.owner_type, upgrade.status, source.final_path
-   FROM ${JOBS_TABLE} AS upgrade
-   LEFT JOIN ${JOBS_TABLE} AS source ON source.id = upgrade.upgrade_for_job_id
-   WHERE upgrade.upgrade_for_job_id IS NOT NULL
-     AND upgrade.status IN ('pending', 'downloading', 'blocked')`,
-);
 const SUMMARY_COLUMNS = [
   "id",
   "status",
@@ -371,6 +319,76 @@ const SUMMARY_COLUMNS = [
   "upgrade_for_job_id",
 ] as const;
 type SummaryRow = Pick<DownloadJobsRow, (typeof SUMMARY_COLUMNS)[number]>;
+type WantedRow = SummaryRow & Pick<DownloadJobsRow, "created_at">;
+const wantedColumns = SUMMARY_COLUMNS.join(", ") + ", created_at";
+const selectMissingCandidatesStmt = db.prepare<[], WantedRow>(`
+  SELECT * FROM (
+    SELECT rowid AS sort_rowid, ${wantedColumns} FROM ${JOBS_TABLE}
+    WHERE status = 'failed' AND upgrade_for_job_id IS NULL
+    UNION ALL
+    SELECT rowid AS sort_rowid, ${wantedColumns} FROM ${JOBS_TABLE}
+    WHERE status = 'cancelled' AND request_group_id IS NULL AND upgrade_for_job_id IS NULL
+  )
+  ORDER BY created_at DESC, sort_rowid DESC
+`);
+const CUTOFF_CANDIDATE_WHERE = `
+   WHERE status = 'done'
+     AND upgrade_for_job_id IS NULL
+     AND final_path IS NOT NULL
+     AND (quality_tier IS NULL OR quality_tier NOT IN (SELECT value FROM json_each(?)))
+     AND NOT EXISTS (
+       SELECT 1 FROM ${JOBS_TABLE} AS preferred
+       WHERE preferred.status = 'done'
+         AND preferred.upgrade_for_job_id IS NULL
+         AND preferred.final_path = ${JOBS_TABLE}.final_path
+         AND preferred.quality_tier IN (SELECT value FROM json_each(?))
+         AND COALESCE(preferred.quality_checked_at, 0) >= COALESCE(${JOBS_TABLE}.quality_checked_at, 0)
+     )`;
+const selectCutoffCandidatesStmt = db.prepare<[string, string], WantedRow>(
+  `SELECT ${wantedColumns} FROM ${JOBS_TABLE} INDEXED BY idx_download_jobs_done_quality
+   ${CUTOFF_CANDIDATE_WHERE}
+   ORDER BY created_at DESC, rowid DESC`,
+);
+const selectCutoffCandidatesInRootStmt = db.prepare<
+  [string, string, string, string, string],
+  WantedRow
+>(
+  `SELECT ${wantedColumns} FROM ${JOBS_TABLE} INDEXED BY idx_download_jobs_done_quality
+   ${CUTOFF_CANDIDATE_WHERE}
+     AND (
+       final_path = ?
+       OR substr(final_path, 1, length(?)) = ?
+       OR instr(final_path, '..') > 0
+       OR (substr(final_path, 1, 1) != '/' AND substr(final_path, 2, 1) != ':')
+     )
+   ORDER BY created_at DESC, rowid DESC`,
+);
+const updateQualityByPathStmt = db.prepare<
+  [string | null, string | null, number | null, number | null, number | null, number, string]
+>(
+  `UPDATE ${JOBS_TABLE}
+   SET quality_tier = ?, quality_format = ?, quality_bitrate_kbps = ?,
+       quality_sample_rate_hz = ?, quality_bit_depth = ?, quality_checked_at = ?
+   WHERE status = 'done' AND final_path = ?`,
+);
+const markQualityUpgradeCheckedByPathStmt = db.prepare<[number | null, number, string]>(
+  `UPDATE ${JOBS_TABLE}
+   SET quality_upgrade_checked_at = ?, quality_upgrade_misses = ?
+   WHERE status = 'done' AND final_path = ?`,
+);
+const selectActiveUpgradeTargetsStmt = db.prepare<
+  [],
+  Pick<DownloadJobsRow, "owner_id" | "owner_type" | "status"> & {
+    upgrade_for_job_id: NonNullable<DownloadJobsRow["upgrade_for_job_id"]>;
+    final_path: string | null;
+  }
+>(
+  `SELECT upgrade.upgrade_for_job_id, upgrade.owner_id, upgrade.owner_type, upgrade.status, source.final_path
+   FROM ${JOBS_TABLE} AS upgrade
+   LEFT JOIN ${JOBS_TABLE} AS source ON source.id = upgrade.upgrade_for_job_id
+   WHERE upgrade.upgrade_for_job_id IS NOT NULL
+     AND upgrade.status IN ('pending', 'downloading', 'blocked')`,
+);
 const selectDoneSummariesStmt = db.prepare<[], SummaryRow>(
   `SELECT ${SUMMARY_COLUMNS.join(", ")} FROM ${JOBS_TABLE}
    WHERE status = 'done'
@@ -501,17 +519,68 @@ const selectLatestUpgradeCheckedAtStmt = db.prepare<[string], { latest: number |
   `SELECT MAX(quality_upgrade_checked_at) AS latest FROM ${JOBS_TABLE}
    WHERE owner_type IN (SELECT value FROM json_each(?))`,
 );
+type LibraryRef = Pick<
+  DownloadJobsRow,
+  "track_mbid" | "artist_name" | "track_name" | "album_mbid" | "album_name"
+>;
 const selectActiveLibraryRefsStmt = db.prepare<
   [],
-  Pick<
-    DownloadJobsRow,
-    "track_mbid" | "artist_name" | "track_name" | "album_mbid" | "artist_mbid" | "request_group_id"
-  >
+  LibraryRef &
+    Pick<DownloadJobsRow, "artist_mbid" | "request_group_id"> & {
+      status: "pending" | "downloading";
+    }
 >(
-  `SELECT track_mbid, artist_name, track_name, album_mbid, artist_mbid, request_group_id
+  `SELECT track_mbid, artist_name, track_name, album_mbid, artist_mbid, request_group_id, album_name, status
    FROM ${JOBS_TABLE}
    WHERE owner_type = 'library' AND status IN ('pending', 'downloading')
    ORDER BY created_at ASC, rowid ASC`,
+);
+const selectFailedTrackRequestsStmt = db.prepare<[number], DownloadJobsRow>(`
+  SELECT job.* FROM ${JOBS_TABLE} AS job
+  WHERE job.owner_type = 'library' AND job.status = 'failed'
+    AND job.request_group_id IS NULL AND job.completed_at <= ? AND job.cancelled_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM library_tracks AS track
+      JOIN library_album_tracks AS link ON link.track_id = track.id
+      LEFT JOIN library_albums AS album ON album.id = link.album_id
+      WHERE track.mbid = job.track_mbid
+        AND link.monitored = 0
+        AND (
+          (
+            job.album_mbid IS NOT NULL
+            AND (
+              lower(album.release_group_mbid) = lower(job.album_mbid)
+              OR lower(album.mbid) = lower(job.album_mbid)
+            )
+          )
+          OR (
+            job.album_mbid IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM library_album_tracks AS other_link
+              WHERE other_link.track_id = track.id AND other_link.monitored = 1
+            )
+          )
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${JOBS_TABLE} AS other
+      WHERE other.owner_type = 'library' AND other.upgrade_for_job_id IS NULL
+        AND lower(trim(coalesce(other.track_name, ''))) = lower(trim(coalesce(job.track_name, '')))
+        AND CASE WHEN job.track_mbid IS NOT NULL AND other.track_mbid IS NOT NULL
+          THEN other.track_mbid = job.track_mbid
+          ELSE other.artist_name = job.artist_name COLLATE NOCASE END
+        AND ((other.created_at, other.rowid) > (job.created_at, job.rowid)
+          OR other.status IN ('pending', 'downloading', 'blocked', 'cancel_requested'))
+    )
+`);
+const selectLibraryIssuesStmt = db.prepare<
+  [],
+  LibraryRef & { id: string; status: "blocked" | "failed" }
+>(
+  `SELECT id, track_mbid, artist_name, track_name, album_mbid, album_name, status
+   FROM ${JOBS_TABLE}
+   WHERE owner_type = 'library' AND status IN ('blocked', 'failed') AND upgrade_for_job_id IS NULL
+   ORDER BY created_at DESC, rowid DESC`,
 );
 // Album MBIDs match trimmed and in any case. The first half finds plain ASCII
 // values through idx_download_jobs_album_key; any value with other characters
@@ -528,6 +597,11 @@ const selectByAlbumMbidsStmt = db.prepare<[string], DownloadJobsRow>(
 const selectPendingByAlbumMbidStmt = db.prepare<[string], DownloadJobsRow>(
   `SELECT * FROM ${JOBS_TABLE}
    WHERE album_mbid = ? AND status = 'pending'
+   ORDER BY created_at ASC, rowid ASC`,
+);
+const selectFailedByAlbumMbidStmt = db.prepare<[string], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE album_mbid = ? AND status = 'failed' AND upgrade_for_job_id IS NULL
    ORDER BY created_at ASC, rowid ASC`,
 );
 const selectActiveUpgradesByAlbumMbidStmt = db.prepare<[string], Pick<DownloadJobsRow, "id">>(
@@ -556,24 +630,45 @@ const storedHeldFileSchema = v.looseObject({
 
 const heldForReviewSchema = v.custom<HeldForReview>((input) => v.is(storedHeldFileSchema, input));
 
+const JOB_STATUS_SET: ReadonlySet<string> = new Set(JOB_STATUSES);
+
+const isJobStatus = (status: string): status is JobStatus => JOB_STATUS_SET.has(status);
+
 const parseHeldForReview = (value: string | null) =>
-  dbHelpers.readJSON(heldForReviewSchema, value, "held download");
+  value ? dbHelpers.readJSON(heldForReviewSchema, value, "held download") : null;
 
 export const jobStatusSchema = v.picklist(JOB_STATUSES);
 
+// A flow track that plays a Library file only links it: only the Library may
+// upgrade or replace that file, so no flow job is ever the source of either.
+export function linksLibraryFileIntoFlow(
+  job: Pick<DownloadJob, "status" | "finalPath" | "playlistId" | "playlistType"> | null | undefined,
+  { downloadRoot, readOnlyRoots }: { downloadRoot?: string; readOnlyRoots?: string[] } = {},
+) {
+  if (job?.status !== "done" || !job.finalPath) return false;
+  const owner = job.playlistId || job.playlistType;
+  if (!owner || !flowPlaylistConfig.getFlows().some((flow) => flow.id === owner)) return false;
+  const root = downloadRoot ?? resolveDownloadRoot();
+  if (isFlowsPath(job.finalPath, root)) return false;
+  return libraryFolderOwner(job.finalPath, { downloadRoot: root, readOnlyRoots }) === "aurral";
+}
+
 function storedJobState(row: Pick<DownloadJobsRow, "status" | "final_path">): DownloadJobState {
-  const status = v.is(jobStatusSchema, row.status) ? row.status : "failed";
+  const status = isJobStatus(row.status) ? row.status : "failed";
   if (status !== "done") return { status, finalPath: row.final_path };
   if (row.final_path) return { status, finalPath: row.final_path };
   return { status: "failed", finalPath: null };
 }
 
 const storedCause = (row: DownloadJobsRow): JobCause | null => {
+  if (!row.cause) return null;
   const kind = STORED_CAUSES.find((stored) => stored === row.cause);
   return kind ? { kind, playlistId: row.cause_playlist_id || null } : null;
 };
 
 const requireRowId = (id: string | null) => id ?? "";
+const errorText = (error: string | Error | null) =>
+  typeof error === "string" ? error : (error && error.message) || null;
 
 function rowToSummary(row: SummaryRow) {
   const summary = {
@@ -611,110 +706,139 @@ const isNextInTurn = (
   return row.created_at < best.row.created_at;
 };
 
-function rowTrackIdentityFields(row: DownloadJobsRow) {
-  return {
-    id: requireRowId(row.id),
-    artistName: row.artist_name,
-    trackName: row.track_name,
-    albumName: row.album_name || null,
-    reason: row.reason || null,
-    artistMbid: row.artist_mbid || null,
-    albumMbid: row.album_mbid || null,
-    releaseMbid: row.release_mbid || null,
-    trackMbid: row.track_mbid || null,
-    releaseYear: row.release_year || null,
-    durationMs:
-      row.duration_ms != null && Number.isFinite(Number(row.duration_ms))
-        ? Number(row.duration_ms)
-        : null,
-    trackNumber: normalizePositiveInteger(row.track_number),
-    discNumber: normalizePositiveInteger(row.disc_number),
-    albumTrackCount: normalizePositiveInteger(row.album_track_count),
-    albumTrackTitles: parseStringListJson(row.album_track_titles),
-    artistAliases: parseStringListJson(row.artist_aliases),
-  };
-}
+const textOrNull = (value: string | null | undefined) => value || null;
+const finiteNumberOrNull = (value: number | null | undefined) =>
+  value != null && Number.isFinite(Number(value)) ? Number(value) : null;
 
-function rowWorkflowFields(row: DownloadJobsRow) {
-  return {
-    playlistId: row.owner_id || row.owner_type,
-    playlistGeneration: Number(row.playlist_generation),
-    playlistType: row.owner_type || row.owner_id,
-    requestGroupId: row.request_group_id || null,
-    requestKind: row.request_kind === "album" ? ("album" as const) : ("track" as const),
-    albumGrabAttempted: row.album_grab_attempted === 1,
-    quickSearchedSources: parseStringListJson(row.quick_searched_sources),
-    heldForReview: parseHeldForReview(row.held_for_review),
-    albumGrabFailures: Number(row.album_grab_failures) || 0,
-    status: row.status,
-    startedAt: row.started_at,
-    completedAt: row.completed_at,
-    stagingPath: row.staging_path,
-    finalPath: row.final_path,
-    externalPath: row.external_path || null,
-    reusedLibraryFile: row.reused_library_file === 1,
-    startedByPlaylist: row.started_by_playlist || null,
-    cause: storedCause(row),
-    error: row.error,
-    createdAt: row.created_at,
-  };
-}
+class StoredDownloadJob {
+  id: string;
+  artistName: string;
+  trackName: string;
+  albumName: string | null;
+  reason: string | null;
+  artistMbid: string | null;
+  albumMbid: string | null;
+  releaseMbid: string | null;
+  trackMbid: string | null;
+  releaseYear: string | null;
+  durationMs: number | null;
+  trackNumber: number | null;
+  discNumber: number | null;
+  albumTrackCount: number | null;
+  albumTrackTitles: string[];
+  artistAliases: string[];
+  playlistId: string | null;
+  playlistGeneration: number;
+  playlistType: string;
+  requestGroupId: string | null;
+  requestKind: RequestKind;
+  albumGrabAttempted: boolean;
+  quickSearchedSources: string[];
+  heldForReview: HeldForReview | null;
+  albumGrabFailures: number;
+  startedAt: number | null;
+  completedAt: number | null;
+  stagingPath: string | null;
+  externalPath: string | null;
+  reusedLibraryFile: boolean;
+  startedByPlaylist: string | null;
+  cause: JobCause | null;
+  error: string | null;
+  createdAt: number;
+  downloadSource: string | null;
+  downloadClient: string | null;
+  downloadClientId: string | null;
+  releaseGuid: string | null;
+  releaseTitle: string | null;
+  indexerId: string | null;
+  indexerName: string | null;
+  slskdSearchId: string | null;
+  slskdBatchId: string | null;
+  remoteUsername: string | null;
+  remoteFilename: string | null;
+  qualityTier: string | null;
+  qualityFormat: string | null;
+  qualityBitrateKbps: number | null;
+  qualitySampleRate: number | null;
+  qualityBitDepth: number | null;
+  qualityCheckedAt: number | null;
+  qualityUpgradeCheckedAt: number | null;
+  qualityUpgradeMisses: number;
+  upgradeForJobId: string | null;
+  manualReplacementSearch: boolean;
+  retryCycle: boolean;
 
-function rowProviderFields(row: DownloadJobsRow) {
-  return {
-    downloadSource: row.download_source || null,
-    downloadClient: row.download_client || null,
-    downloadClientId: row.download_client_id || null,
-    releaseGuid: row.release_guid || null,
-    releaseTitle: row.release_title || null,
-    indexerId: row.indexer_id || null,
-    indexerName: row.indexer_name || null,
-    slskdSearchId: row.slskd_search_id || null,
-    slskdBatchId: row.slskd_batch_id || null,
-    remoteUsername: row.remote_username || null,
-    remoteFilename: row.remote_filename || null,
-  };
-}
+  constructor(row: DownloadJobsRow) {
+    this.id = requireRowId(row.id);
+    this.artistName = row.artist_name;
+    this.trackName = row.track_name;
+    this.albumName = textOrNull(row.album_name);
+    this.reason = textOrNull(row.reason);
+    this.artistMbid = textOrNull(row.artist_mbid);
+    this.albumMbid = textOrNull(row.album_mbid);
+    this.releaseMbid = textOrNull(row.release_mbid);
+    this.trackMbid = textOrNull(row.track_mbid);
+    this.releaseYear = textOrNull(row.release_year);
+    this.durationMs = finiteNumberOrNull(row.duration_ms);
+    this.trackNumber = normalizePositiveInteger(row.track_number);
+    this.discNumber = normalizePositiveInteger(row.disc_number);
+    this.albumTrackCount = normalizePositiveInteger(row.album_track_count);
+    this.albumTrackTitles = parseStringListJson(row.album_track_titles);
+    this.artistAliases = parseStringListJson(row.artist_aliases);
+    this.playlistId = row.owner_id || row.owner_type;
+    this.playlistGeneration = Number(row.playlist_generation);
+    this.playlistType = row.owner_type || row.owner_id || "";
+    this.requestGroupId = textOrNull(row.request_group_id);
+    this.requestKind = row.request_kind === "album" ? "album" : "track";
+    this.albumGrabAttempted = row.album_grab_attempted === 1;
+    this.quickSearchedSources = parseStringListJson(row.quick_searched_sources);
+    this.heldForReview = parseHeldForReview(row.held_for_review);
+    this.albumGrabFailures = Number(row.album_grab_failures) || 0;
+    this.startedAt = row.started_at;
+    this.completedAt = row.completed_at;
+    this.stagingPath = row.staging_path;
+    this.externalPath = textOrNull(row.external_path);
+    this.reusedLibraryFile = row.reused_library_file === 1;
+    this.startedByPlaylist = textOrNull(row.started_by_playlist);
+    this.cause = storedCause(row);
+    this.error = row.error;
+    this.createdAt = row.created_at;
+    this.downloadSource = textOrNull(row.download_source);
+    this.downloadClient = textOrNull(row.download_client);
+    this.downloadClientId = textOrNull(row.download_client_id);
+    this.releaseGuid = textOrNull(row.release_guid);
+    this.releaseTitle = textOrNull(row.release_title);
+    this.indexerId = textOrNull(row.indexer_id);
+    this.indexerName = textOrNull(row.indexer_name);
+    this.slskdSearchId = textOrNull(row.slskd_search_id);
+    this.slskdBatchId = textOrNull(row.slskd_batch_id);
+    this.remoteUsername = textOrNull(row.remote_username);
+    this.remoteFilename = textOrNull(row.remote_filename);
+    this.qualityTier = textOrNull(row.quality_tier);
+    this.qualityFormat = textOrNull(row.quality_format);
+    this.qualityBitrateKbps = row.quality_bitrate_kbps ?? null;
+    this.qualitySampleRate = row.quality_sample_rate_hz ?? null;
+    this.qualityBitDepth = row.quality_bit_depth ?? null;
+    this.qualityCheckedAt = row.quality_checked_at ?? null;
+    this.qualityUpgradeCheckedAt = row.quality_upgrade_checked_at ?? null;
+    this.qualityUpgradeMisses = row.quality_upgrade_misses;
+    this.upgradeForJobId = textOrNull(row.upgrade_for_job_id);
+    this.manualReplacementSearch = row.manual_replacement_search === 1;
+    this.retryCycle = row.status === "pending" && row.retry_cycle === 1;
+  }
 
-function rowQualityFields(row: DownloadJobsRow) {
-  return {
-    qualityTier: row.quality_tier || null,
-    qualityFormat: row.quality_format || null,
-    qualityBitrateKbps: row.quality_bitrate_kbps ?? null,
-    qualitySampleRate: row.quality_sample_rate_hz ?? null,
-    qualityBitDepth: row.quality_bit_depth ?? null,
-    qualityCheckedAt: row.quality_checked_at ?? null,
-    qualityUpgradeCheckedAt: row.quality_upgrade_checked_at ?? null,
-    upgradeForJobId: row.upgrade_for_job_id || null,
-    manualReplacementSearch: row.manual_replacement_search === 1,
-    retryCycle: row.status === "pending" && row.retry_cycle === 1,
-  };
+  get deniedRemoteSources(): RejectedSourceEntry[] {
+    return getRejectedSourcesForTarget({
+      artistName: this.artistName,
+      trackName: this.trackName,
+      trackMbid: this.trackMbid,
+      albumMbid: this.albumMbid,
+    });
+  }
 }
 
 function rowToJob(row: DownloadJobsRow) {
-  const job = {
-    ...rowTrackIdentityFields(row),
-    ...rowWorkflowFields(row),
-    ...rowProviderFields(row),
-    ...rowQualityFields(row),
-  };
-  const result = {
-    ...job,
-    ...storedJobState(row),
-    get deniedRemoteSources(): RejectedSourceEntry[] {
-      return getRejectedSourcesForTarget({
-        artistName: this.artistName,
-        trackName: this.trackName,
-        trackMbid: this.trackMbid,
-        albumMbid: this.albumMbid,
-      });
-    },
-  };
-  Object.defineProperty(result, "deniedRemoteSources", {
-    ...Object.getOwnPropertyDescriptor(result, "deniedRemoteSources"),
-    enumerable: false,
-  });
-  return result;
+  return Object.assign(new StoredDownloadJob(row), storedJobState(row));
 }
 
 type RowJob = ReturnType<typeof rowToJob>;
@@ -741,6 +865,7 @@ type RowOnlyJobKey =
   | "qualityBitDepth"
   | "qualityCheckedAt"
   | "qualityUpgradeCheckedAt"
+  | "qualityUpgradeMisses"
   | "upgradeForJobId"
   | "manualReplacementSearch";
 export type DownloadJob = Omit<RowJob, RowOnlyJobKey | keyof DownloadJobState> &
@@ -785,6 +910,7 @@ const insertStmt = db.prepare(`
     quality_bit_depth,
     quality_checked_at,
     quality_upgrade_checked_at,
+    quality_upgrade_misses,
     upgrade_for_job_id,
     manual_replacement_search,
     request_kind,
@@ -795,7 +921,7 @@ const insertStmt = db.prepare(`
     queue_rank,
     retry_cycle
   )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN (${NEXT_PENDING_RANK_SQL}) ELSE 0 END, 0)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN (${NEXT_PENDING_RANK_SQL}) ELSE 0 END, 0)
 `);
 
 const updateStmt = db.prepare(`
@@ -827,6 +953,7 @@ const updateStmt = db.prepare(`
       quality_bit_depth = ?,
       quality_checked_at = ?,
       quality_upgrade_checked_at = ?,
+      quality_upgrade_misses = ?,
       upgrade_for_job_id = ?,
       manual_replacement_search = ?,
       reused_library_file = ?,
@@ -855,6 +982,9 @@ const updateHeldForReviewStmt = db.prepare(
   `UPDATE ${JOBS_TABLE} SET held_for_review = ? WHERE id = ?`,
 );
 const updateRequestKindStmt = db.prepare(`UPDATE ${JOBS_TABLE} SET request_kind = ? WHERE id = ?`);
+const updateRequestGroupIdStmt = db.prepare<[string | null, string]>(
+  `UPDATE ${JOBS_TABLE} SET request_group_id = ? WHERE id = ?`,
+);
 const updateAlbumGrabFailuresStmt = db.prepare(
   `UPDATE ${JOBS_TABLE} SET album_grab_failures = ? WHERE id = ?`,
 );
@@ -928,11 +1058,6 @@ const emptyStats = (): TrackerStats => ({
   saved: 0,
 });
 
-const isJobStatus = (status: string): status is JobStatus =>
-  (JOB_STATUSES as readonly string[]).includes(status);
-
-// The order upgrade release attempts started in, by attempt ID, while each
-// still downloads its release.
 const upgradeAttemptOrder = new Map<string | null | undefined, number>();
 const MAX_UPGRADE_ATTEMPTS_ORDERED = 1000;
 let upgradeAttemptsStarted = 0;
@@ -946,6 +1071,8 @@ function orderUpgradeAttempt(attemptId: string | null | undefined) {
 
 // A job that ended and is asked for again searches its quick sources again.
 const ENDED_STATUSES = new Set<JobStatus>(["done", "failed", "cancelled", "blocked"]);
+const isHeldUpgrade = (job: DownloadJob) =>
+  job.status === "downloading" && job.upgradeForJobId && job.albumGrabAttempted;
 const triesRelease = (job: DownloadJob) => !job.manualReplacementSearch && !job.albumGrabAttempted;
 const searchesByRelease = (job: DownloadJob) => Boolean(job.albumMbid) && triesRelease(job);
 
@@ -1035,6 +1162,7 @@ export type PipelineStep = Partial<{
     albumGroupJobIds?: string[] | null;
     candidateIndex?: number;
     manualSelection?: boolean;
+    progress?: number | null;
   };
 
 // The files these jobs hold for review: a blocked job's file, unless only
@@ -1059,6 +1187,15 @@ function discardReviewFiles(
     });
   });
 }
+
+export const isFailedTrackRequest = (job: DownloadJob) =>
+  job.status === "failed" &&
+  job.playlistType === "library" &&
+  job.requestKind === "track" &&
+  !job.requestGroupId &&
+  !job.upgradeForJobId &&
+  !job.manualReplacementSearch &&
+  (job.cause?.kind === "request" || job.cause?.kind === "missing");
 
 export const downloadCause = (
   job: Pick<DownloadJob, "cause" | "playlistType" | "upgradeForJobId" | "manualReplacementSearch">,
@@ -1208,6 +1345,13 @@ export class DownloadTracker {
     return true;
   }
 
+  setRequestGroupId(id: string, requestGroupId: string | null) {
+    const job = this.getJob(id);
+    if (!job) return false;
+    updateRequestGroupIdStmt.run(requestGroupId ? String(requestGroupId).trim() || null : null, id);
+    return true;
+  }
+
   markSlskdDispatched(id: string) {
     this.slskdDispatched.add(id);
   }
@@ -1294,7 +1438,7 @@ export class DownloadTracker {
 
   releaseFromAlbumGrab(id: string, reason: string | null = null, options: PendingOptions = {}) {
     setActiveDownloadAttemptId(id, null);
-    return this.setPending(id, reason, options);
+    return this.setPending(id, reason, { ...options, fromAlbumGrab: true });
   }
 
   // Album attempts that ended on a step that failed every retry since the
@@ -1348,6 +1492,7 @@ export class DownloadTracker {
     job: DownloadJob,
     release: TrackerRelease | null | undefined,
     albumResearchJobIds?: string[],
+    pending = () => this._toJobs(selectPendingByAlbumMbidStmt.all(String(job.albumMbid))),
   ) {
     const none = { members: [] as DownloadJob[], places: new Map<number, string>() };
     if (!release || !job.albumMbid) return none;
@@ -1373,12 +1518,7 @@ export class DownloadTracker {
     if (!fits(job) || (job.upgradeForJobId && !ownerActive(job))) return none;
     const candidates =
       job.requestGroupId || job.upgradeForJobId
-        ? [
-            job,
-            ...this._toJobs(selectPendingByAlbumMbidStmt.all(job.albumMbid)).filter(
-              (entry) => entry.id !== job.id && joins(entry),
-            ),
-          ]
+        ? [job, ...pending().filter((entry) => entry.id !== job.id && joins(entry))]
         : [job];
     const byId = new Map(candidates.map((entry) => [entry.id, entry]));
     const places = mapRequest(release, candidates).wanted;
@@ -1621,27 +1761,98 @@ export class DownloadTracker {
     return attempt;
   }
 
-  enqueueManualSelection(jobId: string, selection: ManualSelection) {
+  async enqueueManualSelection(jobId: string, selection: ManualSelection) {
+    const release = await this._manualPickRelease(jobId, selection);
     const job = this.getJob(jobId);
     if (!job || !isMissingJobStatus(job.status) || job.upgradeForJobId) return false;
     if (job.status === "cancelled") {
       if (job.requestGroupId) return false;
       restoreDownloadJobCancellations([jobId]);
     }
-    const payload = buildManualPayload(job, selection);
-    if (!this.setPending(jobId, "Manual download queued", { asRetryCycle: false })) return false;
-    // Reserve the job before publishing it so automatic dispatch cannot claim it
-    // during the queue handoff.
-    this.markSlskdDispatched(jobId);
     try {
-      this.enqueuePipeline(payload);
-      return true;
+      return db.transaction(() => this._queueManualPick(job, selection, release))();
     } catch {
-      // Preserve the manual workflow on failure: the result session remains
-      // available and the job cannot fall through to automatic selection.
       this.setFailed(jobId, "Manual download could not be queued");
       return false;
     }
+  }
+
+  // The release a picked album result downloads for a track of an album
+  // request: the one the manual search searched with.
+  async _manualPickRelease(jobId: string, selection: ManualSelection) {
+    const job = this.getJob(jobId);
+    if (!job?.albumMbid || !job.requestGroupId) return null;
+    if (selection.source === "slskd" || !isAlbumGrabSourceId(selection.source)) return null;
+    const { contractSource } = await import("../download/nativeSources.ts");
+    if (contractSource(selection.source)?.tracks) return null;
+    const { attemptRelease } = await import("../releaseResolver.ts");
+    return attemptRelease({}, job);
+  }
+
+  _queueManualPick(
+    job: DownloadJob,
+    selection: ManualSelection,
+    release: TrackerRelease | null = null,
+  ) {
+    const payload = buildManualPayload(job, selection);
+    if (!this.setPending(job.id, "Manual download queued", { asRetryCycle: false })) return false;
+    const members = release ? this._holdManualPickAlbum(payload, job, release) : [];
+    this.markSlskdDispatched(job.id);
+    this.enqueuePipeline(payload);
+    this._recordQueuedAlbumGrabMembers(payload, members);
+    return true;
+  }
+
+  // The album's other failed tracks of the request join the picked release's
+  // download when the release lists them, judged as they would be once
+  // pending. A track that cannot join is left as it was.
+  _holdManualPickAlbum(payload: PipelinePayload, job: DownloadJob, release: TrackerRelease) {
+    const failed = this._toJobs(selectFailedByAlbumMbidStmt.all(String(job.albumMbid))).filter(
+      (entry) => entry.id !== job.id && entry.requestGroupId === job.requestGroupId,
+    );
+    const asPending = failed.map((entry) => ({
+      ...entry,
+      status: "pending" as const,
+      quickSearchedSources: [],
+    }));
+    const ids = [job.id, ...failed.map((entry) => entry.id)];
+    const { members, places } = this._releaseMembers(job, release, ids, () => asPending);
+    if (members.length < 2) return [];
+    for (const member of members) {
+      if (member.id !== job.id) this.setPending(member.id, member.error);
+    }
+    this._holdForRelease(payload, members, places, release);
+    return members;
+  }
+
+  async enqueueManualReviewSelection(jobId: string, selection: ManualSelection, blockedAt: number) {
+    const job = this.getJob(jobId);
+    if (job?.status !== "blocked" || job.completedAt !== blockedAt) return false;
+    if (job.upgradeForJobId && this.getJob(job.upgradeForJobId)?.status !== "done") return false;
+    const playlistId = job.playlistId || job.playlistType;
+    const attempt = {
+      jobId,
+      playlistId,
+      playlistGeneration: job.playlistGeneration,
+      downloadAttemptId: getActiveDownloadAttemptId(jobId),
+    };
+    return withPlaylistMutationLock(playlistId, async () => {
+      if (
+        !isPipelinePayloadActive(attempt) ||
+        this.getJob(jobId)?.status !== "blocked" ||
+        (job.upgradeForJobId && this.getJob(job.upgradeForJobId)?.status !== "done")
+      ) {
+        return false;
+      }
+      try {
+        if (!db.transaction(() => this._queueManualPick(job, selection))()) return false;
+      } catch {
+        this.clearSlskdDispatched(jobId);
+        return false;
+      }
+      await discardReviewFile(job);
+      return true;
+    });
   }
 
   enqueueManualReplacementSelection(jobId: string, selection: ManualSelection) {
@@ -1733,6 +1944,7 @@ export class DownloadTracker {
       job.qualityBitDepth ?? null,
       job.qualityCheckedAt ?? null,
       job.qualityUpgradeCheckedAt ?? null,
+      job.qualityUpgradeMisses ?? 0,
       job.upgradeForJobId ?? null,
       job.manualReplacementSearch ? 1 : 0,
     ];
@@ -1794,7 +2006,7 @@ export class DownloadTracker {
       job.cause?.kind ?? null,
       job.cause?.playlistId ?? null,
       keepQueueOrder,
-      keepQueueOrder,
+      isHeldUpgrade(job) ? 1 : keepQueueOrder,
       job.status === "done" ? 1 : 0,
       job.id,
     );
@@ -1882,6 +2094,15 @@ export class DownloadTracker {
     const job = this._buildNewJobRecord(id, artistName, trackName, track, playlistType, options);
     this._insert(job);
     if (job.status !== "pending") return id;
+    emitPluginEvent("download.queued", {
+      jobId: job.id,
+      track: {
+        title: job.trackName,
+        artist: job.artistName,
+        album: job.albumName || null,
+        mbid: job.trackMbid || null,
+      },
+    });
     this._announcePendingWork();
     return id;
   }
@@ -1890,7 +2111,9 @@ export class DownloadTracker {
     const sourcePath = String(finalPath || "").trim();
     if (!sourcePath) return null;
     const resolvedPath = path.resolve(sourcePath);
-    const existing = this.getDoneByFinalPath(resolvedPath).find((job) => !job.upgradeForJobId);
+    const existing = this.getDoneByFinalPath(resolvedPath).find(
+      (job) => !job.upgradeForJobId && !linksLibraryFileIntoFlow(job),
+    );
     if (existing) return existing;
 
     const id = this.addJob(
@@ -1924,6 +2147,7 @@ export class DownloadTracker {
 
   addUpgradeJob(sourceJob: DownloadJob | null | undefined) {
     if (!sourceJob?.id || sourceJob.status !== "done") return null;
+    if (linksLibraryFileIntoFlow(sourceJob)) return null;
     if (this.findActiveUpgradeJob(sourceJob)) return null;
     const playlistId = sourceJob.playlistId || sourceJob.playlistType;
     const id = this.addJob(sourceJob, "quality-upgrade", {
@@ -1940,7 +2164,7 @@ export class DownloadTracker {
   queueFirst(ids: string[]) {
     if (ids.length === 0) return;
     db.transaction(() => {
-      let rank = selectMinPendingRankStmt.get()?.minRank ?? 0;
+      let rank = Math.min(0, selectMinPendingRankStmt.get()?.minRank ?? 0);
       for (const id of [...ids].reverse()) {
         rank -= 1;
         setQueueOrderStmt.run(0, rank, id);
@@ -1950,6 +2174,7 @@ export class DownloadTracker {
 
   addReplacementSearchJob(sourceJob: DownloadJob | null | undefined) {
     if (!sourceJob?.id || sourceJob.status !== "done") return null;
+    if (linksLibraryFileIntoFlow(sourceJob)) return null;
     if (this.findActiveUpgradeJob(sourceJob)) return null;
     const playlistId = sourceJob.playlistId || sourceJob.playlistType;
     const id = this.addJob(sourceJob, "quality-upgrade", {
@@ -1973,6 +2198,7 @@ export class DownloadTracker {
     job.qualityCheckedAt = quality.checkedAt ?? Date.now();
     if (quality.upgradeCheckedAt !== undefined) {
       job.qualityUpgradeCheckedAt = quality.upgradeCheckedAt;
+      job.qualityUpgradeMisses = quality.upgradeMisses ?? 0;
     }
   }
 
@@ -2001,7 +2227,11 @@ export class DownloadTracker {
         resolved,
       );
       if (quality.upgradeCheckedAt !== undefined) {
-        markQualityUpgradeCheckedByPathStmt.run(quality.upgradeCheckedAt, resolved);
+        markQualityUpgradeCheckedByPathStmt.run(
+          quality.upgradeCheckedAt,
+          quality.upgradeMisses ?? 0,
+          resolved,
+        );
       }
       return Number(result.changes || 0);
     })();
@@ -2046,6 +2276,7 @@ export class DownloadTracker {
       checkedAt: latestSibling.qualityCheckedAt,
       ...(latestSibling.qualityUpgradeCheckedAt != null && {
         upgradeCheckedAt: latestSibling.qualityUpgradeCheckedAt,
+        upgradeMisses: latestSibling.qualityUpgradeMisses,
       }),
     };
   }
@@ -2077,18 +2308,19 @@ export class DownloadTracker {
     return { ...classified, checkedAt: Date.now() };
   }
 
-  markQualityUpgradeChecked(id: string, checkedAt = Date.now()) {
+  markQualityUpgradeChecked(id: string, { missed = false } = {}) {
     const job = this.getJob(id);
     if (!job) return false;
+    const checkedAt = Date.now();
+    const misses = (job.qualityUpgradeMisses ?? 0) + Number(missed);
     if (job.status === "done" && job.finalPath) {
       return (
-        Number(
-          markQualityUpgradeCheckedByPathStmt.run(checkedAt, path.resolve(job.finalPath)).changes ||
-            0,
-        ) > 0
+        markQualityUpgradeCheckedByPathStmt.run(checkedAt, misses, path.resolve(job.finalPath))
+          .changes > 0
       );
     }
     job.qualityUpgradeCheckedAt = checkedAt;
+    job.qualityUpgradeMisses = misses;
     this._store(job);
     return true;
   }
@@ -2213,6 +2445,48 @@ export class DownloadTracker {
     return new Map(this._toJobs(rows).map((job) => [job.id, job]));
   }
 
+  getJobStatusesByIds(ids: string[]) {
+    const statuses = new Map<string, JobStatus>();
+    if (!ids.length) return statuses;
+    for (const row of selectJobStatusesByIdStmt.all(JSON.stringify(ids.map(String)))) {
+      if (row.id) statuses.set(row.id, storedJobState(row).status);
+    }
+    return statuses;
+  }
+
+  getJobDurationsByIds(ids: string[]) {
+    const durations = new Map<string, number | null>();
+    if (!ids.length) return durations;
+    for (const row of selectJobDurationsByIdStmt.all(JSON.stringify(ids.map(String)))) {
+      if (!row.id) continue;
+      const durationMs =
+        row.duration_ms != null && Number.isFinite(Number(row.duration_ms))
+          ? Number(row.duration_ms)
+          : null;
+      durations.set(row.id, durationMs);
+    }
+    return durations;
+  }
+
+  getDoneJobDurationsByPlaylistTypes(playlistTypes: string[]) {
+    const byPlaylist = new Map<string, { id: string; durationMs: number | null }[]>();
+    if (!playlistTypes.length) return byPlaylist;
+    for (const row of selectDoneJobDurationsByPlaylistTypesStmt.all(
+      JSON.stringify(playlistTypes.map(String)),
+    )) {
+      if (!row.id || !row.owner_type) continue;
+      const durationMs =
+        row.duration_ms != null && Number.isFinite(Number(row.duration_ms))
+          ? Number(row.duration_ms)
+          : null;
+      const list = byPlaylist.get(row.owner_type);
+      const entry = { id: row.id, durationMs };
+      if (list) list.push(entry);
+      else byPlaylist.set(row.owner_type, [entry]);
+    }
+    return byPlaylist;
+  }
+
   removeJob(id: string) {
     const job = this.getJob(id);
     if (!job) return false;
@@ -2226,10 +2500,6 @@ export class DownloadTracker {
 
   getNextPending(ownerTurns: OwnerTurns | null = null) {
     return this.getNextPendingMatching(() => true, ownerTurns);
-  }
-
-  _shouldSkipForWorker(job: DownloadJob | undefined) {
-    return job?.status === "pending" && this.isSlskdDispatched(job.id);
   }
 
   _firstReady(rows: IterableIterator<DownloadJobsRow>, accepts: (job: DownloadJob) => boolean) {
@@ -2306,6 +2576,7 @@ export class DownloadTracker {
     if (!job || this._isCancelledAlbumJob(job)) return false;
     const previousStatus = job.status;
     const asRetryCycle = options.asRetryCycle === true;
+    const resumeUpgrade = options.fromAlbumGrab && isHeldUpgrade(job) && !asRetryCycle;
     if (asRetryCycle) this.setAlbumGrabAttempted(id, false);
     if (ENDED_STATUSES.has(previousStatus)) this._setQuickSearchedSources(job, []);
     this.clearSlskdPipelineState(id);
@@ -2316,11 +2587,11 @@ export class DownloadTracker {
     job.finalPath = null;
     job.reusedLibraryFile = false;
     job.retryCycle = asRetryCycle;
-    job.error = typeof error === "string" ? error : (error && error.message) || null;
+    job.error = errorText(error);
     if (options.cause) job.cause = options.cause;
     db.transaction(() => {
       this._store(job);
-      pushPendingToBackStmt.run(asRetryCycle ? 1 : 0, id);
+      if (!resumeUpgrade) pushPendingToBackStmt.run(asRetryCycle ? 1 : 0, id);
     })();
     recordAlbumTrackState(job);
     this._announcePendingWork();
@@ -2337,7 +2608,7 @@ export class DownloadTracker {
     const keepRetryTier = options.keepRetryTier === true;
     const moveToRetryTier = keepRetryTier && job.retryCycle === true;
     job.retryCycle = moveToRetryTier;
-    job.error = typeof error === "string" ? error : (error && error.message) || null;
+    job.error = errorText(error);
     db.transaction(() => {
       this._store(job);
       pushPendingToBackStmt.run(moveToRetryTier ? 1 : 0, id);
@@ -2364,7 +2635,11 @@ export class DownloadTracker {
 
   setCancelled(id: string) {
     const job = this.getJob(id);
-    if (!job || !["pending", "downloading", "cancel_requested"].includes(job.status)) {
+    if (
+      !job ||
+      (!isFailedTrackRequest(job) &&
+        !["pending", "downloading", "cancel_requested", "blocked"].includes(job.status))
+    ) {
       return false;
     }
     this.clearSlskdPipelineState(id, { clearDownloadMetadata: false });
@@ -2483,40 +2758,54 @@ export class DownloadTracker {
     return true;
   }
 
-  setFailed(id: string, error: string | Error | null) {
+  _finishWithError(
+    id: string,
+    status: "failed" | "blocked",
+    error: string | Error | null,
+    stagingPath: string | null = null,
+  ) {
     const job = this.getJob(id);
     if (!job || this._isCancelledAlbumJob(job)) return false;
     this.clearSlskdPipelineState(id, { clearDownloadMetadata: false });
-    job.status = "failed";
+    job.status = status;
     job.retryCycle = false;
     job.completedAt = Date.now();
-    this._setAlbumGrabFailures(job, 0);
-    job.error = typeof error === "string" ? error : (error && error.message) || null;
+    if (status === "failed") this._setAlbumGrabFailures(job, 0);
+    job.error = errorText(error);
+    if (stagingPath) job.stagingPath = stagingPath;
     this._update(job);
+    if (status === "failed") {
+      emitPluginEvent("download.failed", {
+        jobId: job.id,
+        error: job.error || null,
+        track: {
+          title: job.trackName,
+          artist: job.artistName,
+          album: job.albumName || null,
+          mbid: job.trackMbid || null,
+        },
+      });
+    }
     return true;
   }
 
+  setFailed(id: string, error: string | Error | null) {
+    return this._finishWithError(id, "failed", error);
+  }
+
   setBlocked(id: string, error: string | Error | null, stagingPath: string | null = null) {
-    const job = this.getJob(id);
-    if (!job || this._isCancelledAlbumJob(job)) return false;
-    this.clearSlskdPipelineState(id, { clearDownloadMetadata: false });
-    job.status = "blocked";
-    job.retryCycle = false;
-    job.completedAt = Date.now();
-    job.error = typeof error === "string" ? error : (error && error.message) || null;
-    if (stagingPath) job.stagingPath = stagingPath;
-    this._update(job);
-    return true;
+    return this._finishWithError(id, "blocked", error, stagingPath);
   }
 
   recordDeniedSource(
     id: string,
     source: string | null | undefined,
     key: string | null | undefined,
+    options: { explicit?: boolean } = {},
   ) {
     const job = this.getJob(id);
     if (!job) return false;
-    return recordRejectedSource(job, source, key);
+    return recordRejectedSource(job, source, key, options);
   }
 
   getByPlaylistType(playlistType: string, limit: number | null = null) {
@@ -2541,25 +2830,30 @@ export class DownloadTracker {
 
   getWantedCandidates(
     preferredTiers: readonly string[],
-    { downloadRoot }: { downloadRoot?: string } = {},
+    { downloadRoot, view }: { downloadRoot?: string; view?: "missing" | "upgrades" } = {},
   ) {
     const tiersJson = JSON.stringify(preferredTiers);
-    const cutoffRows = downloadRoot
-      ? (() => {
-          const resolvedRoot = path.resolve(downloadRoot);
-          const prefix = resolvedRoot.endsWith(path.sep)
-            ? resolvedRoot
-            : `${resolvedRoot}${path.sep}`;
-          return selectCutoffCandidatesInRootStmt.all(
-            tiersJson,
-            tiersJson,
-            resolvedRoot,
-            prefix,
-            prefix,
-          );
-        })()
-      : selectCutoffCandidatesStmt.all(tiersJson, tiersJson);
-    return [...this._toJobs(selectMissingCandidatesStmt.all()), ...this._toJobs(cutoffRows)];
+    let cutoffRows: WantedRow[] = [];
+    if (view !== "missing") {
+      if (downloadRoot) {
+        const resolvedRoot = path.resolve(downloadRoot);
+        const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+        cutoffRows = selectCutoffCandidatesInRootStmt.all(
+          tiersJson,
+          tiersJson,
+          resolvedRoot,
+          prefix,
+          prefix,
+        );
+      } else {
+        cutoffRows = selectCutoffCandidatesStmt.all(tiersJson, tiersJson);
+      }
+    }
+    const missingRows = view === "upgrades" ? [] : selectMissingCandidatesStmt.all();
+    return [...missingRows, ...cutoffRows].map((row) => ({
+      ...rowToSummary(row),
+      createdAt: row.created_at,
+    }));
   }
 
   getActiveUpgradeTargets() {
@@ -2597,6 +2891,14 @@ export class DownloadTracker {
       }
     }
     return count;
+  }
+
+  getFailedTrackRequests(dueBefore: number) {
+    return this._toJobs(selectFailedTrackRequestsStmt.all(dueBefore)).filter(isFailedTrackRequest);
+  }
+
+  getLibraryIssues() {
+    return selectLibraryIssuesStmt.all();
   }
 
   getActiveLibraryRefs() {
@@ -2766,6 +3068,10 @@ export class DownloadTracker {
 
   getStats() {
     return this._collectStats().totals;
+  }
+
+  getStatsSummary() {
+    return this._collectStats();
   }
 
   getLatestUpgradeCheckedAt(playlistTypes: string[]) {

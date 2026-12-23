@@ -100,6 +100,7 @@ beforeEach(() => {
     "library_artists",
   ])
     db.prepare(`DELETE FROM ${table}`).run();
+  db.prepare("DELETE FROM settings WHERE key LIKE 'missing-search:%'").run();
   managementStore.invalidateLibraryManagementCache();
 });
 
@@ -157,4 +158,33 @@ test("the missing search takes 4 albums an hour, longest waiting first, and at m
   vi.setSystemTime(NOW + DAY_MS + 1);
   assert.equal(await runMissingTrackSearch(), 4);
   assert.deepEqual(albums.slice(75).map(searched), [true, true, true, true, false]);
+});
+
+test("failed single songs get their own 4 an hour and 75 a day, longest waiting first", async () => {
+  const songs = Array.from({ length: 80 }, (_, index) => {
+    vi.setSystemTime(NOW - (100 - index) * DAY_MS);
+    const id = downloadTracker.addJob(
+      { artistName: "Single Artist", trackName: `Song ${index + 1}` },
+      "library",
+      { cause: { kind: "request", playlistId: null } },
+    );
+    assert.ok(id);
+    downloadTracker.setFailed(id, "No match");
+    return id;
+  });
+  const albums = [dueAlbum(), dueAlbum()];
+  const retried = () => songs.map((id) => downloadTracker.getJob(id)?.status === "pending");
+
+  const perHour: number[] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    vi.setSystemTime(NOW + hour * HOUR_MS);
+    perHour.push(await runMissingTrackSearch());
+  }
+  assert.deepEqual(perHour, [6, ...Array(17).fill(4), 3, ...Array(5).fill(0)]);
+  assert.deepEqual(retried(), [...Array(75).fill(true), ...Array(5).fill(false)]);
+  assert.ok(albums.every(searched));
+
+  vi.setSystemTime(NOW + DAY_MS + 1);
+  assert.equal(await runMissingTrackSearch(), 4);
+  assert.deepEqual(retried().slice(75), [true, true, true, true, false]);
 });

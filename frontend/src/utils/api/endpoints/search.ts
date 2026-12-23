@@ -4,6 +4,7 @@ import { apiFetchWithin, resolveAuthenticatedApiAssetUrl } from "../core.ts";
 import { searchClient } from "../clients/search.ts";
 import { queryClient, queryKeys } from "../../../queryClient.ts";
 
+export const LIBRARY_SEARCH_LIMIT = 6;
 const searchFetch = apiFetchWithin(12_000);
 
 const withAlbumCover = <T extends { type: string; coverUrl?: string | null }>(item: T): T =>
@@ -11,13 +12,19 @@ const withAlbumCover = <T extends { type: string; coverUrl?: string | null }>(it
     ? { ...item, coverUrl: resolveAuthenticatedApiAssetUrl(item.coverUrl) }
     : item;
 
-export const unifiedSearchQuery = (query: string, limit: number) =>
+export type MusicbrainzSearchScope = "all" | "tracks" | "albums";
+
+export const unifiedSearchQuery = (
+  query: string,
+  limit: number,
+  musicbrainz?: MusicbrainzSearchScope,
+) =>
   queryOptions({
-    queryKey: queryKeys.searchUnified(query, limit),
+    queryKey: queryKeys.searchUnified(query, limit, musicbrainz),
     queryFn: async ({ signal }) => {
       const result = await parseResponse(
         searchClient.unified.$get(
-          { query: { q: query, limit: String(limit) } },
+          { query: { q: query, limit: String(limit), ...(musicbrainz && { musicbrainz }) } },
           { fetch: searchFetch, init: { signal } },
         ),
       );
@@ -64,7 +71,7 @@ export const playlistSearchQuery = (query: string) =>
     queryFn: ({ signal }) =>
       parseResponse(
         searchClient.playlists.$get(
-          { query: { q: query } },
+          { query: { q: query, catalog: "aurral" } },
           { fetch: searchFetch, init: { signal } },
         ),
       ),
@@ -115,12 +122,14 @@ export const searchCatalog = async (
     offset = 0,
     releaseTypes = [],
     sort,
+    musicbrainz = false,
     signal,
   }: {
     limit?: number;
     offset?: number;
     releaseTypes?: string[];
     sort?: string;
+    musicbrainz?: boolean;
     signal?: AbortSignal;
   } = {},
 ) => {
@@ -136,6 +145,7 @@ export const searchCatalog = async (
             offset: String(offset),
             releaseTypes: albumScope && releaseTypes.length ? releaseTypes.join(",") : undefined,
             sort: albumScope ? sort || undefined : undefined,
+            musicbrainz: albumScope && musicbrainz ? "1" : undefined,
           },
         },
         { init: { signal: requestSignal } },
@@ -145,7 +155,13 @@ export const searchCatalog = async (
   };
   if (signal) return fetchCatalog(signal);
   return queryClient.fetchQuery({
-    queryKey: queryKeys.searchCatalog(query, scope, { limit, offset, releaseTypes, sort }),
+    queryKey: queryKeys.searchCatalog(query, scope, {
+      limit,
+      offset,
+      releaseTypes,
+      sort,
+      ...(albumScope && musicbrainz && { musicbrainz: true }),
+    }),
     queryFn: ({ signal: querySignal }) => fetchCatalog(querySignal),
     staleTime: 30_000,
   });

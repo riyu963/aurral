@@ -1,11 +1,13 @@
+import { profileListening } from "./profileListening.ts";
 import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { genreKey } from "../../../lib/genreKey.ts";
 import { MBID_PATTERN } from "../../../lib/mbid.ts";
 import type { ProfileRange } from "../../../lib/profileTelemetry.ts";
 import { db } from "../../config/db-sqlite.ts";
 import type { LibraryEntityGenresRow } from "../../db/rows.ts";
-import type { TopPlays } from "../friendArt.ts";
+import { topPlaysWithArt, type TopPlays } from "../friendArt.ts";
 import { getCachedArtistsByMbid } from "../providers/metadataProvider.ts";
+import { serverTimeZone } from "../serverTimeZone.ts";
 import { enrichWrappedPlaysFromLibrary, readLocalWrappedHistory } from "./history.ts";
 import { calculateWrapped, mergeWrappedPlays, wrappedKey, type WrappedPlay } from "./metrics.ts";
 
@@ -79,12 +81,17 @@ function loadEntityGenres(kind: "artists" | "albums", ids: number[]) {
   for (let i = 0; i < unique.length; i += SQL_CHUNK) {
     const chunk = unique.slice(i, i + SQL_CHUNK);
     const rows = db
-      .prepare<(string | number)[], Pick<LibraryEntityGenresRow, "entity_id" | "name">>(
-        `SELECT entity_id, name FROM library_entity_genres
-         WHERE entity_kind = ? AND entity_id IN (${chunk.map(() => "?").join(",")})`,
+      .prepare<(string | number)[], Pick<LibraryEntityGenresRow, "entity_id" | "name" | "source">>(
+        `SELECT entity_id, name, source FROM library_entity_genres
+         WHERE entity_kind = ? AND entity_id IN (${chunk.map(() => "?").join(",")})
+         ORDER BY entity_id, (source = 'catalog') DESC, rank, name`,
       )
       .all(kind, ...chunk);
+    const hasCatalog = new Set(
+      rows.filter((row) => row.source === "catalog").map((row) => row.entity_id),
+    );
     for (const row of rows) {
+      if (hasCatalog.has(row.entity_id) && row.source !== "catalog") continue;
       const list = map.get(row.entity_id);
       if (list) list.push(row.name);
       else map.set(row.entity_id, [row.name]);
@@ -111,6 +118,7 @@ function loadPreviouslyHeardArtists(userId: number, before: number, artists: str
 }
 
 function computeHeatmap(plays: WrappedPlay[], timeZone: string) {
+  const hours: number[] = [];
   const heatmap = Array.from({ length: 168 }, () => 0);
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
@@ -125,10 +133,11 @@ function computeHeatmap(plays: WrappedPlay[], timeZone: string) {
       if (part.type === "weekday") day = WEEKDAY_INDEX[part.value] ?? 0;
       else if (part.type === "hour") hour = Number(part.value) % 24;
     }
+    hours.push(hour);
     const idx = day * 24 + hour;
     heatmap[idx] = (heatmap[idx] ?? 0) + 1;
   }
-  return heatmap;
+  return { hours, heatmap };
 }
 
 function compareAlbumIdentifiers(a: WrappedPlay, b: WrappedPlay): boolean | null {
@@ -325,7 +334,7 @@ function computeObscurity(
 function collectTop(userId: number, now: number, range: ProfileRange = "30d") {
   const period = {
     year: new Date(now).getUTCFullYear(),
-    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timeZone: serverTimeZone(),
     start: rangeStart(now, range),
     end: now,
   };
@@ -354,12 +363,14 @@ function collectTop(userId: number, now: number, range: ProfileRange = "30d") {
             1000,
         ) / 1000
       : undefined;
+  const { hours, heatmap } = computeHeatmap(plays, period.timeZone);
   return {
+    hours,
     rawPlays: plays,
     top,
     artistGenres,
     albumGenres,
-    heatmap: plays.length ? computeHeatmap(plays, period.timeZone) : undefined,
+    heatmap: plays.length ? heatmap : undefined,
     albumPlayRate: plays.length ? computeAlbumPlayRate(plays) : undefined,
     discoveryRate,
     decades: computeDecades(plays, now),
@@ -454,7 +465,10 @@ export async function profileTopPlaysOf(
 ) {
   const data = collectTop(userId, now, range);
   const cached = await loadCachedArtistSignals(data.rawPlays);
-  return buildSummary(data, cached);
+  return topPlaysWithArt(buildSummary(data, cached), {
+    songs: data.top.topSongs,
+    ...profileListening(data.rawPlays, data.hours, data.top.topAlbums),
+  });
 }
 
 export async function sharedTopPlaysOf(userId: number, now = Date.now()) {

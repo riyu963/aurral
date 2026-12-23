@@ -7,11 +7,12 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 ### Deeper audio check on downloads
 
 - **Each download gets one audio check, stricter than upstream's.** Upstream decodes a download once with ffmpeg. This fork replaces that decode with format-aware checks. FLAC: every frame's CRC-8 and CRC-16 (each frame's end is found by reading its subframes), sample positions and total length, then the decoded audio against the MD5 the encoder stored. MP3: frames must chain with no garbage between them and match the Xing/Info frame count. Ogg (Vorbis, Opus, Ogg FLAC): every page's CRC-32 and sequence number. MP3 and Ogg are then fully decoded and must reach their whole length with at most 3 decoder errors; other formats get that decode alone. Stray tags, padding and junk a downloader appended are ignored: a file is damaged only when its music is.
+- **At most two files are checked at once**, because each is held in memory (up to 256 MB) while it's checked.
 - **A damaged download is rejected like upstream rejects one:** that file is denied for that source, and the pipeline tries the next candidate, then the next source.
 
 ### Download history
 
-- **Album and track menus have Download history (admins).** It lists every outcome for that album or track: downloaded, upgraded, rejected and failed, each with its source (Soulseek user and file, release, indexer), quality and reason. It stays after finished jobs are cleared. Rejected files from album downloads are included.
+- **Album and track menus have Manage → Download history (admins).** It lists every outcome for that album or track: downloaded, upgraded, rejected and failed, each with its source (Soulseek user and file, release, indexer), quality and reason. It stays after finished jobs are cleared. Rejected files from album downloads are included.
 
 ### Save lyrics files switch
 
@@ -21,6 +22,7 @@ The `stable` branch is upstream Aurral's latest release ([lklynet/aurral](https:
 
 - **At most 75 albums a day, 4 an hour.** The hourly automatic search takes those waiting longest first, so a backlog is spread over the day instead of searched in bulk. The 75 holds over any 24 hours. Retry and manual searches aren't limited.
 - **Releases more than 3 months old are searched once a month** instead of once a day. A partial date counts as its last possible day ("2026" is 31 December 2026), and albums with no release date are still searched daily.
+- **Failed songs requested on their own have a separate limit: 75 a day, 4 an hour**, longest waiting first. Each is retried at most once a day, whatever its age.
 
 ### Removed in the 3.4.0 update
 

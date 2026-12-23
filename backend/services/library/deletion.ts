@@ -27,6 +27,7 @@ import {
 import { getLibraryArtistProjection, getLibraryTrack } from "../libraryQueryService.ts";
 import { albumTagCredits } from "../libraryTrackLookup.ts";
 import { logger } from "../logger.ts";
+import { emitPluginEvent } from "../plugins/pluginEvents.ts";
 import { addMonitoringExclusion, clearArtistMonitoringExclusions } from "../monitoringStore.ts";
 import { removePlaylistTracksWithoutDownloads } from "../playlists/trackRemoval.ts";
 import { getArtistByMbid as getMetadataArtistByMbid } from "../providers/metadataProvider.ts";
@@ -94,7 +95,7 @@ function shouldRemoveDownloadJob(
 
 // A done job describes one file, so a name or ID match never takes a job whose
 // file the Library still has somewhere else.
-export async function removeLibraryDownloadJobs(
+async function removeLibraryDownloadJobs(
   library: LibraryCollection,
   tracks: LibraryTrackRecord[],
   filePaths: string[],
@@ -116,7 +117,7 @@ export async function removeLibraryDownloadJobs(
   return dropDownloadJobs(removedJobIds);
 }
 
-export async function dropDownloadJobs(jobIds: string[]) {
+async function dropDownloadJobs(jobIds: string[]) {
   const jobsToRemove = downloadTracker.getWithUpgrades(jobIds);
   if (jobsToRemove.length === 0) return [];
   await cancelDownloadWorkForJobs(jobsToRemove);
@@ -159,7 +160,7 @@ async function cleanupRemovedFolders(
   }
 }
 
-export async function deleteAurralLibraryFiles(paths: string[]) {
+async function deleteAurralLibraryFiles(paths: string[]) {
   const folders = { downloadRoot: resolveDownloadRoot(), readOnlyRoots: readOnlyFolderPaths() };
   const deletablePaths = new Set(
     paths
@@ -197,7 +198,7 @@ export async function deleteAurralLibraryFiles(paths: string[]) {
   return rejected ? (asAppError(rejected.reason) ?? new Error(String(rejected.reason))) : null;
 }
 
-export async function removeAlbumContents(
+async function removeAlbumContents(
   album: LibraryAlbumRecord,
   library: LibraryCollection,
   deleteFiles: boolean,
@@ -236,6 +237,27 @@ export async function removeAlbumContents(
   return { ok: true };
 }
 
+function emitAlbumRemovedEvent(
+  album: {
+    id: string | number;
+    title: string;
+    albumArtist?: string | null;
+    mbid?: string | null;
+    releaseGroupMbid?: string | null;
+  },
+  artist: { name?: string | null } | null | undefined,
+) {
+  emitPluginEvent("album.removed", {
+    album: {
+      id: Number(album.id),
+      title: album.title,
+      artist: album.albumArtist ?? artist?.name ?? null,
+      mbid: album.mbid ?? null,
+      releaseGroupMbid: album.releaseGroupMbid ?? null,
+    },
+  });
+}
+
 export async function deleteAlbum(albumId: unknown, deleteFiles = false) {
   const resolved = resolveManagedAlbum(albumId);
   if (isLibraryFailure(resolved)) return resolved;
@@ -243,6 +265,7 @@ export async function deleteAlbum(albumId: unknown, deleteFiles = false) {
   const artistState = getLibraryManagementEntry("artist", Number(album.artistId));
   const result = await removeAlbumContents(album, library, deleteFiles);
   if (isLibraryFailure(result)) return result;
+  emitAlbumRemovedEvent(album, artist);
   const excluded = addMonitoringExclusion({
     kind: "album",
     mbid: album.releaseGroupMbid || album.mbid,

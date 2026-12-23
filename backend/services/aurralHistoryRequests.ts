@@ -1,8 +1,10 @@
 import path from "node:path";
+import { db } from "../config/db-sqlite.ts";
 import { expandAlbumGrabHistory, queuedAlbumGrabs } from "./albumGrabActivity.ts";
 import { dbOps } from "../db/helpers/index.ts";
 import { resolveBlockedJobReleaseTitle, resolveBlockedJobSourceFilename } from "./downloadUtils.ts";
-import { flowPlaylistConfig } from "./playlists/flowPlaylistConfig.ts";
+import type { PlaylistsRow } from "../db/rows.ts";
+import { flowPlaylistConfig, parseImportSource } from "./playlists/flowPlaylistConfig.ts";
 import { getLibraryAlbumIdsByReference } from "./libraryQueryService.ts";
 import type { AurralHistoryEntry, TrackUpgrade } from "../db/helpers/history.ts";
 import type { AnyQueue, JsonObject } from "./jobs/queue.ts";
@@ -14,12 +16,13 @@ import {
 } from "./jobs/queues.ts";
 import {
   downloadCause,
+  isFailedTrackRequest,
   downloadTracker,
   type DownloadCause,
 } from "./downloadJobs/downloadTracker.ts";
 import { IMPORT_PROVIDER_LABELS, isNativeImportProvider } from "../../lib/importProviders.ts";
 import { isOwnKey } from "../../lib/ownKey.ts";
-import { jobActionsFor } from "./downloadJobs/jobAccess.ts";
+import { canAccessJobType, jobActionsFor } from "./downloadJobs/jobAccess.ts";
 import { pluginIdFromSource, pluginSourceLabels } from "./plugins/pluginStore.ts";
 import type { RequestUser } from "../middleware/requestUser.ts";
 import {
@@ -59,7 +62,7 @@ const KIND_SOURCE_MAP = {
   playlist_tracks_added: "aurral",
 };
 
-const ACTIVITY_HIDDEN_KINDS = new Set([
+export const ACTIVITY_HIDDEN_KINDS = new Set([
   "album_grab",
   "discovery_refresh",
   "flow_generating",
@@ -118,22 +121,34 @@ export const recordRequestGroupDownloaded = async (requestGroupId: string, fileP
 const isQueueActive = (queue: AnyQueue, predicate: (payload: JsonObject) => boolean) =>
   queue.list().some(({ payload }) => payload !== null && predicate(payload));
 
-const canViewPlaylistActivity = (
-  user: RequesterUser | null | undefined,
-  playlistId: unknown,
-  ownerUserId: unknown = undefined,
-) => {
-  if (!user || user.role === "admin") return true;
-  if (ownerUserId !== undefined) {
-    return ownerUserId != null && Number(ownerUserId) === Number(user.id);
-  }
-  const id = String(playlistId || "").trim();
-  if (!id || id === "library") return true;
-  const flow = flowPlaylistConfig.getFlow(id);
-  if (flow) return flowPlaylistConfig.canUserAccessFlow(user, flow);
-  const playlist = flowPlaylistConfig.getStaticPlaylist(id);
-  return playlist ? flowPlaylistConfig.canUserAccessStaticPlaylist(user, playlist) : false;
-};
+function activityAccess(user: RequestUser | null) {
+  const access = new Map<string, boolean>();
+  const canAccess = (id: string) => {
+    const cached = access.get(id);
+    if (cached !== undefined) return cached;
+    const allowed = canAccessJobType(user ?? undefined, id);
+    access.set(id, allowed);
+    return allowed;
+  };
+  const visible = (playlistId: unknown, ownerUserId?: unknown) => {
+    if (!user || user.role === "admin") return true;
+    if (ownerUserId !== undefined)
+      return ownerUserId != null && Number(ownerUserId) === Number(user.id);
+    const id = String(playlistId || "").trim();
+    return !id || canAccess(id);
+  };
+  const actions = (entry: AurralHistoryEntry, job: TrackedJob | null) => {
+    if (!user || !job || entry.kind !== "track_download") return {};
+    const actions = jobActionsFor(
+      user,
+      job,
+      () => requesterFromMetadata(entry.metadata)?.userId,
+      canAccess,
+    );
+    return { ...actions, canStopWatching: actions.canControl && isFailedTrackRequest(job) };
+  };
+  return { visible, actions };
+}
 
 type PlaylistOperationRow = ReturnType<typeof playlistOperationQueue.list>[number];
 
@@ -173,7 +188,9 @@ const toPendingPlaylistImportEntry = (
     kind: "playlist_import",
     ...pendingImportStateFields(row.state === "running", playlistName),
     subtitle: formatPendingPlaylistSubtitle(payload, trackCount),
-    href: flowPlaylistConfig.getStaticPlaylist(playlistId) ? buildPlaylistHref(playlistId) : null,
+    href: flowPlaylistConfig.getStaticPlaylistDetails(playlistId)
+      ? buildPlaylistHref(playlistId)
+      : null,
     metadata: {
       operationId: row.id,
       playlistId,
@@ -352,8 +369,14 @@ const syncFlowGenerationHistory = async (historyEntries: AurralHistoryEntry[] | 
   }
 };
 
+// An album row loads the track rows of all of its tracks, and those rows can
+// be older than the recent history window. Sync them too, or a held track
+// whose job is gone keeps its album row in Queue as Needs review.
+const loadActivityHistory = () =>
+  expandAlbumGrabHistory(loadRecentHistory(), Date.now() - MAX_AGE_MS, () => true).entries;
+
 const syncActivityFeedHistory = async () => {
-  await syncTrackDownloadHistory(loadRecentHistory());
+  await syncTrackDownloadHistory(loadActivityHistory());
 };
 
 export const syncProcessingActivityHistory = async () => {
@@ -377,31 +400,54 @@ export interface AlbumGrab {
 export type ActivityCause = DownloadCause & { name: string | null; syncedFrom: string | null };
 
 const resolvePlaylistSyncedFrom = (
-  playlist: ReturnType<typeof flowPlaylistConfig.getStaticPlaylist>,
+  source: ReturnType<typeof parseImportSource> | undefined,
+  sourceName: string | null | undefined,
 ) => {
-  const source = playlist?.importSource;
   if (!source?.syncEnabled) return null;
   if (isNativeImportProvider(source.provider)) return IMPORT_PROVIDER_LABELS[source.provider];
-  return playlist?.sourceName || null;
+  return sourceName || null;
 };
 
-const causeDescriber = () => {
+export function playlistSyncSources(ids: string[]) {
+  const sources = new Map<string, string>();
+  if (!ids.length) return sources;
+  const rows = db
+    .prepare<[string], Pick<PlaylistsRow, "id" | "source_name" | "import_source_json">>(
+      "SELECT id,source_name,import_source_json FROM playlists WHERE id IN (SELECT value FROM json_each(?)) AND import_source_json IS NOT NULL",
+    )
+    .all(JSON.stringify(ids));
+  for (const row of rows) {
+    const label = resolvePlaylistSyncedFrom(
+      parseImportSource(row.import_source_json),
+      row.source_name,
+    );
+    if (row.id && label) sources.set(row.id, label);
+  }
+  return sources;
+}
+
+const playlistDescriptions = () => {
   const playlists = new Map<string, Pick<ActivityCause, "name" | "syncedFrom">>();
   const describePlaylist = (id: string) => {
-    const playlist = flowPlaylistConfig.getStaticPlaylist(id);
+    const playlist = flowPlaylistConfig.getStaticPlaylistDetails(id);
     return {
       name: playlist?.name ?? flowPlaylistConfig.getFlow(id)?.name ?? null,
-      syncedFrom: resolvePlaylistSyncedFrom(playlist),
+      syncedFrom: resolvePlaylistSyncedFrom(playlist?.importSource, playlist?.sourceName),
     };
   };
-  return (cause: DownloadCause | null): ActivityCause | null => {
+  const lookup = (id: string) => {
+    const described = playlists.get(id) ?? describePlaylist(id);
+    playlists.set(id, described);
+    return described;
+  };
+  const describeCause = (cause: DownloadCause | null): ActivityCause | null => {
     if (!cause) return null;
     const id = cause.playlistId;
     if (!id) return { ...cause, name: null, syncedFrom: null };
-    const described = playlists.get(id) ?? describePlaylist(id);
-    playlists.set(id, described);
-    return { ...cause, ...described };
+    return { ...cause, ...lookup(id) };
   };
+  const name = (id: string | null | undefined) => (id ? lookup(id).name || id : "Playlist");
+  return { name, describeCause };
 };
 
 export interface RequestItem {
@@ -438,10 +484,12 @@ export interface RequestItem {
   releaseTitle: string | null;
   upgrade: TrackUpgrade | null;
   cause: ActivityCause | null;
+  progress: number | null;
   inQueue: boolean;
   jobRemoved: boolean;
   canControl: boolean;
   canReview: boolean;
+  canStopWatching?: boolean;
 }
 
 type HistoryRequestOptions = {
@@ -454,10 +502,12 @@ type HistoryRequestOptions = {
   libraryAlbumId?: string | null;
   requestGroupId?: string | null;
   cause?: ActivityCause | null;
+  progress?: number | null;
   sourceSummary?: string | null;
   jobRemoved?: boolean;
   canControl?: boolean;
   canReview?: boolean;
+  canStopWatching?: boolean;
 };
 
 const firstTrimmedText = (primary: unknown, fallback: unknown) =>
@@ -529,9 +579,11 @@ const buildHistoryMetadataFields = (entry: AurralHistoryEntry, options: HistoryR
 
 const buildHistoryControlFields = (entry: AurralHistoryEntry, options: HistoryRequestOptions) => ({
   cause: options.cause ?? null,
+  progress: options.progress ?? null,
   jobRemoved: options.jobRemoved ?? false,
   canControl: options.canControl ?? false,
   canReview: options.canReview ?? false,
+  ...(options.canStopWatching && { canStopWatching: true }),
   inQueue:
     entry.status === "processing" || entry.status === "pending" || entry.status === "blocked",
 });
@@ -560,7 +612,27 @@ export const toHistoryRequestItem = (
   };
 };
 
-const FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// A poll parked on its source's listing carries the percent the source last
+// reported, for its track and every track of the album it downloads.
+const progressStatement = db.prepare<[string], { jobId: string; progress: number }>(`
+  WITH polls AS (
+    SELECT payload, payload->>'$.progress' AS progress FROM jobs
+    WHERE queue = ? AND state IN ('pending', 'running')
+      AND payload->>'$.parked' = 1 AND payload->>'$.progress' IS NOT NULL
+  )
+  SELECT payload->>'$.jobId' AS jobId, progress FROM polls
+  UNION ALL
+  SELECT member.value, progress FROM polls, json_each(polls.payload, '$.albumGroupJobIds') member
+`);
+
+const downloadProgress = () =>
+  new Map(
+    progressStatement
+      .all(downloadPipelineQueue.name)
+      .map(({ jobId, progress }) => [jobId, progress] as const),
+  );
 
 const entryJobId = (entry: AurralHistoryEntry) => String(entry.metadata?.jobId || "").trim();
 
@@ -608,15 +680,15 @@ const buildActiveTrackHistoryMetadata = (
   downloadClient: job?.downloadClient || null,
 });
 
-const buildActiveTrackHistory = (job: HistoryJob | null | undefined): AurralHistoryEntry => {
-  const playlistId = job?.playlistId || job?.playlistType;
+const buildActiveTrackHistory = (job: TrackedJob, name: string): AurralHistoryEntry => {
+  const playlistId = job.playlistId || job.playlistType;
   const display = resolveActiveJobDisplay(job);
   const subtitle =
     display.status === "blocked"
-      ? job?.error || "Blocked for review"
-      : `${job?.artistName || "Artist"} · ${resolvePlaylistName(playlistId)}`;
+      ? job.error || "Blocked for review"
+      : `${job.artistName || "Artist"} · ${name}`;
   return {
-    id: stableId("track_download", job?.id),
+    id: stableId("track_download", job.id),
     kind: "track_download",
     title: display.title,
     subtitle,
@@ -624,7 +696,7 @@ const buildActiveTrackHistory = (job: HistoryJob | null | undefined): AurralHist
     statusLabel: display.statusLabel,
     href: buildTrackJobHref(job),
     metadata: buildActiveTrackHistoryMetadata(job, playlistId),
-    createdAt: Number(job?.createdAt) || Date.now(),
+    createdAt: Number(job.createdAt) || Date.now(),
   };
 };
 
@@ -649,6 +721,13 @@ const isHiddenHistoryEntry = (
   return entry.status === "failed" && now - entry.createdAt >= FAILED_RETENTION_MS;
 };
 
+function historyAlbumMbid(
+  entry: AurralHistoryEntry,
+  job: TrackedJob | null,
+  manifest?: GrabManifest,
+) {
+  return job?.albumMbid || entry.metadata?.albumMbid || manifest?.albumMbid || null;
+}
 const toVisibleHistoryRecord = (
   entry: AurralHistoryEntry,
   now: number,
@@ -662,7 +741,7 @@ const toVisibleHistoryRecord = (
   const job = activeJobs.get(jobId) ?? otherJobs.get(jobId) ?? null;
   const albumGrabId = entry.metadata?.albumGrabId;
   const manifest = albumGrabId ? manifests.get(albumGrabId) : undefined;
-  const albumMbid = job?.albumMbid || entry.metadata?.albumMbid || manifest?.albumMbid || null;
+  const albumMbid = historyAlbumMbid(entry, job, manifest);
   return { entry, job, jobId, manifest, albumMbid };
 };
 
@@ -744,15 +823,6 @@ const resolveBlockedEntryFields = (entry: AurralHistoryEntry, job: TrackedJob | 
   };
 };
 
-const resolveVisibleEntryActions = (
-  user: RequestUser | null,
-  entry: AurralHistoryEntry,
-  job: TrackedJob | null,
-) => {
-  if (!user || !job || entry.kind !== "track_download") return {};
-  return jobActionsFor(user, job, () => requesterFromMetadata(entry.metadata)?.userId);
-};
-
 const resolveVisibleLibraryAlbumId = (
   entry: AurralHistoryEntry,
   albumMbid: string | null,
@@ -760,15 +830,25 @@ const resolveVisibleLibraryAlbumId = (
 ) =>
   entry.metadata?.canonicalAlbumId || (albumMbid ? (libraryAlbumIds.get(albumMbid) ?? null) : null);
 
+const downloadingProgress = (
+  entry: AurralHistoryEntry,
+  job: TrackedJob | null,
+  progress: ReadonlyMap<string, number>,
+) =>
+  entry.kind === "track_download" && job?.status === "downloading"
+    ? (progress.get(job.id) ?? null)
+    : null;
+
 const toVisibleHistoryRequestItem = (
   record: VisibleHistoryRecord,
   context: {
-    user: RequestUser | null;
+    actions: ReturnType<typeof activityAccess>["actions"];
     queuedAlbums: ReturnType<typeof queuedAlbumGrabs>;
     libraryAlbumIds: Map<string, string>;
     libraryAlbumHrefsByPath: Map<string, string>;
-    describeCause: ReturnType<typeof causeDescriber>;
+    describeCause: ReturnType<typeof playlistDescriptions>["describeCause"];
     pluginLabels: ReadonlyMap<string, string> | null;
+    progress: ReadonlyMap<string, number>;
   },
 ) => {
   const { entry, job, jobId, manifest: grab, albumMbid } = record;
@@ -786,11 +866,12 @@ const toVisibleHistoryRequestItem = (
     requestGroupId: job?.requestGroupId || manifest?.requestGroupId,
     albumGrab: manifest ? { ...manifest, libraryAlbumId } : null,
     cause: isTrackDownload && job ? context.describeCause(downloadCause(job)) : null,
+    progress: downloadingProgress(entry, job, context.progress),
     sourceSummary: context.pluginLabels
       ? activityPluginSourceSummary(entry.metadata, context.pluginLabels)
       : null,
     jobRemoved: isTrackDownload && Boolean(jobId) && !job,
-    ...resolveVisibleEntryActions(context.user, entry, job),
+    ...context.actions(entry, job),
   });
 };
 
@@ -800,6 +881,8 @@ export const getAurralHistoryRequests = async (user: RequestUser | null = null) 
     ...loadPendingPlaylistImportHistory(user),
     ...loadRecentHistory(),
   ];
+  const access = activityAccess(user);
+  const playlists = playlistDescriptions();
   const entryIds = new Set(entries.map((e) => e.id));
 
   const activeJobs = new Map(
@@ -813,10 +896,10 @@ export const getAurralHistoryRequests = async (user: RequestUser | null = null) 
   });
   const storedEntries = dbOps.getAurralHistoryByIds(unlisted.map(({ historyId }) => historyId));
   for (const { job, historyId } of unlisted) {
-    const entry = storedEntries.get(historyId) || buildActiveTrackHistory(job);
-    if (
-      !canViewPlaylistActivity(user, entry.metadata?.playlistId || entry.metadata?.playlistType)
-    ) {
+    const entry =
+      storedEntries.get(historyId) ||
+      buildActiveTrackHistory(job, playlists.name(job.playlistId || job.playlistType));
+    if (!access.visible(entry.metadata?.playlistId || entry.metadata?.playlistType)) {
       continue;
     }
     entries.push(entry);
@@ -825,8 +908,7 @@ export const getAurralHistoryRequests = async (user: RequestUser | null = null) 
 
   const now = Date.now();
   const canViewEntry = (entry: AurralHistoryEntry) =>
-    canViewPlaylistActivity(
-      user,
+    access.visible(
       entry.metadata?.playlistId || entry.metadata?.playlistType,
       entry.metadata?.ownerUserId,
     );
@@ -844,6 +926,15 @@ export const getAurralHistoryRequests = async (user: RequestUser | null = null) 
       entry.kind === "track_download" && job && !manifest ? [job] : [],
     ),
   );
+  return presentHistory(visible, access.actions, queuedAlbums, playlists.describeCause);
+};
+
+function presentHistory(
+  visible: VisibleHistoryRecord[],
+  actions: ReturnType<typeof activityAccess>["actions"],
+  queuedAlbums: ReturnType<typeof queuedAlbumGrabs>,
+  describeCause: ReturnType<typeof playlistDescriptions>["describeCause"],
+) {
   const libraryAlbumIds = getLibraryAlbumIdsByReference(
     visible.flatMap(({ entry, albumMbid }) =>
       entry.metadata?.canonicalAlbumId || !albumMbid ? [] : [albumMbid],
@@ -864,13 +955,59 @@ export const getAurralHistoryRequests = async (user: RequestUser | null = null) 
       job?.downloadClient ?? entry.metadata?.downloadClient,
     ].some((source) => pluginIdFromSource(source)),
   );
+  const downloading = visible.some(
+    ({ entry, job }) => entry.kind === "track_download" && job?.status === "downloading",
+  );
   const context = {
-    user,
+    actions,
     queuedAlbums,
     libraryAlbumIds,
     libraryAlbumHrefsByPath,
-    describeCause: causeDescriber(),
+    describeCause,
     pluginLabels: hasPluginSource ? pluginSourceLabels() : null,
+    progress: downloading ? downloadProgress() : new Map<string, number>(),
   };
   return visible.map((record) => toVisibleHistoryRequestItem(record, context));
-};
+}
+
+function currentTrackEntry(job: TrackedJob, name: string | null, stored?: AurralHistoryEntry) {
+  const active = ["pending", "downloading", "cancel_requested"].includes(job.status);
+  if (stored && job.status !== "blocked") {
+    const pending = ["processing", "pending"].includes(stored.status);
+    if (active === pending && stored.status !== "blocked") return stored;
+  }
+  const live = buildActiveTrackHistory(job, name || "Library");
+  const entry = { ...live, metadata: { ...stored?.metadata, ...live.metadata } };
+  if (active || job.status === "blocked") return entry;
+  entry.status = job.status === "done" ? "completed" : job.status;
+  entry.statusLabel = job.status === "done" ? "Downloaded" : job.status;
+  entry.subtitle = job.error ?? null;
+  entry.title = job.trackName;
+  return entry;
+}
+
+export function activityRows(
+  user: RequestUser,
+  rows: { id: string; jobId: string | null; name: string | null }[],
+) {
+  const entries = dbOps.getAurralHistoryByIds(rows.map((row) => row.id));
+  const jobs = downloadTracker.getJobs(rows.flatMap((row) => (row.jobId ? [row.jobId] : [])));
+  const names = new Map<string, string>();
+  const visible: VisibleHistoryRecord[] = rows.flatMap(({ id, jobId, name }) => {
+    const job = jobId ? (jobs.get(jobId) ?? null) : null;
+    const stored = entries.get(id);
+    const entry = job ? currentTrackEntry(job, name, stored) : stored;
+    if (!entry) return [];
+    const playlist = job && downloadCause(job)?.playlistId;
+    if (playlist && name) names.set(playlist, name);
+    const albumMbid = historyAlbumMbid(entry, job);
+    return [{ entry, job, jobId: jobId ?? "", manifest: undefined, albumMbid }];
+  });
+  const sources = playlistSyncSources([...names.keys()]);
+  return presentHistory(visible, activityAccess(user).actions, new Map(), (cause) => {
+    if (!cause) return null;
+    const name = cause.playlistId ? names.get(cause.playlistId) : null;
+    const syncedFrom = cause.playlistId ? (sources.get(cause.playlistId) ?? null) : null;
+    return name === undefined ? null : { ...cause, name, syncedFrom };
+  });
+}

@@ -44,7 +44,6 @@ function isDiscoverHomePath(pathname: string) {
 
 function isDiscoverBrowsePath(pathname: string) {
   if (!pathname) return false;
-  if (pathname === "/discover/news" || pathname.startsWith("/discover/news/")) return false;
   if (pathname.startsWith("/artist/")) return true;
   if (pathname.startsWith("/discover/")) return true;
   if (pathname === "/search") return true;
@@ -73,7 +72,6 @@ function isDiscoverExitPath(pathname: string) {
   if (pathname.startsWith("/library")) return true;
   if (pathname.startsWith("/shows")) return true;
   if (pathname.startsWith("/playlists")) return true;
-  if (pathname.startsWith("/activity")) return true;
   return false;
 }
 
@@ -134,11 +132,9 @@ function normalizeDiscoverPath(path: string | undefined) {
   if (artistPath) return artistPath;
   let normalizedPathname = pathname;
   if (normalizedPathname === "/shows") normalizedPathname = "/shows/all";
-  if (normalizedPathname === "/activity") {
-    normalizedPathname = "/activity/queue";
-  }
   if (!search) return normalizedPathname;
   const params = new URLSearchParams(search);
+  params.delete("activity");
   const normalizedSearch = params.toString();
   return normalizedSearch ? `${normalizedPathname}?${normalizedSearch}` : normalizedPathname;
 }
@@ -180,7 +176,7 @@ function buildSearchRecentLabel(params: URLSearchParams) {
 
 const STATIC_RECENT_PREFIXES: readonly [string, string][] = [
   ["/discover/playlists", "Playlists"],
-  ["/discover/recommended", "Recommended"],
+  ["/discover/releases", "New releases"],
   ["/discover/trending", "Trending"],
   ["/shows", "Shows"],
   ["/playlists", "Playlist"],

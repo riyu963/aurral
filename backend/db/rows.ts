@@ -15,6 +15,13 @@ export interface AudioLoudnessRow {
   measured_at: number;
 }
 
+export interface AudioProfilesRow {
+  file_id: number;
+  bpm: number | null;
+  features: Buffer | null;
+  sample: number;
+}
+
 export interface AurralHistoryRow {
   id: string | null;
   kind: string;
@@ -140,6 +147,7 @@ export interface DownloadJobsRow {
   retry_cycle: number;
   active_attempt_id: string | null;
   cancelled_at: number | null;
+  quality_upgrade_misses: number;
 }
 
 export interface DownloadJobsRevisionRow {
@@ -154,6 +162,21 @@ export interface DownloadProviderWorkRow {
   work_id: string;
   username: string;
   created_at: number;
+}
+
+export interface EditorialImpressionsRow {
+  user_id: number;
+  playlist_id: string;
+  last_shown_at: number;
+  shown_count: number;
+  last_opened_at: number;
+  last_played_at: number;
+}
+
+export interface ExcludedScrobblesRow {
+  event_id: number;
+  provider: string;
+  account: string;
 }
 
 export interface FlowsRow {
@@ -251,26 +274,6 @@ export interface ImagesCacheRow {
   created_at: string;
 }
 
-export interface InboxItemsRow {
-  id: string | null;
-  user_id: number;
-  kind: string;
-  source_key: string;
-  title: string;
-  subtitle: string | null;
-  href: string | null;
-  image_url: string | null;
-  metadata: string | null;
-  is_read: number;
-  is_saved: number;
-  is_dismissed: number;
-  is_added: number;
-  dismissed_until: number | null;
-  expires_at: number | null;
-  created_at: number;
-  updated_at: number;
-}
-
 export interface JobLocksRow {
   name: string;
   owner: string;
@@ -319,6 +322,7 @@ export interface LibraryAlbumTracksRow {
   track_id: number;
   disc_number: number;
   track_number: number;
+  monitored: number;
   created_at: number;
 }
 
@@ -336,6 +340,11 @@ export interface LibraryAlbumsRow {
   updated_at: number;
 }
 
+export interface LibraryAlbumsChangedRow {
+  version: number;
+  album_id: number;
+}
+
 export interface LibraryArtistsRow {
   id: number;
   identity_key: string;
@@ -347,11 +356,22 @@ export interface LibraryArtistsRow {
   updated_at: number;
 }
 
+export interface LibraryCatalogGenresRow {
+  entity_kind: string;
+  mbid: string;
+  genres_json: string;
+  status: string;
+  policy_version: number;
+  updated_at: number;
+}
+
 export interface LibraryEntityGenresRow {
   entity_kind: string;
   entity_id: number;
   name: string;
   genre_key: string;
+  rank: number;
+  source: string;
 }
 
 export interface LibraryExportRevisionRow {
@@ -477,6 +497,11 @@ export interface LibrarySearchFtsRow {
   search_text: string;
 }
 
+export interface LibraryTrackArtistsRow {
+  artist_mbid: string;
+  track_id: number;
+}
+
 export interface LibraryTracksRow {
   id: number;
   identity_key: string;
@@ -509,25 +534,13 @@ export interface MetadataResponseCacheRow {
   response: Buffer;
   fresh_until: number;
   stale_until: number;
+  fields_json: string | null;
 }
 
 export interface MusicbrainzArtistMbidCacheRow {
   artist_name_key: string | null;
   mbid: string | null;
   updated_at: number;
-}
-
-export interface NewsArticlesRow {
-  id: string | null;
-  source_url: string;
-  source: string;
-  url: string;
-  title: string;
-  description: string | null;
-  categories: string;
-  image_url: string | null;
-  image_checked: number;
-  published_at: number;
 }
 
 export interface PlayAlbumStatsRow {
@@ -553,6 +566,7 @@ export interface PlayEventsRow {
   source: string;
   created_at: number;
   external_id: string | null;
+  include_in_taste: number;
 }
 
 export interface PlaylistMembersRow {
@@ -581,6 +595,8 @@ export interface PlaylistTracksRow {
   artist_aliases_json: string;
   reason: string | null;
   added_by_user_id: number | null;
+  smart_pending: number;
+  added_at: number | null;
 }
 
 export interface PlaylistsRow {
@@ -598,6 +614,7 @@ export interface PlaylistsRow {
   created_at: number;
   updated_at: number;
   position: number;
+  smart_organize: number;
 }
 
 export interface PlaylistsRevisionRow {
@@ -612,6 +629,22 @@ export interface PluginDevKeysRow {
   created_at: number;
   expires_at: number;
   last_used_at: number | null;
+  scope: string;
+}
+
+export interface PluginUserPreferencesRow {
+  user_id: number;
+  plugin_id: string;
+  pinned: number;
+  hidden_placements: string;
+  updated_at: number;
+}
+
+export interface PluginUserSettingsRow {
+  user_id: number;
+  plugin_id: string;
+  settings: string;
+  updated_at: number;
 }
 
 export interface PluginsRow {
@@ -634,6 +667,7 @@ export interface RejectedDownloadSourcesRow {
   source: string;
   candidate_key: string;
   created_at: number;
+  explicit: number;
 }
 
 export interface ReleaseFeedRow {
@@ -707,6 +741,25 @@ export interface SlskdTransferHistoryRow {
   cleaned_at: number | null;
 }
 
+export interface SmartRepeatPlansRow {
+  path: string;
+  size: number;
+  mtime_ms: number;
+  plan: string;
+}
+
+export interface SoundGroupsRow {
+  id: string;
+  title: string | null;
+  members: string;
+}
+
+export interface SoundIndexRow {
+  id: number;
+  changes: number;
+  indexed: number;
+}
+
 export interface SpotifyImportArtistsRow {
   user_id: number;
   artist: string;
@@ -746,6 +799,12 @@ export interface SubsonicStarsRow {
   entity_kind: string;
   entity_key: string;
   created_at: number;
+  catalog_json: string | null;
+}
+
+export interface TasteExclusionsRow {
+  user_id: number;
+  item_key: string;
 }
 
 export interface TrendingChartDaysRow {
@@ -789,6 +848,7 @@ export interface UsersRow {
   api_key: string | null;
   api_key_hash: string | null;
   blend: number;
+  supporter_prompt_at: number | null;
 }
 
 export interface WrappedReportsRow {

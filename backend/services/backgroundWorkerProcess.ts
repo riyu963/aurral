@@ -1,3 +1,4 @@
+import { playbackSignal, setPlaybackActive } from "./playbackActivity.ts";
 import { MEDIA_WORKER_GROUP, WORKER_GROUPS } from "./jobs/groups.ts";
 import { logger, safeLogDiagnostic, startLogSink } from "./logger.ts";
 import { asAppError } from "../../lib/errors.ts";
@@ -36,12 +37,14 @@ const runtime = isMediaWorker
       ...(await import("./appRuntime.ts")),
       ...(await import("./jobs/worker.ts")),
       ...(await import("./jobs/queue.ts")),
+      ...(await import("./ytdlpFast.ts")),
       localDownloadOwner: (
         await import("./downloadJobs/downloadOwnerClient.ts")
       ).getLocalDownloadOwnerState(),
     };
 
 const DEFAULT_IDLE_STOP_MS = isMediaWorker ? 15_000 : 30_000;
+const hasConfiguredIdleStop = Boolean(process.env.AURRAL_WORKER_IDLE_STOP_MS?.trim());
 const IDLE_STOP_MS = (() => {
   const configured = Number(process.env.AURRAL_WORKER_IDLE_STOP_MS);
   if (!Number.isFinite(configured)) return DEFAULT_IDLE_STOP_MS;
@@ -53,11 +56,13 @@ let ownerCommandsInFlight = 0;
 let lastOwnerCommandAt = 0;
 let lastBusyAt = Date.now();
 type SupervisorMessage =
+  | { type: "playback"; active: boolean }
   | { type: "shutdown" | "retire" | "queue-wake" }
   | { type: "download-owner-command"; requestId: number; method: unknown; args?: unknown };
 
 function isSupervisorMessage(value: unknown): value is SupervisorMessage {
   if (!isRecord(value) || typeof value.type !== "string") return false;
+  if (value.type === "playback") return typeof value.active === "boolean";
   if (value.type === "shutdown" || value.type === "retire" || value.type === "queue-wake") {
     return true;
   }
@@ -132,7 +137,7 @@ async function handleWorkerCommand(
       ? await executeMediaWorkerCommand(method, args)
       : await executeDownloadOwnerCommand(method, args);
     if (!process.connected) return;
-    if (!isMediaWorker) sendToSupervisor({ type: "cache-invalidate", cache: "playlists" });
+    if (!isMediaWorker) sendToSupervisor({ type: "playlists-changed" });
     sendToSupervisor({ type: "download-owner-response", requestId, result });
   } catch (error) {
     reportWorkerCommandFailure(requestId, method, error);
@@ -157,14 +162,21 @@ function isBusy() {
   }
 }
 
+function shouldKeepYtdlpWarm() {
+  if (hasConfiguredIdleStop || isMediaWorker || !runtime) return false;
+  if (runtime.isYtdlpWarmActive()) return true;
+  return playbackSignal().aborted && runtime.hasLiveYtdlpWorker();
+}
+
 function isIdle() {
   if (stopping || !IDLE_STOP_MS) return false;
-  if (isBusy()) lastBusyAt = Date.now();
+  if (isBusy() || shouldKeepYtdlpWarm()) lastBusyAt = Date.now();
   return Date.now() - Math.max(lastBusyAt, lastOwnerCommandAt) >= IDLE_STOP_MS;
 }
 
 process.on("message", (received) => {
   if (!isSupervisorMessage(received)) return;
+  if (received.type === "playback") setPlaybackActive(received.active);
   if (received.type === "shutdown") void stop();
   if (received.type === "download-owner-command") {
     ownerCommandsInFlight += 1;
@@ -189,6 +201,7 @@ process.once("disconnect", () => {
   void stop();
 });
 
+setPlaybackActive(process.env.AURRAL_PLAYBACK_ACTIVE === "1");
 runtime?.startGroupWorkers();
 sendToSupervisor({ type: "ready", group });
 const heartbeat = setInterval(() => {

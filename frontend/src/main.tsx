@@ -2,7 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App.tsx";
 import "@fontsource-variable/plus-jakarta-sans";
-import "@fontsource-variable/mona-sans";
+import "@fontsource-variable/archivo";
 import "./index.css";
 import { reportClientError, startErrorReporting } from "./utils/errorReporting.ts";
 import { getBootstrapStatus } from "./utils/appHealth.ts";
@@ -11,7 +11,6 @@ import { getBrowserStorage } from "./utils/browserCapabilities.ts";
 import { prefetchRoute, prefetchRouteModule } from "./navigation/routePrefetch.ts";
 import {
   getBootBootstrapPromise,
-  getBootDiscoverHomePromise,
   getBootLibraryHomePromise,
   getBootResponsePromises,
 } from "./utils/bootPrefetch.ts";
@@ -25,7 +24,11 @@ const prefetchCurrentRoute = async () => {
   prefetchRouteModule(routePath);
   const bootstrap = await getBootstrapStatus();
   if (bootstrap.onboardingRequired || (bootstrap.authRequired && !bootstrap.user)) return;
-  await prefetchRoute(routePath, { userId: bootstrap.user?.id ?? null });
+  const { user } = bootstrap;
+  await prefetchRoute(routePath, {
+    userId: user?.id ?? null,
+    canAccessPlaylists: user?.role === "admin" || Boolean(user?.permissions.accessPlaylists),
+  });
 };
 
 const waitBriefly = (promises: (Promise<unknown> | null)[]) => {
@@ -54,13 +57,11 @@ if (!window.location.pathname.endsWith("/oauth.html")) {
   const routeModuleReady = prefetchRouteModule(routePath);
   const bootstrapReady = getBootBootstrapPromise();
   const libraryHomeReady = getBootLibraryHomePromise(bootSource);
-  const discoverHomeReady = getBootDiscoverHomePromise();
   const routeResponsesReady = getBootResponsePromises();
   void waitBriefly([
     routeModuleReady,
     bootstrapReady,
     libraryHomeReady,
-    discoverHomeReady,
     ...routeResponsesReady,
   ]).then(() => {
     prefetchCurrentRoute().catch(() => {});

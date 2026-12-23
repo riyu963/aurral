@@ -12,6 +12,7 @@ import {
   type AlbumQuery,
   type DownloadSource,
   type Upgrade,
+  wholePercent,
 } from "./download/downloadSource.ts";
 import {
   buildUsenetSearchQueries,
@@ -24,7 +25,7 @@ import { prowlarrClient } from "./prowlarrClient.ts";
 import { orderAdvertisedQualityCandidates } from "./qualityProfileModel.ts";
 import { getQualityProfile } from "./qualityProfile.ts";
 import { logger } from "./logger.ts";
-import { qbittorrentClient } from "./qbittorrentClient.ts";
+import { IMPORTED_TAG, qbittorrentClient } from "./qbittorrentClient.ts";
 
 const releaseData = v.object({
   downloadUrl: v.nullish(v.string()),
@@ -37,7 +38,6 @@ const STOPPED_STATES = new Set(["stoppedUP", "pausedUP"]);
 const METADATA_STOPPED_STATES = new Set(["stoppedDL", "pausedDL"]);
 const downloading = (torrent: { progress: number; state: string }) =>
   torrent.progress < 1 || BUSY_STATES.has(torrent.state);
-const IMPORTED_TAG = "aurral-imported";
 const REJECTED_TAG = "aurral-rejected";
 const STALL_SECONDS = 60 * 60;
 
@@ -46,6 +46,13 @@ const stalled = (torrent: { progress: number; time_active: number; last_activity
   torrent.progress < 1 &&
   torrent.time_active >= STALL_SECONDS &&
   Date.now() / 1000 - torrent.last_activity >= STALL_SECONDS;
+const keepOnDiscard = (torrent: {
+  progress: number;
+  downloaded: number;
+  private?: boolean | null;
+}) =>
+  torrent.progress >= 1 ||
+  (torrent.private === true && (torrent.downloaded > 0 || torrent.progress > 0));
 
 const failure = (error: unknown) => asAppError(error)?.message || String(error);
 const tagList = (tags: string) =>
@@ -72,11 +79,20 @@ async function deleteDownloadTags(tags: string[]) {
   }
 }
 
-async function searchReleases(album: AlbumQuery, upgrade: Upgrade) {
+// Indexers often use the release's magnet link as its GUID, and one that lists
+// many trackers outgrows a result ID. The magnet's exact topic (its info hash)
+// identifies the same torrent and stays short.
+function releaseId(guid: string | null | undefined) {
+  if (!guid || !/^magnet:\?/i.test(guid)) return guid;
+  return new URLSearchParams(guid.slice(guid.indexOf("?") + 1)).get("xt") || guid;
+}
+
+async function searchReleases(album: AlbumQuery, upgrade: Upgrade, denied: ReadonlySet<string>) {
   const indexers = await prowlarrClient.getEnabledTorrentIndexers();
   if (indexers.length === 0)
     throw new DownloadSourceError("Prowlarr has no torrent indexers turned on");
   const musicIndexers = indexers.filter((indexer) => indexer.musicSearch);
+  const deniedIds = new Set([...denied].map((entry) => entry.toLowerCase()));
   const context = {
     artistName: album.artist,
     albumName: album.title,
@@ -117,6 +133,9 @@ async function searchReleases(album: AlbumQuery, upgrade: Upgrade) {
       currentTier: upgrade?.currentTier ?? null,
       upgrade: upgrade !== null,
       readName: (entry) => entry.raw.release.title,
+    }).filter((entry) => {
+      const id = releaseId(entry.raw.release.guid) || String(entry.raw.downloadUrl);
+      return !deniedIds.has(id.toLowerCase());
     });
     if (ordered.length > 0) return ordered;
   }
@@ -250,13 +269,13 @@ export const qbittorrentSource = {
   id: "qbittorrent",
   staging: "qbittorrent",
   albums: {
-    async search(album, { upgrade }) {
-      const ranked = await searchReleases(album, upgrade).catch((error: unknown) => {
+    async search(album, { upgrade, denied }) {
+      const ranked = await searchReleases(album, upgrade, denied).catch((error: unknown) => {
         if (error instanceof DownloadSourceError) throw error;
         throw new DownloadSourceError(`Prowlarr search failed: ${failure(error)}`);
       });
       return ranked.map(({ raw, resolvedAlbumName }) => ({
-        id: raw.release.guid || String(raw.downloadUrl),
+        id: releaseId(raw.release.guid) || String(raw.downloadUrl),
         title: String(resolvedAlbumName),
         artist: album.artist || raw.release.title,
         data: { downloadUrl: raw.release.downloadUrl, magnetUrl: raw.release.magnetUrl },
@@ -304,7 +323,7 @@ export const qbittorrentSource = {
     },
   },
   async inFlight(ids) {
-    const listed = new Set(
+    const listed = new Map(
       (await qbittorrentClient.torrents())
         .filter(
           (torrent) =>
@@ -313,15 +332,17 @@ export const qbittorrentSource = {
             !stalled(torrent) &&
             downloading(torrent),
         )
-        .flatMap((torrent) => tagList(torrent.tags)),
+        .flatMap((torrent) =>
+          tagList(torrent.tags).map((tag) => [tag, wholePercent(torrent.progress, 1)] as const),
+        ),
     );
-    return new Set(ids.filter((id) => listed.has(id)));
+    return new Map(ids.flatMap((id) => (listed.has(id) ? [[id, listed.get(id) ?? null]] : [])));
   },
   async status({ id, directory }) {
     const torrent = await taggedTorrent(id);
     if (FAILED_STATES.has(torrent.state))
       throw new DownloadSourceError(`qBittorrent stopped the torrent: ${torrent.state}`);
-    if (stalled(torrent)) throw new DownloadSourceError("qBittorrent received no data for an hour");
+    if (stalled(torrent)) throw new DownloadFailedError("qBittorrent received no data for an hour");
     if (downloading(torrent)) return { done: false };
     await linkCompletedTorrentFiles(id, torrent, directory);
     return { done: true };
@@ -329,14 +350,23 @@ export const qbittorrentSource = {
   // A finished download Aurral didn't import keeps seeding until qBittorrent's
   // seeding limit stops it, like an imported one: private trackers count a
   // download removed minutes after it finished as a hit-and-run. An unfinished
-  // download is removed right away.
+  // private torrent that already downloaded data stays for the same reason.
   async discard(id) {
     try {
       const torrents = await qbittorrentClient.torrentsTagged(id);
-      for (const torrent of torrents.filter((torrent) => torrent.progress >= 1))
+      for (const torrent of torrents.filter(keepOnDiscard)) {
         await qbittorrentClient.addTag(torrent.hash, REJECTED_TAG);
+        if (torrent.progress < 1) {
+          logger.info("qbittorrent", "Left unfinished private torrent in qBittorrent to seed", {
+            hash: torrent.hash,
+            name: torrent.name,
+            progress: torrent.progress,
+            downloaded: torrent.downloaded,
+          });
+        }
+      }
       await qbittorrentClient.deleteTorrents(
-        torrents.filter((torrent) => torrent.progress < 1).map((torrent) => torrent.hash),
+        torrents.filter((torrent) => !keepOnDiscard(torrent)).map((torrent) => torrent.hash),
       );
     } finally {
       dropKeptFiles(id);

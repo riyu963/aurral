@@ -30,11 +30,6 @@ export type ReleaseGroup = Partial<
   libraryAlbumId?: string;
 };
 
-export interface ReleaseTrack {
-  length?: number | null;
-  duration_ms?: number | null;
-}
-
 export interface ReleaseMetricValue {
   label: string;
   sortValue: number;
@@ -64,10 +59,6 @@ interface ReleaseLibraryDisplay {
   isComplete: boolean;
   isInLibrary: boolean;
 }
-
-export type ReleaseGroupStatusLookup = (
-  releaseGroupId: string,
-) => { status?: string | null } | null | undefined;
 
 interface LibraryAlbum {
   releaseGroupMbid?: string | null;
@@ -102,7 +93,7 @@ export const getTagColor = (name: string | null | undefined) => {
   return TAG_COLORS[Math.abs(hash) % TAG_COLORS.length];
 };
 
-export const isVisibleLibraryAlbum = (
+const isVisibleLibraryAlbum = (
   album: LibraryAlbum | null | undefined,
   { requestingAlbum = null }: { requestingAlbum?: string | null } = {},
 ) => {
@@ -232,7 +223,7 @@ export const isNewReleaseGroup = (
   now = Date.now(),
 ) => isNewRelease(releaseDateOf(releaseGroupOrAlbum), now);
 
-export const formatReleaseDate = (releaseGroupOrAlbum: ReleaseGroup | null | undefined) => {
+const formatReleaseDate = (releaseGroupOrAlbum: ReleaseGroup | null | undefined) => {
   const raw = String(releaseDateOf(releaseGroupOrAlbum)).trim();
   if (!raw) return "";
   if (/^\d{4}$/.test(raw)) return raw;
@@ -251,14 +242,6 @@ export const formatReleaseDate = (releaseGroupOrAlbum: ReleaseGroup | null | und
   }
   return getReleaseYear(releaseGroupOrAlbum) || raw;
 };
-
-export const sumTrackDurationMs = (tracks: ReleaseTrack[] | null | undefined = []) =>
-  (Array.isArray(tracks) ? tracks : []).reduce((total, track) => {
-    const length = Number(track.length || track.duration_ms || 0);
-    return Number.isFinite(length) && length > 0 ? total + length : total;
-  }, 0);
-
-export { formatAlbumDuration };
 
 export const getReleaseTypeLabel = (release: ReleaseGroup | null | undefined) => {
   const types = [
@@ -386,7 +369,7 @@ export const resolveReleaseLibraryDisplay = (
   if (libraryInfo.monitored) {
     return {
       kind: "monitored",
-      label: "Monitored",
+      label: "Watching",
       isComplete: false,
       isInLibrary: true,
     };
@@ -448,7 +431,7 @@ const compareReleaseGroupsByPopularity = (a: ReleaseGroup, b: ReleaseGroup) =>
   getReleaseKindRank(a) - getReleaseKindRank(b) ||
   String(b["first-release-date"] || "").localeCompare(String(a["first-release-date"] || ""));
 
-export const sortReleaseGroupsByPopularity = <T extends ReleaseGroup>(releaseGroups: T[] = []) =>
+const sortReleaseGroupsByPopularity = <T extends ReleaseGroup>(releaseGroups: T[] = []) =>
   [...releaseGroups].sort(compareReleaseGroupsByPopularity);
 
 export const getPopularReleaseGroups = <T extends ReleaseGroup>(
@@ -468,43 +451,4 @@ export const getPopularReleaseGroups = <T extends ReleaseGroup>(
     0,
     limit,
   );
-};
-
-const isUnrequestedReleaseGroup = (
-  getAlbumStatus: ReleaseGroupStatusLookup | undefined,
-  releaseGroupId: string,
-) => {
-  const status = getAlbumStatus?.(releaseGroupId)?.status;
-  return !status || status === "unmonitored";
-};
-
-export const buildPick = <T extends ReleaseGroup>({
-  releaseGroups = [],
-  getAlbumStatus,
-  requestedReleaseGroupId = null,
-}: {
-  releaseGroups?: T[];
-  getAlbumStatus?: ReleaseGroupStatusLookup;
-  requestedReleaseGroupId?: string | null;
-} = {}) => {
-  const releaseGroup =
-    releaseGroups.find(
-      (item): item is T & { id: string } => !!item.id && item.id === requestedReleaseGroupId,
-    ) ||
-    releaseGroups
-      .filter(
-        (item): item is T & { id: string } =>
-          !!item.id && isUnrequestedReleaseGroup(getAlbumStatus, item.id),
-      )
-      .sort(
-        (a, b) =>
-          getReleaseKindRank(a) - getReleaseKindRank(b) || compareReleaseGroupsByPopularity(a, b),
-      )[0];
-  if (!releaseGroup) return null;
-  return {
-    releaseGroupId: releaseGroup.id,
-    title: releaseGroup.title || "Untitled release",
-    type: releaseGroup["primary-type"] || "Release",
-    releaseGroup,
-  };
 };

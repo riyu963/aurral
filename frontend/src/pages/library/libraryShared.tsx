@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { parseResponse, type InferResponseType } from "hono/client";
 import ArtworkImage from "../../components/ArtworkImage";
 import { friendLibrariesQueryKeys } from "../../hooks/useFriendLibraries.ts";
@@ -17,7 +17,7 @@ export type LibraryPageTrack = LibraryTrack & {
   albumName?: string | null;
 };
 
-export type LibraryEntityByKind = {
+type LibraryEntityByKind = {
   artist: LibraryArtist;
   album: LibraryAlbum;
   track: LibraryPageTrack;
@@ -28,8 +28,6 @@ export type LibraryTarget = {
 }[keyof LibraryEntityByKind];
 
 export type LibraryRemoval = LibraryTarget;
-
-export type TrackDownloadState = { jobId: string | null; status: string };
 
 export const text = (value: unknown) => String(value || "").trim();
 
@@ -63,45 +61,6 @@ export const formatAlbumDuration = (durationMs: number) => {
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   if (hours > 0) return `${hours} hr ${minutes} min`;
   return `${minutes} min`;
-};
-
-export const TRACK_DOWNLOAD_ACTIVE_STATUSES = new Set([
-  "submitting",
-  "pending",
-  "processing",
-  "searching",
-  "downloading",
-  "moving",
-  "blocked",
-  "completed",
-]);
-
-const DIRECT_ACTIVITY_STATUS: Partial<Record<string, string>> = {
-  failed: "failed",
-  cancelled: "cancelled",
-  completed: "completed",
-  unchanged: "completed",
-  blocked: "blocked",
-};
-
-export const activityDownloadStatus = (
-  request: { status?: string; statusLabel?: unknown } | null | undefined,
-) => {
-  const direct = request?.status ? DIRECT_ACTIVITY_STATUS[request.status] : undefined;
-  if (direct) return direct;
-  const label = text(request?.statusLabel).toLocaleLowerCase();
-  if (label.includes("download")) return "downloading";
-  if (label.includes("moving")) return "moving";
-  return request?.status === "pending" ? "pending" : "searching";
-};
-
-export const trackDownloadIdentity = (track: LibraryPageTrack, fallbackTitle = "") =>
-  String(track.id || track.mbid || track.title || fallbackTitle);
-
-export const sameTrackText = (left: unknown, right: unknown) => {
-  const first = text(left).toLocaleLowerCase();
-  const second = text(right).toLocaleLowerCase();
-  return Boolean(first) && Boolean(second) && first === second;
 };
 
 export const hasMbid = (
@@ -173,7 +132,7 @@ export function Cover(rawProps: {
   );
 }
 
-export function EmptyState({ title, message }: { title: string; message: string }) {
+export function EmptyState({ title, message }: { title: string; message: ReactNode }) {
   return (
     <div className="native-library-state">
       <strong>{title}</strong>
@@ -228,9 +187,8 @@ const handleFriendLibrariesMessage = (message: WebSocketChannelMessage) => {
 export const useFriendLibrariesRefresh = () =>
   useWebSocketChannel("library", handleFriendLibrariesMessage);
 
-export function useLibraryViewData(data: LibraryViewData | undefined, forcePreview: boolean) {
-  const isPreviewLibrary = forcePreview || data?.isPreview === true;
-  const library = data?.library || (forcePreview ? libraryPreviewData : EMPTY_LIBRARY);
+export function useLibraryViewData(data: LibraryViewData | undefined, isPreviewLibrary: boolean) {
+  const library = data?.library || (isPreviewLibrary ? libraryPreviewData : EMPTY_LIBRARY);
   const favoriteIds = useMemo(
     () =>
       data?.favoriteIds ||

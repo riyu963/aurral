@@ -148,7 +148,6 @@ export default defineConfig({
           collapsed: true,
           items: [
             { slug: "using/overview" },
-            { slug: "using/inbox" },
             { slug: "using/discover" },
             { slug: "using/library" },
             { slug: "using/player" },
@@ -179,7 +178,6 @@ export default defineConfig({
             { slug: "integrations/jellyfin" },
             { slug: "integrations/listenbrainz" },
             { slug: "integrations/koito" },
-            { slug: "integrations/ticketmaster" },
             { slug: "integrations/metadata" },
             { slug: "integrations/notifications" },
             { slug: "integrations/lidarr" },

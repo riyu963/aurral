@@ -167,7 +167,15 @@ export function findRawMotion(property: string, value: string) {
     : null;
 }
 
-const fontWeights = new Set(["400", "500", "600", "700", "inherit"]);
+const fontWeights = new Set([
+  "400",
+  "500",
+  "600",
+  "700",
+  "inherit",
+  "var(--aurral-weight-title)",
+  "var(--aurral-weight-display)",
+]);
 const loopingAnimations = new Set([
   "track-playing-bar",
   "track-playing-pulse",
@@ -198,7 +206,9 @@ const EXACT_TYPE_SHAPE_CHECKS: Partial<Record<string, (trimmed: string) => strin
       ? "uses a raw font-size; use a --aurral-font-* step."
       : null,
   "font-weight": (trimmed) =>
-    !fontWeights.has(trimmed) ? "uses a font-weight outside 400, 500, 600, and 700." : null,
+    !fontWeights.has(trimmed)
+      ? "uses a font-weight outside 400, 500, 600, 700 and the title and display tokens."
+      : null,
   "font-family": (trimmed) =>
     !/^(?:inherit|var\(--font-(?:sans|display|mono)\))$/.test(trimmed)
       ? "uses a raw font-family; use var(--font-sans), var(--font-display), or var(--font-mono)."
@@ -335,6 +345,45 @@ function collectHardCodedColorFinding(
   );
 }
 
+function collectSurfaceAndCaseFindings(
+  declaration: Declaration,
+  property: string,
+  filePath: string,
+  line: number,
+  findings: CssFinding[],
+) {
+  if (
+    (property === "backdrop-filter" || property === "-webkit-backdrop-filter") &&
+    /\bblur\s*\(/i.test(declaration.value)
+  ) {
+    findings.push(
+      createFinding(
+        filePath,
+        line,
+        "aurral/no-backdrop-blur",
+        "blurs the surface behind a floating element; floating surfaces in Aurral are solid with no backdrop blur.",
+      ),
+    );
+  }
+
+  if (
+    property === "text-transform" &&
+    declaration.value
+      .replace(/\s*!important\s*$/i, "")
+      .trim()
+      .toLowerCase() === "uppercase"
+  ) {
+    findings.push(
+      createFinding(
+        filePath,
+        line,
+        "aurral/no-uppercase-label",
+        "uses uppercase text-transform; write Aurral labels in sentence case.",
+      ),
+    );
+  }
+}
+
 export function lintCss(
   css: string,
   {
@@ -404,6 +453,8 @@ export function lintCss(
         ),
       );
     }
+
+    collectSurfaceAndCaseFindings(declaration, property, filePath, line, findings);
 
     const typeOrShapeIssue =
       property.startsWith("--") || (poster && !property.startsWith("animation"))

@@ -5,8 +5,8 @@ import {
   listArtistAlbums,
 } from "./providers/metadataProvider.ts";
 
-export const RELEASE_TYPES = ["album", "ep", "single"];
-export const EXTRA_RELEASE_TYPES = [
+const RELEASE_TYPES = ["album", "ep", "single"];
+const EXTRA_RELEASE_TYPES = [
   "live",
   "compilation",
   "soundtrack",
@@ -17,8 +17,8 @@ export const EXTRA_RELEASE_TYPES = [
 ];
 const CATALOG_SCOPES = new Set(["none", "all", "since", "latest"]);
 const EDITIONS = new Set(["standard", "expanded"]);
-export const MAX_LATEST_RELEASES = 10;
-export const MAX_TOP_TRACKS = 50;
+const MAX_LATEST_RELEASES = 10;
+const MAX_TOP_TRACKS = 50;
 
 type ReleaseClassification = Pick<
   ReturnType<typeof toNormalizedArtistAlbum>,
@@ -57,7 +57,19 @@ export const FACTORY_MONITOR_RULES: MonitorRules = Object.freeze({
 
 export const AURRAL_ALBUM_CONDITION = `management.entity_kind = 'album'`;
 
-export const monitoredTrackCondition = (trackAlias: string) => `${trackAlias}.monitored = 1`;
+export const monitoredTrackCondition = (linkAlias: string) => `${linkAlias}.monitored = 1`;
+
+export const monitoredTrackAnywhereCondition = (trackAlias: string) => `EXISTS (
+  SELECT 1 FROM library_album_tracks AS monitored_link
+  WHERE monitored_link.track_id = ${trackAlias}.id AND monitored_link.monitored = 1
+)`;
+
+export const monitoredMediaCondition = (mediaAlias: string) => `EXISTS (
+  SELECT 1 FROM library_album_tracks AS monitored_link
+  WHERE monitored_link.track_id = ${mediaAlias}.track_id
+    AND (${mediaAlias}.album_id = monitored_link.album_id OR ${mediaAlias}.album_id IS NULL)
+    AND monitored_link.monitored = 1
+)`;
 
 type InvalidRulesMessage =
   | "Monitoring rules must be an object"
@@ -71,7 +83,7 @@ type InvalidRulesMessage =
   | `Top tracks must be between 0 and ${number}`
   | "Choose a back catalogue, new releases, or top tracks to monitor";
 
-export type MonitorRulesError = {
+type MonitorRulesError = {
   error: InvalidRulesMessage;
   statusCode: number;
   code: "invalid_monitor_rules";
@@ -171,8 +183,7 @@ export const storedRules = (value: unknown): MonitorRules => {
   return "rules" in normalized ? normalized.rules : { ...FACTORY_MONITOR_RULES };
 };
 
-export const sameRules = (left: unknown, right: unknown) =>
-  JSON.stringify(left) === JSON.stringify(right);
+const sameRules = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 export function releaseMatchesRules(release: ReleaseClassification, rules: MonitorRules) {
   return (

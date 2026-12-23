@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { requireFixture } from "./fixtures.ts";
 import { localDownloadWorker } from "../download/fixtures.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
@@ -233,6 +234,56 @@ test("a playlist adds its tracks to the Library and deleting it keeps every file
   await assertStillInLibrary(fetchedFile);
 });
 
+test("appending a track with an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Reuse Band", albumName: "Reuse Record", trackName: "Already Here" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const { playlist } = await createPlaylist([], { name: "Empty playlist" });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-append-tracks",
+    playlistId: playlist.id,
+    tracks: [track],
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
+});
+
+test("syncing an imported playlist onto an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Sync Band", albumName: "Sync Record", trackName: "Already Synced" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const playlist = config.flowPlaylistConfig.createStaticPlaylist({
+    name: "Synced playlist",
+    tracks: [],
+    importSource: synced,
+  });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-update",
+    playlistId: playlist.id,
+    tracks: [track],
+    hasTracksUpdate: true,
+    hasImportSourceUpdate: true,
+    importSource: playlist.importSource,
+    mergeImportSource: true,
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
+});
+
 test("deleting a playlist with dropFiles removes only unshared files it downloaded", async () => {
   const reused = { artistName: "Reuse Band", albumName: "Reuse Record", trackName: "Already Here" };
   const fetched = { artistName: "Fresh Band", albumName: "Fresh Record", trackName: "Only Here" };
@@ -391,7 +442,7 @@ test("an import queues its downloads only once its playlist is saved, and a retr
   }));
   await linkTracksToLibrary(
     tracks.map((track) => requireFixture(normalizePlaylistTrack(track))),
-    { startedByPlaylist: "retried-import" },
+    { startedByPlaylist: "retried-import", download: true },
   );
   const staged = new Map(downloadTracker.getAll().map((job) => [job.trackName, job.id]));
   const save = config.flowPlaylistConfig.createStaticPlaylist.bind(config.flowPlaylistConfig);

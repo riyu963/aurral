@@ -64,11 +64,20 @@ const hostedSite = (): Plugin => ({
   },
 });
 
-export default defineConfig(({ mode }) => {
+function assertNoBakedApiUrl(disallowedMode: boolean, apiUrl: string | undefined) {
+  if (disallowedMode && apiUrl) {
+    throw new Error(
+      "Do not set VITE_API_URL in dev or hosted mode. Dev is single-origin (use AURRAL_API_PROXY_TARGET to point the Vite proxy at a backend), and hosted mode sets the API base per server at runtime.",
+    );
+  }
+}
+
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, cwd(), "");
   const hosted = mode === "hosted";
   const basePath = hosted ? "/" : normalizeBasePathWithTrailingSlash(env.VITE_BASE_PATH || "/");
   const isDev = mode === "development";
+  assertNoBakedApiUrl(command === "serve" || isDev || hosted, env.VITE_API_URL);
   const apiTarget = env.AURRAL_API_PROXY_TARGET || "http://localhost:3001";
 
   return {
@@ -170,17 +179,17 @@ export default defineConfig(({ mode }) => {
               {
                 name: "shared-ui",
                 minShareCount: 2,
-                test: /src\/(?:pages\/(?:DiscoverPlaylistSection|usePlaylistShelf|playlists\/playlistPageUtils)|utils\/(?:albumStatus|artworkHoverTint|activeDownloads|normalizeMediaUrl|playlistQueryOptions)|hooks\/(?:useDocumentTitle|useActiveDownloads)|components\/(?:DiscoverRail|PlaylistCard|Skeletons|SearchLibraryCheck|AddActionButton)|navigation\/resolveLinks)|lib\/(?:uuid|numberFormat)/,
+                test: /src\/(?:pages\/(?:DiscoverPlaylistSection|usePlaylistShelf|playlists\/playlistPageUtils)|utils\/(?:albumStatus|artworkHoverTint|activeDownloads|normalizeMediaUrl|playlistQueryOptions)|hooks\/(?:useDocumentTitle|useActiveDownloads)|components\/(?:DiscoverRail|CatalogShelf|PlaylistCard|Skeletons|SearchLibraryCheck|AddActionButton)|navigation\/resolveLinks)|lib\/(?:uuid|numberFormat)/,
               },
               {
                 name: "discover-shared",
                 minShareCount: 2,
-                test: /src\/(?:pages\/(?:DiscoverCards|TrendingArtistsRail|recommendedRails|useReleaseAlbumAction|useDiscoveryRecommendations)|components\/(?:DiscoverFeed|ArtistImage|ArtistContextMenu|ReleaseWaitBadge|RelativeTime)|hooks\/(?:useNearbyShows|useLibraryNews|useArtistTasteFeedback)|utils\/(?:discoveryFeedback|artistTaste|albumAddAction|searchNavigation|api\/endpoints\/(?:artists|shows)))|@tanstack\/react-query\/build\/modern\/useInfiniteQuery/,
+                test: /src\/(?:pages\/(?:DiscoverCards|TrendingArtistsRail|useReleaseAlbumAction|useDiscoveryRecommendations)|components\/(?:DiscoverFeed|ArtistCard|CatalogPlaybackButton|ArtistImage|ArtistContextMenu|ReleaseWaitBadge|RelativeTime)|hooks\/(?:useNearbyShows|useArtistLibraryLookup|useCatalogPlayback|useCatalogColumns|useArtistTasteFeedback)|utils\/(?:discoveryFeedback|artistTaste|albumAddAction|searchNavigation|api\/endpoints\/(?:artists|shows)))|@tanstack\/react-query\/build\/modern\/useInfiniteQuery/,
               },
               {
                 name: "library-shared",
                 minShareCount: 2,
-                test: /src\/(?:pages\/library\/(?:libraryShared|useLibraryActions)|pages\/ArtistDetails\/hooks\/useResponsiveReleaseLimit|utils\/(?:libraryViewQuery|libraryPageData|libraryPreviewData|monitoring|artistMonitoring|favoriteUndo|staticPlaylists|trackDownloadLabel)|hooks\/(?:useFriendLibraries|usePlaylistArtwork|useShareAction|useQueueTrackActions)|components\/(?:ArtistMonitoringButtons|FriendSourceDot|FavoriteButton|Select|ConfirmModal))|lib\/artistCredit/,
+                test: /src\/(?:pages\/library\/(?:libraryShared|useLibraryActions)|utils\/(?:libraryViewQuery|libraryPageData|libraryPreviewData|monitoring|artistMonitoring|favoriteUndo|staticPlaylists|trackDownloadLabel)|hooks\/(?:useFriendLibraries|usePlaylistArtwork|useShareAction|useQueueTrackActions)|components\/(?:ArtistMonitoringButtons|FriendSourceDot|FavoriteButton|Select|ConfirmModal))|lib\/artistCredit/,
               },
               {
                 name: "collection-shared",

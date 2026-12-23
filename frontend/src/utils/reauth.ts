@@ -34,7 +34,7 @@ export function registerReauthHandler(handler: ReauthHandler | null) {
 export const isReauthRequiredError = (err: unknown) =>
   asApiError(err)?.response?.status === 401 && getApiErrorBody(err)?.error === "reauth_required";
 
-export function getReauthMethodsFromError(err: unknown): ReauthMethod[] | null {
+function getReauthMethodsFromError(err: unknown): ReauthMethod[] | null {
   const raw = getApiErrorBody(err)?.methods;
   if (!Array.isArray(raw)) return null;
   return raw.filter(
@@ -133,7 +133,7 @@ async function resolveConnectReauthTarget(server: SavedServer, token: string) {
   if (!target) {
     return {
       ok: false as const,
-      error: "That aurral.org account isn't linked to your current server.",
+      error: "That Aurral account isn't linked to your current server.",
     };
   }
   return { ok: true as const, target };
@@ -159,14 +159,14 @@ async function fallbackConnectExchangeReauth(
       ok: false,
       error:
         exchanged.reason === "account_not_linked"
-          ? "That aurral.org account isn't linked to this server."
+          ? "That Aurral account isn't linked to this server."
           : "Couldn't confirm on aurral.org. Try again.",
     };
   }
   if (expectedUsername && exchanged.username.toLowerCase() !== expectedUsername) {
     return {
       ok: false,
-      error: "That aurral.org account belongs to a different user on this server.",
+      error: "That Aurral account belongs to a different user on this server.",
     };
   }
   updateActiveServer({ token: exchanged.sessionToken });

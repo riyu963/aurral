@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import * as v from "valibot";
 import { db, dbHelpers, getDatabaseDataVersion } from "../../config/db-sqlite.ts";
 import { decryptIntegrations, encryptIntegrations } from "../../config/encryption.ts";
@@ -8,7 +7,6 @@ import {
   validateDownloadFolderPath,
 } from "../../services/downloadFolderConfig.ts";
 import { normalizeDateTimeFormat } from "../../config/constants.ts";
-import type { defaultData } from "../../config/constants.ts";
 import { normalizeQualityProfile } from "../../services/qualityProfileModel.ts";
 import { flowPlaylistConfig } from "../../services/playlists/flowPlaylistConfig.ts";
 import type { SettingsRow } from "../rows.ts";
@@ -16,19 +14,17 @@ import type { CacheOps } from "./cache.ts";
 import type { DiscoveryCacheOps } from "./discovery.ts";
 import type { ArtistOverrideOps } from "./overrides.ts";
 import type { AurralHistoryOps } from "./history.ts";
-import type { InboxOps } from "./inbox.ts";
 import {
   readIntegrationSettings,
   warnUnreadableIntegrationSettings,
   type StoredIntegrations,
 } from "./integrationSettings.ts";
+import { getJSONSetting, getSettingsEncryptionKey, setJSONSetting } from "./rawSettings.ts";
 import { lenient } from "./storedSchemas.ts";
 
 export type { StoredIntegrations } from "./integrationSettings.ts";
 
 export type SettingsPlaylistWorker = ReturnType<typeof normalizePlaylistWorkerSettings>;
-
-type SettingsInbox = typeof defaultData.settings.inbox;
 
 const flag = lenient(v.boolean());
 
@@ -46,16 +42,6 @@ export interface StoredPlaylistWorker {
   paused?: unknown;
 }
 
-const inboxSchema = v.looseObject({
-  releases: flag,
-  shows: flag,
-  news: flag,
-  recommendedNews: flag,
-  discoveries: flag,
-});
-
-type StoredInbox = v.InferOutput<typeof inboxSchema>;
-
 export type QualityProfile = ReturnType<typeof normalizeQualityProfile>;
 
 export interface AppSettings {
@@ -66,7 +52,6 @@ export interface AppSettings {
   downloadFolderPath: string | null;
   pathMappings: ReturnType<typeof normalizePathMappings>;
   playlistWorker: SettingsPlaylistWorker;
-  inbox: SettingsInbox;
   onboardingComplete: boolean;
 }
 
@@ -75,7 +60,6 @@ export interface SettingsUpdate {
   dateTimeFormat?: string | null;
   qualityProfile?: unknown;
   security?: StoredSecurity;
-  inbox?: StoredInbox;
   downloadFolderPath?: string | null;
   pathMappings?: unknown;
   flows?: unknown;
@@ -106,12 +90,8 @@ export type DbOps = SettingsOps &
   CacheOps &
   DiscoveryCacheOps &
   ArtistOverrideOps &
-  AurralHistoryOps &
-  InboxOps;
+  AurralHistoryOps;
 
-const getSettingStmt = db.prepare<[string], Pick<SettingsRow, "value">>(
-  "SELECT value FROM settings WHERE key = ?",
-);
 const SETTINGS_KEYS = [
   "_encryptionKey",
   "integrations",
@@ -120,7 +100,6 @@ const SETTINGS_KEYS = [
   "downloadFolderPath",
   "pathMappings",
   "playlistWorker",
-  "inbox",
   "onboardingComplete",
   "qualityProfile",
 ] as const;
@@ -156,16 +135,6 @@ function normalizePlaylistWorkerSettings(raw: StoredPlaylistWorker | null | unde
   };
 }
 
-function getOrCreateEncryptionKey() {
-  const row = getSettingStmt.get("_encryptionKey");
-  if (row?.value) {
-    return Buffer.from(row.value, "base64");
-  }
-  const key = crypto.randomBytes(32);
-  upsertSettingStmt.run("_encryptionKey", key.toString("base64"));
-  return key;
-}
-
 let settingsCache: AppSettings | null = null;
 let settingsCacheTime = 0;
 let settingsCacheDataVersion = -1;
@@ -185,11 +154,11 @@ export const settingsOps: SettingsOps = {
   },
 
   getJSONSetting(key, schema) {
-    return dbHelpers.readJSON(schema, getSettingStmt.get(key)?.value, key);
+    return getJSONSetting(key, schema);
   },
 
   setJSONSetting(key, value) {
-    upsertSettingStmt.run(key, dbHelpers.stringifyJSON(value));
+    setJSONSetting(key, value);
   },
 
   getUserDiscoverLayout(userId) {
@@ -241,7 +210,7 @@ export const settingsOps: SettingsOps = {
 
     const stored = new Map(getSettingsBatchStmt.all().map((row) => [row.key, row.value]));
     const rawKey = stored.get("_encryptionKey");
-    const encKey = rawKey ? Buffer.from(rawKey, "base64") : getOrCreateEncryptionKey();
+    const encKey = rawKey ? Buffer.from(rawKey, "base64") : getSettingsEncryptionKey();
     const { integrations: decryptedIntegrations, unreadable } = readIntegrationSettings(
       decryptIntegrations(dbHelpers.parseJSON(stored.get("integrations")), encKey),
     );
@@ -257,7 +226,6 @@ export const settingsOps: SettingsOps = {
     const playlistWorker = normalizePlaylistWorkerSettings(
       dbHelpers.readJSON(v.looseObject({}), stored.get("playlistWorker"), "playlistWorker"),
     );
-    const inbox = dbHelpers.readJSON(inboxSchema, stored.get("inbox"), "inbox") || {};
     const onboardingComplete = stored.get("onboardingComplete") === "true";
 
     const storedQualityProfile = dbHelpers.parseJSON(stored.get("qualityProfile"));
@@ -276,13 +244,6 @@ export const settingsOps: SettingsOps = {
       downloadFolderPath: downloadFolderPath || null,
       pathMappings,
       playlistWorker,
-      inbox: {
-        releases: inbox.releases !== false,
-        shows: inbox.shows !== false,
-        news: inbox.news !== false,
-        recommendedNews: inbox.recommendedNews === true,
-        discoveries: inbox.discoveries !== false,
-      },
       onboardingComplete: !!onboardingComplete,
     };
     settingsCache = result;
@@ -329,7 +290,7 @@ export const settingsOps: SettingsOps = {
     };
     const updateFn = db.transaction(() => {
       if (settings.integrations) {
-        const encKey = getOrCreateEncryptionKey();
+        const encKey = getSettingsEncryptionKey();
         const { integrations: savedIntegrations, unreadable } = readIntegrationSettings(
           settings.integrations,
         );
@@ -353,24 +314,10 @@ export const settingsOps: SettingsOps = {
       if (settings.security !== undefined) {
         upsertSettingStmt.run("security", dbHelpers.stringifyJSON(settings.security));
       }
-      if (settings.inbox !== undefined) {
-        upsertSettingStmt.run(
-          "inbox",
-          dbHelpers.stringifyJSON({
-            releases: settings.inbox.releases !== false,
-            shows: settings.inbox.shows !== false,
-            news: settings.inbox.news !== false,
-            recommendedNews: settings.inbox.recommendedNews === true,
-            discoveries: settings.inbox.discoveries !== false,
-          }),
-        );
-      }
       writeStorageAndPlaylists();
     });
     updateFn();
   },
 };
 
-export function getSettingsEncryptionKey() {
-  return getOrCreateEncryptionKey();
-}
+export { getSettingsEncryptionKey };

@@ -1,17 +1,25 @@
+import { selectBestArtistImage } from "../../backend/services/imageRanking.ts";
 import { getLinkedDeezerArtistId } from "../../backend/services/providers/metadataMappers.ts";
 import { CATALOGUE_ARTISTS, VARIOUS_ARTISTS_ID } from "../catalogue/artists.ts";
-import { albumEdition, type Catalogue, type CatalogueArtist } from "../catalogue/catalogue.ts";
+import {
+  albumEdition,
+  toV1Images,
+  type Catalogue,
+  type CatalogueArtist,
+} from "../catalogue/catalogue.ts";
 import { planWorld, worldSongId } from "../library/generate.ts";
 import { searchKey } from "../metadata/search.ts";
 
 // The catalogue as the outside services see it: every artist, album, and track with
-// a stable number, because Deezer and Ticketmaster name things by number. An artist's
+// a stable number, because Deezer names things by number. An artist's
 // number is the Deezer ID its MusicBrainz links give, so Aurral's linked lookups land.
 
 export type Artist = {
   number: number;
   id: string;
   name: string;
+  image: string | null;
+  ended: boolean;
   genres: string[];
   votes: number;
   albums: Album[];
@@ -21,6 +29,8 @@ export type Album = {
   id: string;
   title: string;
   type: string;
+  secondaryTypes: string[];
+  releaseStatuses: string[];
   date: string;
   freshDays: number | null;
   cover: string | null;
@@ -72,6 +82,10 @@ function buildIndexedAlbum(
     id: album.id,
     title: album.title,
     type: album.type ?? "Album",
+    secondaryTypes: album.secondarytypes ?? [],
+    releaseStatuses: [
+      ...new Set(album.releases?.flatMap(({ status }) => (status ? [status] : []))),
+    ],
     date: album.releasedate ?? "",
     freshDays: null,
     cover: album.images?.find((image) => image.CoverType === "Cover")?.Url ?? null,
@@ -143,6 +157,8 @@ export function indexMusic(catalogue: Catalogue) {
         number: numberOf(artist.links, index),
         id,
         name: artist.artistname,
+        image: selectBestArtistImage(toV1Images(artist.images))?.url ?? null,
+        ended: artist.status === "ended",
         genres: artist.genres ?? [],
         votes: artist.rating?.Count ?? 0,
         albums: [],
@@ -232,7 +248,7 @@ export function indexMusic(catalogue: Catalogue) {
 
 export type Music = ReturnType<typeof indexMusic>;
 
-export type OutsideRequest = { url: URL; method: string; body: string };
+type OutsideRequest = { url: URL; method: string; body: string };
 
 // Answers one outside service's requests with JSON. `undefined` means the stand-in
 // has no answer for that request, which the proxy reports as a 404.

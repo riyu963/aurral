@@ -2,15 +2,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
+import { asAppError } from "../../../lib/errors.ts";
 import { OFFICIAL_PLUGINS_URL, officialPluginsCatalogUrl } from "../../../lib/officialPlugins.ts";
 import { resolveAurralDataDir } from "../../config/data-dir.ts";
-import { dbOps, userOps } from "../../db/helpers/index.ts";
-import { hasPermission } from "../auth.ts";
 import { logger } from "../logger.ts";
 import { extractZipEntry, readZipEntries, ZipFormatError } from "../zip.ts";
 import { stopPlugin } from "./pluginHost.ts";
 import {
-  PLUGIN_API_VERSION,
+  pluginCompatibilityError,
   pluginCapabilities,
   pluginFolder,
   pluginManifestSchema,
@@ -58,34 +57,6 @@ const installsDir = () => path.join(resolveAurralDataDir(), "_staging", "plugin-
 export function resetOfficialCatalogCache() {
   catalogCache = null;
   catalogInflight = null;
-}
-
-function clearPluginUpdateNotifications(pluginId: string) {
-  dbOps.deleteInboxItemsBySourcePrefix("pluginUpdate", `${pluginId}:`);
-}
-
-function notifyAdminsOfPluginUpdate(
-  pluginId: string,
-  update: PluginManifest,
-  installedVersion: string | null,
-) {
-  clearPluginUpdateNotifications(pluginId);
-  for (const user of userOps.getAllUsers()) {
-    if (user.status !== "active" || !hasPermission(user, "accessSettings")) continue;
-    dbOps.upsertInboxItem({
-      userId: user.id,
-      kind: "pluginUpdate",
-      sourceKey: `${pluginId}:${update.version}`,
-      title: `${update.name} ${update.version} is available`,
-      subtitle: installedVersion ? `Installed: ${installedVersion}` : null,
-      href: "?settings=plugins",
-      metadata: {
-        pluginId,
-        version: update.version,
-        installedVersion,
-      },
-    });
-  }
 }
 
 const latestRelease = v.object({
@@ -252,6 +223,30 @@ export async function inspectPluginLink(url: string) {
   }
 }
 
+async function moveFolder(source: string, destination: string) {
+  try {
+    await fs.rename(source, destination);
+    return;
+  } catch (error) {
+    if (asAppError(error)?.code !== "EXDEV") throw error;
+  }
+  // Copy beside the target, so a failed copy never goes live.
+  const incoming = `${destination}.incoming`;
+  await fs.rm(incoming, { recursive: true, force: true });
+  try {
+    await fs.cp(source, incoming, { recursive: true });
+    await fs.rename(incoming, destination);
+  } catch (error) {
+    await fs.rm(incoming, { recursive: true, force: true });
+    throw error;
+  }
+  await fs.rm(source, { recursive: true, force: true }).catch((error: unknown) => {
+    logger.warn("plugins", "A plugin installed, but its staging copy could not be removed", {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
 async function moveIntoPlace({ folder, manifest }: Found) {
   const target = pluginFolder(manifest.id);
   const previous = `${target}.previous`;
@@ -263,7 +258,7 @@ async function moveIntoPlace({ folder, manifest }: Found) {
   );
   if (replacing) await fs.rename(target, previous);
   await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.rename(folder, target);
+  await moveFolder(folder, target);
   await fs.rm(previous, { recursive: true, force: true });
   return replacing;
 }
@@ -298,7 +293,6 @@ async function installFromInspected(token: string, ids: string[]) {
   for (const [index, { manifest }] of chosen.entries()) {
     savePluginSourceUrl(manifest.id, entry.url);
     savePluginUpdate(manifest.id, null);
-    clearPluginUpdateNotifications(manifest.id);
     logger.info(`plugin:${manifest.id}`, replaced[index] ? "Plugin updated" : "Plugin installed", {
       version: manifest.version,
       url: entry.url,
@@ -364,7 +358,7 @@ async function loadOfficialCatalog(): Promise<{ plugins: CatalogEntry[] }> {
     throw new PluginRequestError(502, "The official plugin catalog has an unexpected shape");
   return {
     plugins: parsed.output.plugins
-      .filter((manifest) => manifest.api === PLUGIN_API_VERSION)
+      .filter((manifest) => !pluginCompatibilityError(manifest))
       .map((manifest) => ({ manifest, capabilities: pluginCapabilities(manifest) })),
   };
 }
@@ -401,16 +395,8 @@ function reconcilePluginUpdate(
   found: Awaited<ReturnType<typeof inspectPluginLink>>["plugins"],
 ) {
   const latest = found.find((entry) => entry.manifest.id === plugin.id)?.manifest;
-  const previousVersion = plugin.update?.version ?? null;
   const nextUpdate = latest && latest.version !== plugin.manifest?.version ? latest : null;
   savePluginUpdate(plugin.id, nextUpdate);
-  if (!nextUpdate) {
-    clearPluginUpdateNotifications(plugin.id);
-    return;
-  }
-  if (nextUpdate.version !== previousVersion) {
-    notifyAdminsOfPluginUpdate(plugin.id, nextUpdate, plugin.manifest?.version ?? null);
-  }
 }
 
 export async function checkPluginUpdates(now = Date.now()) {

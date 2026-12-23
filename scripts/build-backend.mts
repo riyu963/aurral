@@ -30,7 +30,15 @@ await build({
           "services",
           "libraryWatchProcessChild.ts",
         ),
+        profileAnalyzer: path.join(
+          repoRoot,
+          "backend",
+          "services",
+          "audioProfiles",
+          "profileAnalyzer.ts",
+        ),
         pluginRunner: path.join(repoRoot, "backend", "services", "plugins", "pluginRunner.ts"),
+        databaseCompactor: path.join(repoRoot, "backend", "services", "databaseCompactor.ts"),
       },
       external: (id) => !id.startsWith(".") && !path.isAbsolute(id),
       output: {

@@ -1,55 +1,52 @@
-import { useRef, useMemo, useState, useCallback, type MouseEvent, type ReactNode } from "react";
+import { useTasteMenuItem } from "../../../hooks/useTasteMenuItem";
+import { playlistTasteKey } from "../../../../../lib/tasteProfile.ts";
+import { CollectionSectionHeading } from "../../../components/CollectionSectionHeading";
+import { useMemo, useState, useCallback, type ReactNode } from "react";
 import type { IconComponent } from "../../../components/icons";
 import {
   ArrowDownToLine,
   ArrowUpToLine,
   Clock,
   Download,
-  Heart,
   Info,
   ImagePlus,
-  ListEnd,
-  ListMusic,
-  ListStart,
-  Music,
   Search,
   RefreshCw,
-  Plus,
   SlidersHorizontal,
   Trash2,
-  Pencil,
-  Share,
-  User,
   X,
 } from "../../../components/icons";
-import { DownloadingIcon } from "../../../components/DotLoader";
 import { SkeletonStatus, SkeletonTrackList } from "../../../components/Skeletons";
-import { useActiveDownloads } from "../../../hooks/useActiveDownloads";
+import { useTrackDownload, type TrackDownloadAction } from "../../../hooks/useTrackDownload";
 import TooltipButton from "../../../components/TooltipButton";
 import { matchesPlaylistTrackQuery, sortPlaylistTracks } from "../../../utils/playlistTrackSort";
-import { Link, useSearchParams } from "react-router";
+import ActivityLink from "../../../navigation/ActivityLink";
+import { useSearchParams } from "react-router";
 import { useAudioQueue } from "../../../contexts/audioQueueContext";
-import { useToast } from "../../../contexts/ToastContext";
-import { normalizePlaylistQueueTrack } from "../../../utils/audioQueue";
-import { trackCountLabel } from "../../../utils/playlistTrackChanges.ts";
+import { findPlaybackTrack, normalizePlaylistQueueTrack } from "../../../utils/audioQueue";
+import { groupMenuItems, type LibraryMenuItem } from "../../../components/LibraryItemMenu";
+import { useDeviceDownload } from "../../../hooks/useDeviceDownload";
+import { useShareMenuItem } from "../../../hooks/useShareAction";
+import { playlistMenuItems, trackMenuItems } from "../../../components/TrackActions";
+import { usePluginActions } from "../../../hooks/usePluginActions";
+import { TrackList, type SelectionMenu } from "../../../components/TrackList";
 import {
-  TrackPlaylistMenu,
-  TrackPlaylistPickerContent,
-  type TrackPlaylistMenuHandle,
-} from "../../../components/TrackPlaylistMenu";
-import {
-  groupMenuItems,
-  LibraryItemMenu,
-  type LibraryMenuItem,
-} from "../../../components/LibraryItemMenu";
-import { TrackList } from "../../../components/TrackList";
+  MusicItemMenu,
+  favoriteMenuItem,
+  type MusicMenu,
+  type MusicMenuActions,
+} from "../../../components/MusicItemMenu";
 import { useAlbumTrackListToolbar } from "../../../hooks/useAlbumTrackListToolbar";
+import { useTrackPlayback } from "../../../hooks/useTrackPlayback";
 import { useQueueTrackActions } from "../../../hooks/useQueueTrackActions";
 import {
   canPlayTrack,
+  flowLibraryFile,
+  playlistQueue,
   getTrackAvailability,
   getTrackSearchAction,
-  queueTrackOverrides,
+  isPlaylistPreview,
+  playlistPlaybackCounts,
   shouldShowAddToLibrary,
 } from "../../../utils/trackAvailability.ts";
 import type { PlaybackSource } from "../../../hooks/useAlbumTrackListToolbar";
@@ -72,7 +69,7 @@ export type PlaylistTrackTarget =
   | { mode: "new"; name: string }
   | { mode: "existing"; playlistId: string };
 
-type PlaylistPlaybackSource = PlaybackSource & { recordHistory?: boolean };
+export type PlaylistPlaybackSource = PlaybackSource & { recordHistory?: boolean };
 
 interface PlaylistTrackMenuProps<T extends PlaylistPanelTrack> {
   track: T | null;
@@ -95,75 +92,12 @@ function formatTrackDuration(durationMs: number | null | undefined) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-interface BulkPlaylistActionProps<T extends PlaylistPanelTrack> {
-  icon: IconComponent;
-  label: string;
-  track: T | undefined;
-  playlists: StaticPlaylist[];
-  loading: boolean;
-  saving: boolean;
-  disabled: boolean;
-  error: string;
-  defaultNewPlaylistName: string;
-  excludedPlaylistIds: string[];
-  onSelect: (target: PlaylistTrackTarget) => void;
-}
-
-function BulkPlaylistAction<T extends PlaylistPanelTrack>({
-  icon: Icon,
-  label,
-  track,
-  playlists,
-  loading,
-  saving,
-  disabled,
-  error,
-  defaultNewPlaylistName,
-  excludedPlaylistIds,
-  onSelect,
-}: BulkPlaylistActionProps<T>) {
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<TrackPlaylistMenuHandle>(null);
-  const handleOpen = useCallback((e: MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    menuRef.current?.open(buttonRef.current);
-  }, []);
-  return (
-    <>
-      <button
-        ref={buttonRef}
-        type="button"
-        className="btn btn-secondary btn-sm"
-        onClick={handleOpen}
-        disabled={disabled}
-      >
-        <Icon className="artist-icon-sm" />
-        <span>{label}</span>
-      </button>
-      <span className="flow-page__bulk-menu-anchor">
-        <TrackPlaylistMenu
-          ref={menuRef}
-          track={track}
-          playlists={playlists}
-          loading={loading}
-          saving={saving}
-          error={error}
-          defaultNewPlaylistName={defaultNewPlaylistName}
-          excludedPlaylistIds={excludedPlaylistIds}
-          triggerVariant="hidden"
-          onSelect={onSelect}
-        />
-      </span>
-    </>
-  );
-}
-
 interface PlaylistTrackKebabMenuProps<T extends PlaylistPanelTrack> {
+  actions: MusicMenuActions;
   track: T;
   onViewInfo: ((track: T) => void) | undefined;
   onEditArtwork: ((track: T) => void) | undefined;
-  onAddToLibrary: ((track: T) => void) | undefined;
-  isAddingToLibrary?: boolean;
+  download?: TrackDownloadAction;
   canReSearch: boolean;
   canManualReSearch: boolean;
   searchAction: "research" | "replacement" | "upgrade" | null;
@@ -179,11 +113,9 @@ interface PlaylistTrackKebabMenuProps<T extends PlaylistPanelTrack> {
   albumLink?: { to?: string | null; state?: unknown; onOpen?: (() => void) | null } | null;
   playlistMenuProps?: PlaylistTrackMenuProps<T> | null;
   queueItems?: LibraryMenuItem[];
-  onShare?: (track: T) => void;
 }
 
 const KEBAB_MENU_DEFAULTS = {
-  isAddingToLibrary: false,
   onMoveToTop: null as (() => void) | null,
   onMoveToBottom: null as (() => void) | null,
   artistLink: null as { to?: string | null; state?: unknown; onOpen?: (() => void) | null } | null,
@@ -206,52 +138,6 @@ function canOfferManualFileSearch<T extends PlaylistPanelTrack>(
 ) {
   if (!onManualReSearch || !track.id || track.upgradeForJobId) return false;
   return ["failed", "saved", "cancelled"].includes(track.status);
-}
-
-function buildNavigationMenuItem(
-  id: string,
-  label: string,
-  icon: IconComponent,
-  link: { to?: string | null; state?: unknown; onOpen?: (() => void) | null } | null | undefined,
-): LibraryMenuItem | null {
-  if (!link) return null;
-  if (link.to) {
-    return { id, label, icon, to: link.to, state: link.state };
-  }
-  if (link.onOpen) {
-    const open = link.onOpen;
-    return { id, label, icon, onSelect: () => open() };
-  }
-  return null;
-}
-
-function buildPlaylistPickerMenuItem<T extends PlaylistPanelTrack>(
-  id: string,
-  label: string,
-  icon: IconComponent,
-  playlistMenuProps: PlaylistTrackMenuProps<T>,
-  onSelect: (target: PlaylistTrackTarget) => void | Promise<void>,
-): LibraryMenuItem {
-  return {
-    id,
-    label,
-    icon,
-    submenuContent: ({ closeMenu }) => (
-      <TrackPlaylistPickerContent
-        track={playlistMenuProps.track}
-        playlists={playlistMenuProps.playlists}
-        loading={playlistMenuProps.loading}
-        saving={playlistMenuProps.saving}
-        error={playlistMenuProps.error}
-        defaultNewPlaylistName={playlistMenuProps.defaultNewPlaylistName}
-        excludedPlaylistIds={playlistMenuProps.excludedPlaylistIds}
-        onSelect={async (target) => {
-          await onSelect(target);
-          closeMenu();
-        }}
-      />
-    ),
-  };
 }
 
 function buildPlaylistTrackManageItems<T extends PlaylistPanelTrack>(params: {
@@ -329,56 +215,24 @@ function buildPlaylistTrackManageItems<T extends PlaylistPanelTrack>(params: {
 function buildPlaylistTrackCurateItems<T extends PlaylistPanelTrack>(
   props: Pick<
     PlaylistTrackKebabMenuProps<T>,
-    | "track"
-    | "onAddToLibrary"
-    | "isAddingToLibrary"
-    | "artistLink"
-    | "albumLink"
-    | "onShare"
-    | "onViewInfo"
+    "track" | "download" | "artistLink" | "albumLink" | "onViewInfo"
   >,
   playlistMenuProps: PlaylistTrackMenuProps<T> | null,
-  canAddToLibrary: boolean,
-  downloading: boolean,
+  share: ReturnType<typeof useShareMenuItem>,
+  tasteItem: ReturnType<typeof useTasteMenuItem>,
+  trackDownloadMenuItem: ReturnType<typeof useDeviceDownload>["trackDownloadMenuItem"],
 ) {
   return [
-    playlistMenuProps?.onAddTrackToPlaylist
-      ? buildPlaylistPickerMenuItem(
-          "add-to-playlist",
-          "Add to playlist",
-          Plus,
-          playlistMenuProps,
-          playlistMenuProps.onAddTrackToPlaylist,
-        )
-      : null,
-    playlistMenuProps?.onMoveTrackToPlaylist
-      ? buildPlaylistPickerMenuItem(
-          "move-to-playlist",
-          "Move to playlist",
-          ListMusic,
-          playlistMenuProps,
-          playlistMenuProps.onMoveTrackToPlaylist,
-        )
-      : null,
-    canAddToLibrary && props.onAddToLibrary
-      ? {
-          id: "add-library",
-          label: downloading ? "Downloading…" : "Add to library",
-          icon: downloading ? DownloadingIcon : Download,
-          disabled: props.isAddingToLibrary || downloading,
-          onSelect: () => props.onAddToLibrary?.(props.track),
-        }
-      : null,
-    buildNavigationMenuItem("go-to-artist", "Go to artist", User, props.artistLink),
-    buildNavigationMenuItem("go-to-album", "Go to album", Music, props.albumLink),
-    props.onShare
-      ? {
-          id: "share",
-          label: "Share",
-          icon: Share,
-          onSelect: () => props.onShare?.(props.track),
-        }
-      : null,
+    ...trackMenuItems({
+      track: props.track,
+      share,
+      tasteItem,
+      trackDownloadMenuItem,
+      picker: playlistMenuProps,
+      artistLink: props.artistLink,
+      albumLink: props.albumLink,
+      download: props.download,
+    }),
     props.onViewInfo
       ? {
           id: "info",
@@ -395,16 +249,19 @@ function PlaylistTrackKebabMenu<T extends PlaylistPanelTrack>(
 ) {
   const props = { ...KEBAB_MENU_DEFAULTS, ...rawProps };
   const trackLabel = props.track.trackName || "track";
-  const canAddToLibrary = shouldShowAddToLibrary(props.track, props.onAddToLibrary);
-  const { isTrackDownloading } = useActiveDownloads();
-  const downloading = canAddToLibrary && isTrackDownloading(props.track);
   const playlistMenuProps = rawProps.playlistMenuProps ?? null;
+  const pluginItems = usePluginActions();
+  const share = useShareMenuItem();
+  const tasteItem = useTasteMenuItem();
+  const { trackDownloadMenuItem } = useDeviceDownload();
+  const trackId = props.track.libraryTrackId;
   const manageItems = buildPlaylistTrackManageItems(props);
   const curateItems = buildPlaylistTrackCurateItems(
     props,
     playlistMenuProps,
-    canAddToLibrary,
-    downloading,
+    share,
+    tasteItem,
+    trackDownloadMenuItem,
   );
   const items = groupMenuItems(props.queueItems, curateItems, [
     manageItems.length > 0
@@ -415,6 +272,7 @@ function PlaylistTrackKebabMenu<T extends PlaylistPanelTrack>(
           submenuItems: manageItems,
         }
       : null,
+    ...(trackId ? pluginItems("track", { trackIds: [trackId] }) : []),
     props.canDelete
       ? {
           id: "remove",
@@ -428,8 +286,9 @@ function PlaylistTrackKebabMenu<T extends PlaylistPanelTrack>(
   ]);
 
   return (
-    <LibraryItemMenu
+    <MusicItemMenu
       label={trackLabel}
+      {...props.actions}
       items={items}
       onMenuOpen={() => {
         playlistMenuProps?.onLoadPlaylists?.();
@@ -468,13 +327,13 @@ function FlowTrackStatus({ track, searching }: { track: PlaylistPanelTrack; sear
     return <span className={`flow-track-status is-${tone}`}>{content}</span>;
   }
   return (
-    <Link
-      to="/activity/queue"
+    <ActivityLink
+      view={track.status === "blocked" ? "review" : "queue"}
       className={`flow-track-status is-${tone}`}
       aria-label={`${text}, view activity`}
     >
       {content}
-    </Link>
+    </ActivityLink>
   );
 }
 
@@ -486,19 +345,52 @@ export function usePlaylistTrackPlayback<T extends PlaylistPanelTrack>({
   playbackSource: PlaylistPlaybackSource | null;
 }) {
   const recordHistory = playbackSource?.recordHistory !== false;
+  const counts = useMemo(() => playlistPlaybackCounts(tracks), [tracks]);
+  const previewOnly = counts.full === 0 && counts.previews > 0;
   const getQueueTracks = useCallback(
     () =>
-      tracks
-        .filter(canPlayTrack)
-        .map((track) =>
-          normalizePlaylistQueueTrack(track, queueTrackOverrides(track, recordHistory)),
-        ),
+      playlistQueue(tracks).map((track) => normalizePlaylistQueueTrack(track, { recordHistory })),
     [recordHistory, tracks],
   );
-  return useAlbumTrackListToolbar({ getQueueTracks, playbackSource });
+  const tasteItem = useTasteMenuItem();
+  const toolbar = useAlbumTrackListToolbar({ getQueueTracks, playbackSource });
+  const { playQueue, togglePlayPause, queue, currentTrack, matchesSource, isPlaying, isLoading } =
+    useAudioQueue();
+  const previewActive =
+    matchesSource(playbackSource) &&
+    currentTrack?.isPreview &&
+    queue.every((track) => track.isPreview);
+  const preview =
+    counts.full && counts.previews
+      ? {
+          total: counts.full + counts.previews,
+          count: counts.previews,
+          playing: Boolean(previewActive && (isPlaying || isLoading)),
+          toggle: () => {
+            if (previewActive) return togglePlayPause();
+            playQueue(
+              playlistQueue(tracks, "previews").map((track) =>
+                normalizePlaylistQueueTrack(track, { recordHistory }),
+              ),
+              { source: playbackSource },
+            );
+          },
+        }
+      : undefined;
+  return {
+    ...toolbar,
+    tasteItem: tasteItem(playlistTasteKey(playbackSource)),
+    counts,
+    previewOnly,
+    preview,
+    handleShufflePlay: previewOnly ? undefined : toolbar.handleShufflePlay,
+    queueMenuItems: previewOnly ? [] : toolbar.queueMenuItems,
+  };
 }
 
 export interface PlaylistTracksPanelProps<T extends PlaylistPanelTrack> {
+  compactLimit?: number;
+  playlistCounts?: ReturnType<typeof playlistPlaybackCounts>;
   label?: string;
   tracks: T[];
   loading: boolean;
@@ -518,13 +410,9 @@ export interface PlaylistTracksPanelProps<T extends PlaylistPanelTrack> {
   onMoveTrackToPlaylist?: (track: T, target: PlaylistTrackTarget) => void | Promise<void>;
   onAddTrackToLibrary?: (track: T) => unknown;
   onViewTrackInfo?: (track: T) => void;
-  onShareTrack?: (track: T) => void;
   onEditTrackArtwork?: (track: T) => void;
-  libraryTrackSavingKey?: string;
   getTrackFavoriteId?: (track: T) => string;
   favoriteTrackIds?: Set<string>;
-  favoriteTrackSavingKey?: string;
-  onToggleFavorite?: (track: T) => unknown;
   onNavigateArtist?: (track: T) => void;
   onNavigateAlbum?: (track: T) => void;
   getArtistLink?: (track: T) => PlaylistTrackLink | null;
@@ -535,14 +423,11 @@ export interface PlaylistTracksPanelProps<T extends PlaylistPanelTrack> {
   showPlaybackControls?: boolean;
   showTrackStatus?: boolean;
   showReasons?: boolean;
-  showTrackAvailability?: boolean;
-  allowBulkEdit?: boolean;
   onBulkDelete?: (tracks: T[]) => unknown;
   onBulkAddToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
-  bulkAddLabel?: string;
   onBulkAddToLibrary?: (tracks: T[]) => unknown;
   onBulkMoveToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
-  onBulkFavorite?: (tracks: T[], starred: boolean) => Promise<Set<string> | null | void>;
+  onBulkFavorite?: (tracks: T[], starred: boolean) => Promise<Set<string> | null>;
   onReorder?: (jobIds: string[]) => unknown;
   onMoveTrack?: (track: T, edge: "top" | "bottom") => unknown;
   bulkActionLoading?: boolean;
@@ -563,16 +448,11 @@ const PANEL_DEFAULTS = {
   playlistSavingKey: "",
   playlistMenuError: "",
   excludedPlaylistIds: EMPTY_STRING_LIST,
-  libraryTrackSavingKey: "",
   favoriteTrackIds: EMPTY_FAVORITES,
-  favoriteTrackSavingKey: "",
   playbackSource: null as PlaylistPlaybackSource | null,
   showPlaybackControls: true,
   showTrackStatus: false,
   showReasons: false,
-  showTrackAvailability: false,
-  allowBulkEdit: false,
-  bulkAddLabel: "Copy",
   bulkActionLoading: false,
 };
 
@@ -659,19 +539,6 @@ function buildTrackPlaylistMenuProps<T extends PlaylistPanelTrack>(params: {
   };
 }
 
-function buildTrackAvailabilityBadge(track: PlaylistPanelTrack, showTrackAvailability: boolean) {
-  if (!showTrackAvailability) return null;
-  const availability = getTrackAvailability(track);
-  return (
-    <TooltipButton className="flow-page__track-availability-indicator" label={availability.label}>
-      <span
-        className={`flow-page__track-status-dot flow-page__track-status-dot--${availability.status}`}
-        aria-hidden="true"
-      />
-    </TooltipButton>
-  );
-}
-
 function buildTrackSavedDownloadButton<T extends PlaylistPanelTrack>(params: {
   track: T;
   showTrackStatus: boolean;
@@ -739,58 +606,11 @@ function buildTrackNavigationFields<T extends PlaylistPanelTrack>(
   };
 }
 
-function buildTrackPlaybackFields<T extends PlaylistPanelTrack>(params: {
-  track: T;
-  showPlaybackControls: boolean;
-  showTrackStatus: boolean;
-  canPlay: boolean;
-  isCurrent: boolean;
-  isRunning: boolean;
-  isLoading: boolean;
-  isReSearching: boolean;
-  onPlayTrack: (track: T) => void;
-}) {
-  const { track } = params;
-  const isSavedNonStatus = !params.showTrackStatus && track.status === "saved";
-  const allowPlayClick = params.showPlaybackControls && (params.canPlay || !params.showTrackStatus);
-  return {
-    active: params.isCurrent,
-    playing: params.isCurrent && params.isRunning,
-    loading: params.isCurrent && params.isLoading,
-    previewOnly: track.isPreview === true && Boolean(track.streamUrl),
-    missing: params.showPlaybackControls && (!params.canPlay || isSavedNonStatus),
-    status: resolveRowAvailabilityStatus({
-      showTrackStatus: params.showTrackStatus,
-      showPlaybackControls: params.showPlaybackControls,
-      canPlay: params.canPlay,
-      isReSearching: params.isReSearching,
-      track,
-    }),
-    onPlay: allowPlayClick ? () => params.onPlayTrack(track) : null,
-    playDisabled: !params.canPlay,
-  };
-}
-
-function buildTrackFavoriteField<T extends PlaylistPanelTrack>(
-  track: T,
-  props: typeof PANEL_DEFAULTS & PlaylistTracksPanelProps<T>,
-) {
-  const trackFavoriteId = props.getTrackFavoriteId?.(track) || "";
-  if (!trackFavoriteId || !props.onToggleFavorite) return null;
-  const toggle = props.onToggleFavorite;
-  return {
-    active: props.favoriteTrackIds.has(trackFavoriteId),
-    pending: props.favoriteTrackSavingKey === trackFavoriteId,
-    onToggle: () => toggle(track),
-  };
-}
-
-function buildTrackRowMenuElement<T extends PlaylistPanelTrack>(params: {
+function buildTrackRowMenu<T extends PlaylistPanelTrack>(params: {
+  download?: TrackDownloadAction;
   track: T;
   props: typeof PANEL_DEFAULTS & PlaylistTracksPanelProps<T>;
   canPlay: boolean;
-  isCurrent: boolean;
-  isRunning: boolean;
   canReSearch: boolean;
   canManualReSearch: boolean;
   searchAction: "research" | "replacement" | "upgrade" | null;
@@ -799,18 +619,20 @@ function buildTrackRowMenuElement<T extends PlaylistPanelTrack>(params: {
   moveTrack: ((track: T, edge: "top" | "bottom") => unknown) | undefined;
   toQueueTrack: (track: T) => ReturnType<typeof normalizePlaylistQueueTrack>;
   getQueueItems: ReturnType<typeof useQueueTrackActions>;
-  onPlayTrack: (track: T) => void;
 }) {
   const { track, props, moveTrack, trackNumber } = params;
   const navFields = buildTrackNavigationFields(track, props);
-  return (
+  return (actions: MusicMenuActions) => (
     <PlaylistTrackKebabMenu
+      actions={actions}
       track={track}
       onViewInfo={props.onViewTrackInfo}
-      onShare={props.onShareTrack}
-      onEditArtwork={props.onEditTrackArtwork}
-      onAddToLibrary={props.onAddTrackToLibrary}
-      isAddingToLibrary={props.libraryTrackSavingKey === String(track.id)}
+      onEditArtwork={
+        flowLibraryFile(track, props.playbackSource?.type === "flow" ? "flow" : "playlist")
+          ? undefined
+          : props.onEditTrackArtwork
+      }
+      download={params.download}
       canReSearch={params.canReSearch}
       canManualReSearch={params.canManualReSearch}
       searchAction={params.searchAction}
@@ -839,7 +661,7 @@ function buildTrackRowMenuElement<T extends PlaylistPanelTrack>(params: {
         onMoveTrackToPlaylist: props.onMoveTrackToPlaylist,
       })}
       queueItems={
-        params.canPlay
+        params.canPlay && !isPlaylistPreview(track)
           ? params.getQueueItems(params.toQueueTrack(track), { source: props.playbackSource })
           : []
       }
@@ -853,29 +675,29 @@ function resolveFlowStatusElement(
   track: PlaylistPanelTrack,
 ) {
   if (!showTrackStatus) return null;
-  if (!isReSearching && track.status === "done" && track.streamUrl) return null;
+  if (!isReSearching && canPlayTrack(track)) return null;
   return <FlowTrackStatus track={track} searching={isReSearching} />;
 }
 
 function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
+  getDownload: ReturnType<typeof useTrackDownload>;
   track: T;
   props: typeof PANEL_DEFAULTS & PlaylistTracksPanelProps<T>;
   trackNumbers: Map<string, number>;
   reasonsVary: boolean;
   activeReplacementTrackIds: Set<string>;
-  currentTrackId: string | number | null;
-  isRunning: boolean;
-  isLoading: boolean;
-  selectedIds: Set<string>;
+  playback: ReturnType<typeof useTrackPlayback>["row"];
+  sourceTrack: T | undefined;
   moveTrack: ((track: T, edge: "top" | "bottom") => unknown) | undefined;
   toQueueTrack: (track: T) => ReturnType<typeof normalizePlaylistQueueTrack>;
   getQueueItems: ReturnType<typeof useQueueTrackActions>;
-  onPlayTrack: (track: T) => void;
-  onToggleTrackSelected: (trackId: string) => void;
 }) {
   const { track, props } = params;
   const canPlay = props.showPlaybackControls && canPlayTrack(track);
-  const searchAction = getTrackSearchAction(track, props.showTrackAvailability);
+  const searchAction = getTrackSearchAction(
+    track,
+    props.playbackSource?.type === "flow" ? "flow" : "playlist",
+  );
   const hasReSearchHandler = typeof props.onReSearchTrack === "function";
   const canReSearch = [hasReSearchHandler, Boolean(track.id), searchAction !== null].every(Boolean);
   const canManualReSearch = [
@@ -885,10 +707,12 @@ function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
     !params.activeReplacementTrackIds.has(String(track.id)),
   ].every(Boolean);
   const isReSearching = props.reSearchingTrackIds[track.id] === true;
-  const isCurrent = track.id === params.currentTrackId;
   const reason = params.reasonsVary ? track.reason : null;
   const flowStatus = resolveFlowStatusElement(props.showTrackStatus, isReSearching, track);
   const trackNumber = params.trackNumbers.get(track.id);
+  const download = shouldShowAddToLibrary(track, props.onAddTrackToLibrary)
+    ? params.getDownload(track, () => props.onAddTrackToLibrary?.(track))
+    : undefined;
 
   return {
     key: track.id,
@@ -898,20 +722,23 @@ function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
     subtitle: resolveRowSubtitle(track.artistName, flowStatus, reason),
     reason,
     addedBy: track.addedBy,
+    addedAt: track.addedAt,
     time: flowStatus ?? formatTrackDuration(track.durationMs),
     ...buildTrackNavigationFields(track, props),
-    ...buildTrackPlaybackFields({
-      track,
-      showPlaybackControls: props.showPlaybackControls,
-      showTrackStatus: props.showTrackStatus,
+    ...params.playback({
+      active: track === params.sourceTrack,
+      previewOnly: isPlaylistPreview(track),
+      resolve: () => params.toQueueTrack(track),
       canPlay,
-      isCurrent,
-      isRunning: params.isRunning,
-      isLoading: params.isLoading,
-      isReSearching,
-      onPlayTrack: params.onPlayTrack,
     }),
-    badge: buildTrackAvailabilityBadge(track, props.showTrackAvailability),
+    missing: props.showPlaybackControls && !canPlay,
+    status: resolveRowAvailabilityStatus({
+      showTrackStatus: props.showTrackStatus,
+      showPlaybackControls: props.showPlaybackControls,
+      canPlay,
+      isReSearching,
+      track,
+    }),
     trailing: buildTrackSavedDownloadButton({
       track,
       showTrackStatus: props.showTrackStatus,
@@ -919,15 +746,15 @@ function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
       isReSearching,
       onReSearchTrack: props.onReSearchTrack,
     }),
-    favorite: buildTrackFavoriteField(track, props),
-    selected: params.selectedIds.has(track.id),
-    onToggleSelected: () => params.onToggleTrackSelected(track.id),
-    menuElement: buildTrackRowMenuElement({
+    libraryTrackId:
+      props.getTrackFavoriteId || isPlaylistPreview(track) ? null : track.libraryTrackId,
+    favoriteId: props.getTrackFavoriteId?.(track),
+    downloadStatus: download?.status,
+    renderMenu: buildTrackRowMenu({
+      download,
       track,
       props,
       canPlay,
-      isCurrent,
-      isRunning: params.isRunning,
       canReSearch,
       canManualReSearch,
       searchAction,
@@ -936,229 +763,12 @@ function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
       moveTrack: params.moveTrack,
       toQueueTrack: params.toQueueTrack,
       getQueueItems: params.getQueueItems,
-      onPlayTrack: params.onPlayTrack,
     }),
   };
 }
 
-function getBulkFavoriteLabel(
-  selectedCount: number,
-  selectedFavoriteCount: number,
-  allSelectedFavorited: boolean,
-) {
-  if (selectedCount > 0 && selectedFavoriteCount === 0) {
-    return "Only Library tracks can be favorites";
-  }
-  return allSelectedFavorited ? "Remove from favorites" : "Add to favorites";
-}
-
-function BulkFavoriteButton<T extends PlaylistPanelTrack>({
-  selectedCount,
-  selectedTracks,
-  selectedFavoriteCount,
-  allSelectedFavorited,
-  bulkActionLoading,
-  onBulkFavorite,
-  onSetSelectedIds,
-  onExitEditMode,
-}: {
-  selectedCount: number;
-  selectedTracks: T[];
-  selectedFavoriteCount: number;
-  allSelectedFavorited: boolean;
-  bulkActionLoading: boolean;
-  onBulkFavorite: (tracks: T[], starred: boolean) => Promise<Set<string> | null | void>;
-  onSetSelectedIds: (ids: Set<string>) => void;
-  onExitEditMode: () => void;
-}) {
-  return (
-    <TooltipButton
-      onClick={async () => {
-        const remaining = await onBulkFavorite(selectedTracks, !allSelectedFavorited);
-        if (remaining instanceof Set && remaining.size > 0) {
-          onSetSelectedIds(remaining);
-        } else {
-          onExitEditMode();
-        }
-      }}
-      className="btn btn-secondary btn-icon btn-sm"
-      disabled={bulkActionLoading || selectedFavoriteCount === 0}
-      label={getBulkFavoriteLabel(selectedCount, selectedFavoriteCount, allSelectedFavorited)}
-      aria-label={
-        allSelectedFavorited ? "Remove selected from favorites" : "Add selected to favorites"
-      }
-      aria-pressed={allSelectedFavorited}
-    >
-      <Heart className="artist-icon-sm" fill={allSelectedFavorited ? "currentColor" : "none"} />
-    </TooltipButton>
-  );
-}
-
-function BulkEditControls<T extends PlaylistPanelTrack>({
-  selectedCount,
-  selectedTracks,
-  selectedPlayableCount,
-  selectedFavoriteCount,
-  allSelectedFavorited,
-  showPlaybackControls,
-  bulkActionLoading,
-  bulkMenuProps,
-  bulkAddLabel,
-  getTrackFavoriteId,
-  onBulkQueue,
-  onBulkFavorite,
-  onBulkDelete,
-  onBulkAddToPlaylist,
-  onBulkAddToLibrary,
-  onBulkMoveToPlaylist,
-  onSetSelectedIds,
-  onExitEditMode,
-}: {
-  selectedCount: number;
-  selectedTracks: T[];
-  selectedPlayableCount: number;
-  selectedFavoriteCount: number;
-  allSelectedFavorited: boolean;
-  showPlaybackControls: boolean;
-  bulkActionLoading: boolean;
-  bulkMenuProps: Omit<BulkPlaylistActionProps<T>, "icon" | "label" | "onSelect">;
-  bulkAddLabel: string;
-  getTrackFavoriteId?: (track: T) => string;
-  onBulkQueue: (position: "next" | "end") => void;
-  onBulkFavorite?: (tracks: T[], starred: boolean) => Promise<Set<string> | null | void>;
-  onBulkDelete?: (tracks: T[]) => unknown;
-  onBulkAddToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
-  onBulkAddToLibrary?: (tracks: T[]) => unknown;
-  onBulkMoveToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
-  onSetSelectedIds: (ids: Set<string>) => void;
-  onExitEditMode: () => void;
-}) {
-  const queueDisabled = bulkActionLoading || selectedPlayableCount === 0;
-  const selectionEmpty = bulkActionLoading || !selectedCount;
-  return (
-    <>
-      <span className="flow-page__bulk-count" role="status">
-        {selectedCount} selected
-      </span>
-      {showPlaybackControls ? (
-        <>
-          <TooltipButton
-            onClick={() => onBulkQueue("next")}
-            className="btn btn-secondary btn-icon btn-sm"
-            disabled={queueDisabled}
-            label="Play next"
-            aria-label="Play selected next"
-          >
-            <ListStart className="artist-icon-sm" />
-          </TooltipButton>
-          <TooltipButton
-            onClick={() => onBulkQueue("end")}
-            className="btn btn-secondary btn-icon btn-sm"
-            disabled={queueDisabled}
-            label="Add to queue"
-            aria-label="Add selected to queue"
-          >
-            <ListEnd className="artist-icon-sm" />
-          </TooltipButton>
-        </>
-      ) : null}
-      {onBulkFavorite && getTrackFavoriteId ? (
-        <BulkFavoriteButton
-          selectedCount={selectedCount}
-          selectedTracks={selectedTracks}
-          selectedFavoriteCount={selectedFavoriteCount}
-          allSelectedFavorited={allSelectedFavorited}
-          bulkActionLoading={bulkActionLoading}
-          onBulkFavorite={onBulkFavorite}
-          onSetSelectedIds={onSetSelectedIds}
-          onExitEditMode={onExitEditMode}
-        />
-      ) : null}
-      {onBulkDelete ? (
-        <TooltipButton
-          onClick={() => onBulkDelete(selectedTracks)}
-          className="btn btn-ghost-danger btn-icon btn-sm"
-          disabled={selectionEmpty}
-          label="Remove selected"
-          aria-label="Remove selected"
-        >
-          <Trash2 className="artist-icon-sm" />
-        </TooltipButton>
-      ) : null}
-      {onBulkAddToPlaylist ? (
-        <BulkPlaylistAction
-          {...bulkMenuProps}
-          icon={Plus}
-          label={bulkAddLabel}
-          onSelect={(target) => {
-            onBulkAddToPlaylist(selectedTracks, target);
-            onExitEditMode();
-          }}
-        />
-      ) : null}
-      {onBulkAddToLibrary ? (
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={selectionEmpty}
-          onClick={async () => {
-            await onBulkAddToLibrary(selectedTracks);
-            onExitEditMode();
-          }}
-        >
-          <Download className="artist-icon-sm" />
-          <span>Add to library</span>
-        </button>
-      ) : null}
-      {onBulkMoveToPlaylist ? (
-        <BulkPlaylistAction
-          {...bulkMenuProps}
-          icon={ListMusic}
-          label="Move"
-          onSelect={(target) => {
-            onBulkMoveToPlaylist(selectedTracks, target);
-            onExitEditMode();
-          }}
-        />
-      ) : null}
-      <button
-        type="button"
-        onClick={onExitEditMode}
-        className="btn btn-secondary btn-sm"
-        disabled={bulkActionLoading}
-      >
-        Done
-      </button>
-    </>
-  );
-}
-
-function ToolbarSelectionControls<T extends PlaylistPanelTrack>({
-  canSelectTracks,
-  editMode,
-  onEnterEditMode,
-  bulkProps,
-}: {
-  canSelectTracks: boolean;
-  editMode: boolean;
-  onEnterEditMode: () => void;
-  bulkProps: Parameters<typeof BulkEditControls<T>>[0];
-}) {
-  if (!canSelectTracks) return null;
-  if (editMode) return <BulkEditControls {...bulkProps} />;
-  return (
-    <TooltipButton
-      onClick={onEnterEditMode}
-      className="native-library-icon-button"
-      label="Select tracks"
-      aria-label="Select tracks"
-    >
-      <Pencil aria-hidden="true" />
-    </TooltipButton>
-  );
-}
-
-function PlaylistTracksToolbar<T extends PlaylistPanelTrack>({
+function PlaylistTracksToolbar({
+  heading,
   label,
   tracksCount,
   visibleCount,
@@ -1166,30 +776,10 @@ function PlaylistTracksToolbar<T extends PlaylistPanelTrack>({
   normalizedQuery,
   query,
   isSearchVisible,
-  canSelectTracks,
-  editMode,
-  selectedCount,
-  selectedTracks,
-  selectedPlayableCount,
-  selectedFavoriteCount,
-  allSelectedFavorited,
-  showPlaybackControls,
-  bulkActionLoading,
-  bulkMenuProps,
-  bulkAddLabel,
-  getTrackFavoriteId,
   onQueryChange,
   onToggleSearch,
-  onEnterEditMode,
-  onExitEditMode,
-  onSetSelectedIds,
-  onBulkQueue,
-  onBulkFavorite,
-  onBulkDelete,
-  onBulkAddToPlaylist,
-  onBulkAddToLibrary,
-  onBulkMoveToPlaylist,
 }: {
+  heading?: ReactNode;
   label: string;
   tracksCount: number;
   visibleCount: number;
@@ -1197,33 +787,13 @@ function PlaylistTracksToolbar<T extends PlaylistPanelTrack>({
   normalizedQuery: string;
   query: string;
   isSearchVisible: boolean;
-  canSelectTracks: boolean;
-  editMode: boolean;
-  selectedCount: number;
-  selectedTracks: T[];
-  selectedPlayableCount: number;
-  selectedFavoriteCount: number;
-  allSelectedFavorited: boolean;
-  showPlaybackControls: boolean;
-  bulkActionLoading: boolean;
-  bulkMenuProps: Omit<BulkPlaylistActionProps<T>, "icon" | "label" | "onSelect">;
-  bulkAddLabel: string;
-  getTrackFavoriteId?: (track: T) => string;
   onQueryChange: (value: string) => void;
   onToggleSearch: () => void;
-  onEnterEditMode: () => void;
-  onExitEditMode: () => void;
-  onSetSelectedIds: (ids: Set<string>) => void;
-  onBulkQueue: (position: "next" | "end") => void;
-  onBulkFavorite?: (tracks: T[], starred: boolean) => Promise<Set<string> | null | void>;
-  onBulkDelete?: (tracks: T[]) => unknown;
-  onBulkAddToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
-  onBulkAddToLibrary?: (tracks: T[]) => unknown;
-  onBulkMoveToPlaylist?: (tracks: T[], target: PlaylistTrackTarget) => unknown;
 }) {
   if (tracksCount === 0) return null;
   return (
     <div className="collection-tracks__toolbar">
+      {!isSearchVisible && heading}
       {exceptions.length > 0 && !normalizedQuery ? (
         <span className="collection-tracks__exceptions" role="status">
           {exceptions.map(({ status, label: statusLabel, tone, count }) => (
@@ -1270,56 +840,90 @@ function PlaylistTracksToolbar<T extends PlaylistPanelTrack>({
       >
         <Search aria-hidden="true" />
       </TooltipButton>
-      <ToolbarSelectionControls
-        canSelectTracks={canSelectTracks}
-        editMode={editMode}
-        onEnterEditMode={onEnterEditMode}
-        bulkProps={{
-          selectedCount,
-          selectedTracks,
-          selectedPlayableCount,
-          selectedFavoriteCount,
-          allSelectedFavorited,
-          showPlaybackControls,
-          bulkActionLoading,
-          bulkMenuProps,
-          bulkAddLabel,
-          getTrackFavoriteId,
-          onBulkQueue,
-          onBulkFavorite,
-          onBulkDelete,
-          onBulkAddToPlaylist,
-          onBulkAddToLibrary,
-          onBulkMoveToPlaylist,
-          onSetSelectedIds,
-          onExitEditMode,
-        }}
-      />
     </div>
   );
 }
 
-function PlaylistTracksBody<T extends PlaylistPanelTrack>({
+function buildPlaylistSelectionMenu<T extends PlaylistPanelTrack>(params: {
+  retain: (keys: Set<string> | null) => void;
+  tracks: T[];
+  props: typeof PANEL_DEFAULTS & PlaylistTracksPanelProps<T>;
+  getQueueItems: ReturnType<typeof useQueueTrackActions>;
+  pluginItems: ReturnType<typeof usePluginActions>;
+  toQueueTrack: (track: T) => ReturnType<typeof normalizePlaylistQueueTrack>;
+}): MusicMenu {
+  const { tracks, props, retain } = params;
+  const { onBulkFavorite, getTrackFavoriteId, onBulkAddToLibrary } = props;
+  const favorites = getTrackFavoriteId ? tracks.map(getTrackFavoriteId).filter(Boolean) : [];
+  const starred = favorites.every((id) => props.favoriteTrackIds.has(id));
+  const trackIds = tracks.flatMap((track) => track.libraryTrackId ?? []);
+  const { onBulkAddToPlaylist: add, onBulkMoveToPlaylist: move, onBulkDelete: remove } = props;
+  return {
+    items: groupMenuItems(
+      [
+        onBulkFavorite &&
+          favorites.length > 0 &&
+          favoriteMenuItem({
+            active: starred,
+            pending: props.bulkActionLoading,
+            onToggle: async () => {
+              retain(await onBulkFavorite(tracks, !starred));
+            },
+          }),
+        ...params.getQueueItems(playlistQueue(tracks).map(params.toQueueTrack), {
+          source: props.playbackSource,
+        }),
+      ],
+      playlistMenuItems({
+        playlists: props.playlists,
+        loading: props.playlistsLoading,
+        saving: props.bulkActionLoading,
+        error: props.playlistMenuError,
+        defaultNewPlaylistName: props.getDefaultPlaylistName?.(tracks[0]) || "Playlist",
+        excludedPlaylistIds: props.excludedPlaylistIds,
+        onAddTrackToPlaylist: add
+          ? async (target) => {
+              await add(tracks, target);
+            }
+          : null,
+        onMoveTrackToPlaylist: move
+          ? async (target) => {
+              await move(tracks, target);
+            }
+          : null,
+      }),
+      [
+        onBulkAddToLibrary && {
+          id: "add-library",
+          label: "Add to Library",
+          icon: Download,
+          disabled: props.bulkActionLoading,
+          onSelect: () => onBulkAddToLibrary(tracks),
+        },
+      ],
+      params.pluginItems("track", { trackIds }),
+      [
+        remove && {
+          id: "remove",
+          label: "Remove from playlist",
+          icon: Trash2,
+          danger: true,
+          disabled: props.bulkActionLoading,
+          onSelect: () => remove(tracks),
+        },
+      ],
+    ),
+    onMenuOpen: props.onLoadPlaylists,
+  };
+}
+
+function playlistTracksState({
   loading,
   error,
   tracksCount,
   visibleCount,
   emptyMessage,
   query,
-  label,
-  highlightKey,
-  rows,
-  showYear,
-  showReason,
-  showAddedBy,
-  sortKey,
-  sortDirection,
-  onSort,
-  onReorder,
-  editMode,
-  allVisibleSelected,
-  bulkActionLoading,
-  onToggleAll,
 }: {
   loading: boolean;
   error?: string;
@@ -1327,20 +931,6 @@ function PlaylistTracksBody<T extends PlaylistPanelTrack>({
   visibleCount: number;
   emptyMessage: string;
   query: string;
-  label: string;
-  highlightKey: string | null;
-  rows: ReturnType<typeof buildPlaylistTrackRow<T>>[];
-  showYear: boolean;
-  showReason: boolean;
-  showAddedBy: boolean;
-  sortKey: string;
-  sortDirection: "asc" | "desc";
-  onSort: (key: string) => void;
-  onReorder: ((keys: (string | number)[]) => unknown) | null;
-  editMode: boolean;
-  allVisibleSelected: boolean;
-  bulkActionLoading: boolean;
-  onToggleAll: () => void;
 }) {
   if (loading) {
     return (
@@ -1371,27 +961,11 @@ function PlaylistTracksBody<T extends PlaylistPanelTrack>({
       </div>
     );
   }
-  return (
-    <TrackList
-      label={label}
-      highlightKey={highlightKey}
-      rows={rows}
-      showYear={showYear}
-      showReason={showReason}
-      showAddedBy={showAddedBy}
-      wideTime={rows.some((row) => typeof row.time !== "string")}
-      sort={{ key: sortKey, direction: sortDirection, onSort }}
-      onReorder={onReorder}
-      selection={
-        editMode
-          ? { allSelected: allVisibleSelected, disabled: bulkActionLoading, onToggleAll }
-          : null
-      }
-    />
-  );
+  return null;
 }
 
 function usePlaylistTrackFiltering<T extends PlaylistPanelTrack>(params: {
+  libraryOnly: boolean;
   tracks: T[];
   sortKey: string;
   sortDirection: "asc" | "desc";
@@ -1399,10 +973,16 @@ function usePlaylistTrackFiltering<T extends PlaylistPanelTrack>(params: {
   showReasons: boolean;
   showTrackStatus: boolean;
 }) {
-  const { tracks, sortKey, sortDirection, query, showReasons, showTrackStatus } = params;
+  const { tracks, sortKey, sortDirection, query, showReasons, showTrackStatus, libraryOnly } =
+    params;
   const sortedTracks = useMemo(
-    () => sortPlaylistTracks(tracks, sortKey, sortDirection),
-    [tracks, sortKey, sortDirection],
+    () =>
+      sortPlaylistTracks(
+        libraryOnly ? playlistQueue(tracks, "owned") : tracks,
+        sortKey,
+        sortDirection,
+      ),
+    [tracks, sortKey, sortDirection, libraryOnly],
   );
   const trackNumbers = useMemo(
     () => new Map(tracks.map((track, index) => [track.id, index + 1])),
@@ -1437,8 +1017,6 @@ function usePlaylistTrackFiltering<T extends PlaylistPanelTrack>(params: {
       ),
     [tracks],
   );
-  const playableTracks = useMemo(() => visibleTracks.filter(canPlayTrack), [visibleTracks]);
-  const hasPlayableTracks = useMemo(() => tracks.some(canPlayTrack), [tracks]);
 
   return {
     sortedTracks,
@@ -1448,59 +1026,9 @@ function usePlaylistTrackFiltering<T extends PlaylistPanelTrack>(params: {
     showYear,
     reasonsVary,
     showAddedBy: tracks.some((track) => track.addedBy !== undefined),
+    showAddedAt: tracks.some((track) => track.addedAt != null),
     exceptions,
     activeReplacementTrackIds,
-    playableTracks,
-    hasPlayableTracks,
-  };
-}
-
-function usePlaylistSelectionState<T extends PlaylistPanelTrack>(params: {
-  sortedTracks: T[];
-  visibleTracks: T[];
-  selectedIds: Set<string>;
-  getTrackFavoriteId?: (track: T) => string;
-  favoriteTrackIds: Set<string>;
-}) {
-  const selectedTracks = useMemo(
-    () => params.sortedTracks.filter((track) => params.selectedIds.has(track.id)),
-    [params.sortedTracks, params.selectedIds],
-  );
-  const selectedPlayable = useMemo(() => selectedTracks.filter(canPlayTrack), [selectedTracks]);
-  const selectedFavoriteIds = useMemo(() => {
-    const getId = params.getTrackFavoriteId;
-    if (!getId) return [];
-    return Array.from(new Set(selectedTracks.map((track) => getId(track)).filter(Boolean)));
-  }, [params.getTrackFavoriteId, selectedTracks]);
-  const allSelectedFavorited =
-    selectedFavoriteIds.length > 0 &&
-    selectedFavoriteIds.every((id) => params.favoriteTrackIds.has(id));
-  const allVisibleSelected =
-    params.visibleTracks.length > 0 &&
-    params.visibleTracks.every((track) => params.selectedIds.has(track.id));
-  return {
-    selectedTracks,
-    selectedPlayable,
-    selectedFavoriteIds,
-    allSelectedFavorited,
-    allVisibleSelected,
-  };
-}
-
-function resolveBulkMenuProps<T extends PlaylistPanelTrack>(
-  props: typeof PANEL_DEFAULTS & PlaylistTracksPanelProps<T>,
-  firstSelectedTrack: T | undefined,
-  selectedCount: number,
-) {
-  return {
-    track: firstSelectedTrack,
-    playlists: props.playlists,
-    loading: props.playlistsLoading,
-    saving: props.bulkActionLoading,
-    disabled: !selectedCount || props.bulkActionLoading,
-    error: props.playlistMenuError,
-    defaultNewPlaylistName: props.getDefaultPlaylistName?.(firstSelectedTrack) || "Playlist",
-    excludedPlaylistIds: props.excludedPlaylistIds,
   };
 }
 
@@ -1512,50 +1040,38 @@ function resolveReorderHandler(
   return (keys: (string | number)[]) => onReorderProp(keys.map(String));
 }
 
+function usePlaylistTrackView(counts?: ReturnType<typeof playlistPlaybackCounts>) {
+  const [owned, setOwned] = useState(false);
+  if (!counts) return { libraryOnly: false, heading: null };
+  const mixed = counts.full > 0 && counts.previews + counts.unavailable > 0;
+  const libraryOnly = mixed && owned;
+  const heading = (
+    <CollectionSectionHeading
+      catalog={mixed ? "All tracks" : "Tracks"}
+      library={mixed ? "In Library" : undefined}
+      owned={libraryOnly}
+      onChange={setOwned}
+    />
+  );
+  return { libraryOnly, heading };
+}
+
 export function PlaylistTracksPanel<T extends PlaylistPanelTrack>(
   rawProps: PlaylistTracksPanelProps<T>,
 ) {
   const props = { ...PANEL_DEFAULTS, ...rawProps };
-  const { tracks, playbackSource, showPlaybackControls, bulkActionLoading } = props;
+  const { tracks, playbackSource } = props;
   const [searchParams] = useSearchParams();
+  const { libraryOnly, heading } = usePlaylistTrackView(props.playlistCounts);
   const [sortKey, setSortKey] = useState("index");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
-  const [editMode, setEditMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const trackSetKey = useMemo(
-    () =>
-      tracks
-        .map((track) => track.id)
-        .sort()
-        .join("\n"),
-    [tracks],
-  );
-
-  const [prevTrackSetKey, setPrevTrackSetKey] = useState(trackSetKey);
-  if (prevTrackSetKey !== trackSetKey) {
-    setPrevTrackSetKey(trackSetKey);
-    setEditMode(false);
-    setSelectedIds(new Set());
-  }
-
-  const {
-    playTrack,
-    queueNext,
-    addToQueue,
-    togglePlayPause,
-    matchesSource,
-    isPlaying,
-    isLoading,
-    isStarting,
-    currentTrack,
-  } = useAudioQueue();
-  const { showSuccess } = useToast();
-  const isRunning = isPlaying || isStarting;
   const getQueueItems = useQueueTrackActions();
+  const pluginItems = usePluginActions();
 
   const view = usePlaylistTrackFiltering({
+    libraryOnly,
     tracks,
     sortKey,
     sortDirection,
@@ -1563,24 +1079,20 @@ export function PlaylistTracksPanel<T extends PlaylistPanelTrack>(
     showReasons: props.showReasons,
     showTrackStatus: props.showTrackStatus,
   });
-  const selection = usePlaylistSelectionState({
-    sortedTracks: view.sortedTracks,
-    visibleTracks: view.visibleTracks,
-    selectedIds,
-    getTrackFavoriteId: props.getTrackFavoriteId,
-    favoriteTrackIds: props.favoriteTrackIds,
-  });
   const isSearchVisible = searchOpen || Boolean(query);
   const recordHistory = playbackSource?.recordHistory !== false;
-  const canSelectTracks = [
-    editMode,
-    props.allowBulkEdit,
-    showPlaybackControls && view.hasPlayableTracks,
-  ].some(Boolean);
-  const inPlaylistOrder = sortKey === "index" && sortDirection === "asc";
-  const canReorder = [editMode, inPlaylistOrder, !view.normalizedQuery].every(Boolean);
+  const inPlaylistOrder = [
+    !libraryOnly,
+    !view.normalizedQuery,
+    sortKey === "index",
+    sortDirection === "asc",
+  ].every(Boolean);
   const moveTrack = inPlaylistOrder ? props.onMoveTrack : undefined;
-  const currentTrackId = matchesSource(playbackSource) ? (currentTrack?.id ?? null) : null;
+  const toQueueTrack = (track: T) => normalizePlaylistQueueTrack(track, { recordHistory });
+  const { current: activeTrack, row } = useTrackPlayback(playbackSource, () =>
+    playlistQueue(view.visibleTracks).map(toQueueTrack),
+  );
+  const sourceTrack = useMemo(() => findPlaybackTrack(tracks, activeTrack), [tracks, activeTrack]);
 
   const handleSort = (nextSortKey: string) => {
     if (sortKey === nextSortKey) {
@@ -1591,144 +1103,84 @@ export function PlaylistTracksPanel<T extends PlaylistPanelTrack>(
     setSortDirection("asc");
   };
 
-  const handleExitEditMode = () => {
-    setEditMode(false);
-    setSelectedIds(new Set());
-  };
-
-  const toQueueTrack = (track: T) =>
-    normalizePlaylistQueueTrack(track, queueTrackOverrides(track, recordHistory));
-
-  const handlePlayTrack = (track: T) => {
-    if (!track.streamUrl) return;
-    if (currentTrackId === track.id) {
-      togglePlayPause();
-      return;
-    }
-    playTrack(toQueueTrack(track), {
-      source: playbackSource,
-      queue: view.playableTracks.map(toQueueTrack),
-    });
-  };
-
-  const handleBulkQueue = (position: "next" | "end") => {
-    if (selection.selectedPlayable.length === 0) return;
-    const insert = position === "next" ? queueNext : addToQueue;
-    const queued = selection.selectedPlayable.map(toQueueTrack);
-    if (insert(queued, { source: playbackSource }) === "queued") {
-      showSuccess(
-        position === "next"
-          ? `${trackCountLabel(queued.length)} playing next`
-          : `Added ${trackCountLabel(queued.length)} to queue`,
-      );
-    }
-    handleExitEditMode();
-  };
-
-  const handleToggleTrackSelected = (trackId: string) => {
-    if (bulkActionLoading) return;
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(trackId)) next.delete(trackId);
-      else next.add(trackId);
-      return next;
-    });
-  };
-
-  const handleToggleAllSelected = () => {
-    if (bulkActionLoading) return;
-    setSelectedIds((current) => {
-      const next = new Set(current);
-      for (const track of view.visibleTracks) {
-        if (selection.allVisibleSelected) next.delete(track.id);
-        else next.add(track.id);
-      }
-      return next;
-    });
-  };
-
-  const bulkMenuProps = resolveBulkMenuProps(props, selection.selectedTracks[0], selectedIds.size);
-
+  const getDownload = useTrackDownload();
   const rows = view.visibleTracks.map((track) =>
     buildPlaylistTrackRow({
+      getDownload,
       track,
       props,
       trackNumbers: view.trackNumbers,
       reasonsVary: view.reasonsVary,
       activeReplacementTrackIds: view.activeReplacementTrackIds,
-      currentTrackId,
-      isRunning,
-      isLoading,
-      selectedIds,
+      playback: row,
+      sourceTrack,
       moveTrack,
       toQueueTrack,
       getQueueItems,
-      onPlayTrack: handlePlayTrack,
-      onToggleTrackSelected: handleToggleTrackSelected,
     }),
   );
 
-  const reorderHandler = resolveReorderHandler(props.onReorder, canReorder);
+  const selectionMenu: SelectionMenu = (keys, retain) => {
+    const ids = new Set(keys.map(String));
+    return buildPlaylistSelectionMenu({
+      retain,
+      tracks: view.visibleTracks.filter((track) => ids.has(track.id)),
+      props,
+      getQueueItems,
+      pluginItems,
+      toQueueTrack,
+    });
+  };
 
+  const toolbar = (
+    <PlaylistTracksToolbar
+      heading={heading}
+      label={props.label}
+      tracksCount={view.sortedTracks.length}
+      visibleCount={view.visibleTracks.length}
+      exceptions={view.exceptions}
+      normalizedQuery={view.normalizedQuery}
+      query={query}
+      isSearchVisible={isSearchVisible}
+      onQueryChange={setQuery}
+      onToggleSearch={() => {
+        setSearchOpen(!isSearchVisible);
+        if (isSearchVisible) setQuery("");
+      }}
+    />
+  );
+  const state = playlistTracksState({
+    loading: props.loading,
+    error: props.error,
+    tracksCount: tracks.length,
+    visibleCount: rows.length,
+    emptyMessage: props.emptyMessage,
+    query,
+  });
   return (
     <div className="collection-tracks">
-      <PlaylistTracksToolbar
-        label={props.label}
-        tracksCount={tracks.length}
-        visibleCount={view.visibleTracks.length}
-        exceptions={view.exceptions}
-        normalizedQuery={view.normalizedQuery}
-        query={query}
-        isSearchVisible={isSearchVisible}
-        canSelectTracks={canSelectTracks}
-        editMode={editMode}
-        selectedCount={selectedIds.size}
-        selectedTracks={selection.selectedTracks}
-        selectedPlayableCount={selection.selectedPlayable.length}
-        selectedFavoriteCount={selection.selectedFavoriteIds.length}
-        allSelectedFavorited={selection.allSelectedFavorited}
-        showPlaybackControls={showPlaybackControls}
-        bulkActionLoading={bulkActionLoading}
-        bulkMenuProps={bulkMenuProps}
-        bulkAddLabel={props.bulkAddLabel}
-        getTrackFavoriteId={props.getTrackFavoriteId}
-        onQueryChange={setQuery}
-        onToggleSearch={() => {
-          setSearchOpen(!isSearchVisible);
-          if (isSearchVisible) setQuery("");
-        }}
-        onEnterEditMode={() => setEditMode(true)}
-        onExitEditMode={handleExitEditMode}
-        onSetSelectedIds={setSelectedIds}
-        onBulkQueue={handleBulkQueue}
-        onBulkFavorite={props.onBulkFavorite}
-        onBulkDelete={props.onBulkDelete}
-        onBulkAddToPlaylist={props.onBulkAddToPlaylist}
-        onBulkAddToLibrary={props.onBulkAddToLibrary}
-        onBulkMoveToPlaylist={props.onBulkMoveToPlaylist}
-      />
-      <PlaylistTracksBody
-        loading={props.loading}
-        error={props.error}
-        tracksCount={tracks.length}
-        visibleCount={view.visibleTracks.length}
-        emptyMessage={props.emptyMessage}
-        query={query}
-        label={props.label}
-        highlightKey={searchParams.get("track")}
-        rows={rows}
-        showYear={view.showYear}
-        showReason={view.reasonsVary}
-        showAddedBy={view.showAddedBy}
-        sortKey={sortKey}
-        sortDirection={sortDirection}
-        onSort={handleSort}
-        onReorder={reorderHandler}
-        editMode={editMode}
-        allVisibleSelected={selection.allVisibleSelected}
-        bulkActionLoading={bulkActionLoading}
-        onToggleAll={handleToggleAllSelected}
-      />
+      {state ? (
+        <>
+          {toolbar}
+          {state}
+        </>
+      ) : (
+        <TrackList
+          toolbar={props.compactLimit ? undefined : toolbar}
+          variant={props.compactLimit ? "compact" : "collection"}
+          label={props.label}
+          highlightKey={searchParams.get("track")}
+          rows={props.compactLimit ? rows.slice(0, props.compactLimit) : rows}
+          showYear={view.showYear}
+          showReason={view.reasonsVary}
+          showAddedBy={view.showAddedBy}
+          showAddedAt={view.showAddedAt}
+          wideTime={rows.some((row) => typeof row.time !== "string")}
+          sort={{ key: sortKey, direction: sortDirection, onSort: handleSort }}
+          onReorder={resolveReorderHandler(props.onReorder, inPlaylistOrder)}
+          selectionMenu={selectionMenu}
+        />
+      )}
     </div>
   );
 }

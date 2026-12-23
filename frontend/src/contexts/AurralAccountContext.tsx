@@ -299,7 +299,7 @@ export function AurralAccountProvider({ children }: { children: ReactNode }) {
     if (refreshed) {
       queryClient.setQueryData(queryKeys.hubLink(user?.id), refreshed);
       if ("error" in refreshed && refreshed.error === "duplicate_account") {
-        showError("That aurral.org account is already linked to another user on this server.");
+        showError("That Aurral account is already linked to another user on this server.");
         return false;
       }
     } else {
@@ -319,13 +319,17 @@ export function AurralAccountProvider({ children }: { children: ReactNode }) {
       if (started.done) return started.linked;
       const { pending } = started;
 
-      const { approveConnectLink, hasConnectOnboardingOptOut, normalizeHubOrigin } =
-        await import("../hosted/connectAuth.ts");
+      const {
+        approveConnectLink,
+        approveConnectLinkErrorMessage,
+        hasConnectOnboardingOptOut,
+        normalizeHubOrigin,
+      } = await import("../hosted/connectAuth.ts");
       const origin = normalizeHubOrigin(options.hubOrigin ?? pending.origin);
       const signed = await signIn({
         hubOrigin: origin,
         title: "Sign in to Aurral",
-        subtitle: "Link your free Aurral account to this server — separate from your local login.",
+        subtitle: "Link your account to add friends and share playlists across servers.",
         confirmLabel: (handle) => `Link as @${handle}`,
         forceFresh: options.forceFresh,
       });
@@ -339,12 +343,8 @@ export function AurralAccountProvider({ children }: { children: ReactNode }) {
       const approved = await approveConnectLink(signed.token, pending.code, origin);
       if (!approved.ok) {
         await cancelPendingHubLink();
-        if (approved.reason === "unauthorized") {
-          setSession(null);
-          showError("Your Aurral sign-in expired. Try linking again.");
-        } else {
-          showError("Couldn't finish linking your Aurral account. Try again.");
-        }
+        if (approved.reason === "unauthorized") setSession(null);
+        showError(approveConnectLinkErrorMessage(approved.reason));
         return false;
       }
 

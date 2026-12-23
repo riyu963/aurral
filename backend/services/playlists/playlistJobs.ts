@@ -7,7 +7,7 @@ import {
   type PlaylistTrack,
   type PlaylistTrackInput,
 } from "./playlistTracks.ts";
-import type { LibraryMediaFilesRow } from "../../db/rows.ts";
+import type { LibraryMediaFilesRow, PlaylistTracksRow } from "../../db/rows.ts";
 
 type HydratedMediaRow = Pick<
   LibraryMediaFilesRow,
@@ -34,6 +34,25 @@ type HydratedMediaRow = Pick<
   track_number: number | null;
   disc_number: number | null;
 };
+
+const availableTrackIdsStmt = db.prepare<[string], { track_id: number }>(`
+  SELECT DISTINCT track_id
+  FROM library_media_files
+  WHERE track_id IN (SELECT value FROM json_each(?))
+    AND available = 1
+    AND source NOT IN ('flow', 'friend')
+`);
+
+const mediaDurationByTrackIdsStmt = db.prepare<
+  [string],
+  Pick<LibraryMediaFilesRow, "track_id" | "album_id" | "duration_ms">
+>(`
+  SELECT media.track_id, media.album_id, media.duration_ms
+  FROM json_each(?) AS wanted
+  JOIN library_media_files AS media
+    ON media.track_id = wanted.value AND media.available = 1 AND media.source NOT IN ('flow', 'friend')
+  ORDER BY (media.source = 'aurral') DESC, media.path
+`);
 
 const hydratedMediaByTrackIdsStmt = db.prepare<[string], HydratedMediaRow>(`
   SELECT media.track_id, media.album_id, media.source, media.path, media.format,
@@ -179,7 +198,10 @@ function hydrateLibraryTracks(tracks: readonly PlaylistTrackInput[]) {
   return byTrackId;
 }
 
-function pickMedia(byTrackId: Map<number, HydratedMediaRow[]>, track: PlaylistTrackInput) {
+function pickMedia<Row extends MediaDurationRow>(
+  byTrackId: Map<number, Row[]>,
+  track: PlaylistTrackInput,
+) {
   if (typeof track.libraryTrackId !== "number") return null;
   const rows = byTrackId.get(track.libraryTrackId);
   const first = rows?.[0];
@@ -226,23 +248,151 @@ export function staticPlaylistJobs(playlist: { tracks?: PlaylistTrackInput[] } |
   return resolveStaticEntries(playlist?.tracks ?? [], true).map(({ job }) => job);
 }
 
-const directStreamByMembershipStmt = db.prepare<[string], { playlist_id: string; path: string }>(`
-  SELECT pt.playlist_id, media.path
+function collectStaticTrackIds(playlists: readonly { tracks?: PlaylistTrackInput[] }[]) {
+  const jobIds = new Set<string>();
+  const trackIds = new Set<number>();
+  for (const playlist of playlists) {
+    for (const track of playlist.tracks ?? []) {
+      const canonicalJobId = String(track.canonicalJobId || "");
+      if (canonicalJobId) jobIds.add(canonicalJobId);
+      else if (typeof track.libraryTrackId === "number" && track.libraryTrackId > 0) {
+        trackIds.add(track.libraryTrackId);
+      }
+    }
+  }
+  return { jobIds: [...jobIds], trackIds: [...trackIds] };
+}
+
+const isNamedLibraryTrack = (
+  track: PlaylistTrackInput,
+): track is PlaylistTrackInput & { artistName: string; trackName: string } =>
+  typeof track.artistName === "string" && typeof track.trackName === "string";
+
+function countStatusesForPlaylist(
+  tracks: readonly PlaylistTrackInput[],
+  statuses: Map<string, string>,
+  availableTracks: Set<number>,
+) {
+  const counts: Record<string, number> = {};
+  const seenJobIds = new Set<string>();
+  for (const track of tracks) {
+    const canonicalJobId = String(track.canonicalJobId || "");
+    if (canonicalJobId) {
+      if (seenJobIds.has(canonicalJobId)) continue;
+      seenJobIds.add(canonicalJobId);
+      const status = statuses.get(canonicalJobId);
+      if (status) counts[status] = (counts[status] ?? 0) + 1;
+    } else if (
+      typeof track.libraryTrackId === "number" &&
+      availableTracks.has(track.libraryTrackId) &&
+      isNamedLibraryTrack(track)
+    ) {
+      counts.done = (counts.done ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+export function staticPlaylistStatusCounts(
+  playlists: readonly { id: string; tracks?: PlaylistTrackInput[] }[],
+) {
+  const countsById = new Map<string, Record<string, number>>();
+  if (!playlists.length) return countsById;
+  const { jobIds, trackIds } = collectStaticTrackIds(playlists);
+  const statuses = downloadTracker.getJobStatusesByIds(jobIds);
+  const availableTracks = trackIds.length
+    ? new Set(availableTrackIdsStmt.all(JSON.stringify(trackIds)).map((row) => row.track_id))
+    : new Set<number>();
+  for (const playlist of playlists) {
+    countsById.set(
+      playlist.id,
+      countStatusesForPlaylist(playlist.tracks ?? [], statuses, availableTracks),
+    );
+  }
+  return countsById;
+}
+
+type MediaDurationRow = Pick<LibraryMediaFilesRow, "track_id" | "album_id" | "duration_ms">;
+
+function summarizeTracksForPlaylist(
+  tracks: readonly PlaylistTrackInput[],
+  durations: Map<string, number | null>,
+  mediaByTrackId: Map<number, MediaDurationRow[]>,
+) {
+  const entries: { id: string; durationMs: number | null }[] = [];
+  for (const track of tracks) {
+    const canonicalJobId = String(track.canonicalJobId || "");
+    if (canonicalJobId) {
+      if (durations.has(canonicalJobId)) {
+        entries.push({ id: canonicalJobId, durationMs: durations.get(canonicalJobId) ?? null });
+      }
+      continue;
+    }
+    const media = pickMedia(mediaByTrackId, track);
+    if (media && isNamedLibraryTrack(track)) {
+      entries.push({
+        id: stringOrNull(track.membershipId) || `lib:${media.track_id}`,
+        durationMs:
+          media.duration_ms ?? (typeof track.durationMs === "number" ? track.durationMs : null),
+      });
+    }
+  }
+  return entries;
+}
+
+export function staticPlaylistTrackSummaries(
+  playlists: readonly { id: string; tracks?: PlaylistTrackInput[] }[],
+) {
+  const summariesById = new Map<string, { id: string; durationMs: number | null }[]>();
+  if (!playlists.length) return summariesById;
+  const { jobIds, trackIds } = collectStaticTrackIds(playlists);
+  const durations = downloadTracker.getJobDurationsByIds(jobIds);
+  const mediaByTrackId = new Map<number, MediaDurationRow[]>();
+  if (trackIds.length) {
+    for (const row of mediaDurationByTrackIdsStmt.all(JSON.stringify(trackIds))) {
+      const list = mediaByTrackId.get(row.track_id);
+      if (list) list.push(row);
+      else mediaByTrackId.set(row.track_id, [row]);
+    }
+  }
+  for (const playlist of playlists) {
+    summariesById.set(
+      playlist.id,
+      summarizeTracksForPlaylist(playlist.tracks ?? [], durations, mediaByTrackId),
+    );
+  }
+  return summariesById;
+}
+
+const directStreams = db.prepare<
+  [string],
+  Pick<PlaylistTracksRow, "membership_id" | "playlist_id"> &
+    Pick<LibraryMediaFilesRow, "path" | "track_id" | "album_id">
+>(`
+  SELECT pt.membership_id, pt.playlist_id, media.path, media.track_id, media.album_id
   FROM playlist_tracks AS pt
   JOIN library_media_files AS media
     ON media.track_id = pt.library_track_id AND media.available = 1 AND media.source NOT IN ('flow', 'friend')
-  WHERE pt.membership_id = ?
+  WHERE pt.membership_id IN (SELECT value FROM json_each(?))
     AND pt.canonical_job_id IS NULL
     AND pt.library_track_id IS NOT NULL
   ORDER BY
     (pt.library_album_id IS NOT NULL AND media.album_id = pt.library_album_id) DESC,
     (media.source = 'aurral') DESC,
     media.path
-  LIMIT 1
 `);
 
+export function directLibraryPlaylistTracks(membershipIds: string[]) {
+  const byMembership = new Map<string, ReturnType<typeof directStreams.all>[number]>();
+  if (!membershipIds.length) return byMembership;
+  for (const row of directStreams.all(JSON.stringify(membershipIds))) {
+    if (!byMembership.has(row.membership_id)) byMembership.set(row.membership_id, row);
+  }
+  return byMembership;
+}
+
 export function resolveDirectLibraryPlaylistTrack(membershipId: string) {
-  const row = directStreamByMembershipStmt.get(membershipId);
+  const row = directLibraryPlaylistTracks([membershipId]).get(membershipId);
   return row ? { playlistId: row.playlist_id, finalPath: row.path } : null;
 }
 

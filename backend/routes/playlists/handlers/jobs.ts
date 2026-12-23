@@ -8,6 +8,7 @@ import {
   downloadTracker,
   isMissingJobStatus,
   jobStatusSchema,
+  linksLibraryFileIntoFlow,
 } from "../../../services/downloadJobs/downloadTracker.ts";
 import { RETRY_ALL_STATUSES, activityCauseKey } from "../../../../lib/activity.ts";
 import { isVariousArtistsCredit } from "../../../../lib/artistCredit.ts";
@@ -16,7 +17,7 @@ import {
   pickPinnedLibraryPath,
   pinnedLibraryPaths,
 } from "../../../services/playlists/libraryTrackPin.ts";
-import { orderJobsByPlaylistTracks } from "../../../services/playlists/playlistTracks.ts";
+import { pairJobsWithPlaylistTracks } from "../../../services/playlists/playlistTracks.ts";
 import { trackAdders } from "../../../services/playlists/playlistMembers.ts";
 import {
   getPlaylistStatusSnapshot,
@@ -25,7 +26,7 @@ import {
 import { indexUnmonitoredJobs } from "../../../services/unmonitoredJobs.ts";
 import { noCache } from "../../../middleware/cacheHeaders.ts";
 import { requireAdmin, requireAuth } from "../../../middleware/guards.ts";
-import { hasPermission } from "../../../services/auth.ts";
+import { canAccessCollections, hasPermission } from "../../../../lib/permissions.ts";
 import {
   ACTIVE_JOB_STATUSES,
   RETRYABLE_JOB_STATUSES,
@@ -37,10 +38,14 @@ import {
 import {
   LIBRARY_JOB_TYPE,
   canAccessJobType,
-  canAccessPlaylistType,
   canControlJob,
 } from "../../../services/downloadJobs/jobAccess.ts";
-import { canAccessJobThroughPlaylist, filterJobsForUser, requirePlaylistAccess } from "./utils.ts";
+import {
+  canChangeJobThroughPlaylist,
+  filterJobsForUser,
+  requireCollectionAccess,
+  requireDownload,
+} from "./utils.ts";
 import {
   approveBlockedJob,
   denyBlockedJob,
@@ -51,6 +56,7 @@ import { libraryAlbumCoverUrlsByPath } from "../../../services/libraryArtwork.ts
 import { queueQualityUpgrade } from "../../../services/qualityProfileService.ts";
 import {
   decorateJobQuality,
+  getJobQuality,
   getQualityProfile,
   isAurralOwnedPath,
 } from "../../../services/qualityProfile.ts";
@@ -95,11 +101,14 @@ import type { Context } from "hono";
 import type { AppEnv, RequestUser } from "../../../middleware/requestUser.ts";
 import type { DownloadJob } from "../../../services/downloadJobs/downloadTracker.ts";
 
-const getAccessiblePlaylistIds = (user: RequestUser | undefined) => [
+const getAccessiblePlaylistIds = (user: RequestUser) => [
+  ...(user.role === "admin" ? [LIBRARY_JOB_TYPE] : []),
   ...new Set(
     [
       ...flowPlaylistConfig.getFlowsForUser(user),
-      ...flowPlaylistConfig.getStaticPlaylistsForUser(user),
+      ...flowPlaylistConfig
+        .getStaticPlaylistsForUser(user)
+        .filter((p) => flowPlaylistConfig.canUserManageStaticPlaylist(user, p)),
     ].map((playlist) => playlist.id),
   ),
 ];
@@ -111,6 +120,7 @@ const getActorId = (user: RequestUser | undefined) =>
   String(user?.id || user?.username || "").trim();
 
 function getManualSearchMode(value: unknown) {
+  if (value === "review") return "review";
   return String(value || "").trim() === "replacement" ? "replacement" : "missing";
 }
 
@@ -121,30 +131,38 @@ function isReplacementCandidate(job: DownloadJob) {
     job.status === "done" &&
     !job.upgradeForJobId &&
     isAurralOwnedPath(job.finalPath) &&
+    !linksLibraryFileIntoFlow(job) &&
     !downloadTracker.findActiveUpgradeJob(job)
   );
 }
 
-function canReplaceJob(user: RequestUser | undefined, job: DownloadJob, playlistId: unknown) {
+function canReplaceJob(user: RequestUser, job: DownloadJob, playlistId: unknown) {
   if (!isReplacementCandidate(job)) return false;
   const replacesLibraryFile =
     job.finalPath !== null &&
     hasPermission(user, "addAlbum") &&
     getLibraryMediaFile({ source: "aurral", path: job.finalPath })?.available === 1;
-  return replacesLibraryFile || canAccessJobThroughPlaylist(user, job, playlistId);
+  return replacesLibraryFile || canChangeJobThroughPlaylist(user, job, playlistId);
+}
+
+function canPickReviewDownload(user: RequestUser, job: DownloadJob) {
+  if (job.status !== "blocked") return false;
+  if (job.upgradeForJobId && downloadTracker.getJob(job.upgradeForJobId)?.status !== "done") {
+    return false;
+  }
+  return user.role === "admin" || canControlJob(user, job);
 }
 
 function getAccessibleManualSearchJob(
-  user: RequestUser | undefined,
+  user: RequestUser,
   jobId: string,
-  options: { mode?: ManualSearchMode; playlistId?: unknown } = {},
+  { mode, playlistId }: { mode: ManualSearchMode; playlistId: unknown },
 ) {
-  const mode = options.mode ?? "missing";
-  const playlistId = options.playlistId ?? null;
   const job = downloadTracker.getJob(jobId);
   if (!job) return null;
+  if (mode === "review") return canPickReviewDownload(user, job) ? job : null;
   if (mode === "replacement") return canReplaceJob(user, job, playlistId) ? job : null;
-  if (!canAccessJobThroughPlaylist(user, job, playlistId)) return null;
+  if (!canChangeJobThroughPlaylist(user, job, playlistId)) return null;
   if (!isMissingJobStatus(job.status) || job.upgradeForJobId) return null;
   return job.requestGroupId && job.status === "cancelled" ? null : job;
 }
@@ -172,29 +190,50 @@ function toPlaylistPublicJob(
   profile: ReturnType<typeof getQualityProfile>,
   readOnlyRoots: string[],
   downloadRoot?: string,
+  playlistOverride?: string,
 ) {
-  const {
-    releaseGuid: _releaseGuid,
-    indexerId: _indexerId,
-    indexerName: _indexerName,
-    slskdSearchId: _slskdSearchId,
-    slskdBatchId: _slskdBatchId,
-    remoteUsername: _remoteUsername,
-    remoteFilename: _remoteFilename,
-    downloadClient: _downloadClient,
-    downloadClientId: _downloadClientId,
-    albumGrabAttempted: _albumGrabAttempted,
-    albumGrabFailures: _albumGrabFailures,
-    quickSearchedSources: _quickSearchedSources,
-    artistAliases: _artistAliases,
-    qualityCheckedAt: _qualityCheckedAt,
-    qualityUpgradeCheckedAt: _qualityUpgradeCheckedAt,
-    retryCycle: _retryCycle,
-    playlistGeneration: _playlistGeneration,
-    startedByPlaylist: _startedByPlaylist,
-    ...playlistJob
-  } = toPublicJob(job, profile, readOnlyRoots, downloadRoot);
-  return playlistJob;
+  const streamFormat = job.finalPath ? path.extname(job.finalPath).slice(1).toLowerCase() : "";
+  const quality = job.upgradeForJobId
+    ? null
+    : getJobQuality(job, profile, readOnlyRoots, downloadRoot);
+  return {
+    id: job.id,
+    artistName: job.artistName,
+    trackName: job.trackName,
+    albumName: job.albumName,
+    reason: job.reason,
+    artistMbid: job.artistMbid,
+    albumMbid: job.albumMbid,
+    releaseMbid: job.releaseMbid,
+    trackMbid: job.trackMbid,
+    releaseYear: job.releaseYear,
+    durationMs: job.durationMs,
+    trackNumber: job.trackNumber,
+    discNumber: job.discNumber,
+    albumTrackCount: job.albumTrackCount,
+    albumTrackTitles: job.albumTrackTitles,
+    playlistId: playlistOverride ?? job.playlistId,
+    playlistType: playlistOverride ?? job.playlistType,
+    requestGroupId: job.requestGroupId,
+    requestKind: job.requestKind,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+    reusedLibraryFile: job.reusedLibraryFile,
+    error: job.error,
+    createdAt: job.createdAt,
+    downloadSource: job.downloadSource,
+    releaseTitle: job.releaseTitle,
+    qualityTier: job.qualityTier,
+    qualityFormat: job.qualityFormat,
+    qualityBitrateKbps: job.qualityBitrateKbps,
+    qualitySampleRate: job.qualitySampleRate,
+    qualityBitDepth: job.qualityBitDepth,
+    upgradeForJobId: job.upgradeForJobId,
+    manualReplacementSearch: job.manualReplacementSearch,
+    status: job.status,
+    ...quality,
+    streamFormat: streamFormat || null,
+  };
 }
 
 function trackArtworkFor(jobs: DownloadJob[]) {
@@ -250,7 +289,7 @@ const getControllableJob = <E extends AppEnv>(c: Context<E>, user: RequestUser, 
   const job = downloadTracker.getJob(jobId);
   if (!job) return { failure: c.json({ error: "Track not found" }, 404) };
   if (!canControlJob(user, job)) {
-    return job.playlistType !== LIBRARY_JOB_TYPE && hasPermission(user, "accessPlaylists")
+    return job.playlistType !== LIBRARY_JOB_TYPE && canAccessCollections(user)
       ? { failure: c.json({ error: "Track not found" }, 404) }
       : { failure: c.json({ error: "Forbidden" }, 403) };
   }
@@ -274,57 +313,75 @@ const containingQuery = v.object({
   releaseYear: v.optional(v.string()),
 });
 
-function listWantedJobs(user: RequestUser | undefined) {
+const wantedPageQuery = v.object({
+  view: v.picklist(["missing", "upgrades"]),
+  count: v.optional(v.literal("1")),
+  q: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(200))),
+  offset: v.optional(
+    v.pipe(v.string(), v.toNumber(), v.integer(), v.minValue(0), v.maxValue(2147483647)),
+  ),
+});
+
+function listWantedJobs(
+  user: RequestUser | undefined,
+  page?: v.InferOutput<typeof wantedPageQuery>,
+) {
   const profile = getQualityProfile();
   const downloadRoot = path.resolve(resolveDownloadRoot());
+  const readOnlyRoots = readOnlyFolderPaths();
+  const q = page?.q?.toLowerCase();
   const candidates = filterJobsForUser(
     user,
-    downloadTracker.getWantedCandidates(getPreferredQualityTiers(profile), { downloadRoot }),
+    downloadTracker.getWantedCandidates(getPreferredQualityTiers(profile), {
+      downloadRoot,
+      view: page?.view,
+    }),
   );
-  if (candidates.length === 0) return [];
   const activeUpgradePaths = new Set(
-    downloadTracker
-      .getActiveUpgradeTargets()
-      .flatMap((target) => (target.finalPath ? [target.finalPath] : [])),
+    page?.view === "missing" || !candidates.length
+      ? []
+      : downloadTracker
+          .getActiveUpgradeTargets()
+          .flatMap((target) => (target.finalPath ? [target.finalPath] : [])),
   );
-  const readOnlyRoots = readOnlyFolderPaths();
-  const potentialWanted: { job: DownloadJob; publicJob: ReturnType<typeof toPublicJob> }[] = [];
-  for (const job of candidates) {
-    if (
-      job.status === "done" &&
-      job.finalPath &&
-      activeUpgradePaths.has(path.resolve(job.finalPath))
-    ) {
-      continue;
-    }
-    const publicJob = toPublicJob(job, profile, readOnlyRoots, downloadRoot);
-    const isWanted = isMissingJobStatus(job.status)
-      ? !job.upgradeForJobId
-      : job.status === "done" &&
-        publicJob.qualityOwned === true &&
-        publicJob.qualityState !== "preferred";
-    if (!isWanted) continue;
-    potentialWanted.push({ job, publicJob });
-  }
-  if (potentialWanted.length === 0) return [];
-  const isUnmonitored = indexUnmonitoredJobs(potentialWanted.map(({ job }) => job));
-  const monitoredWanted = potentialWanted.filter(({ job }) => !isUnmonitored(job));
-  if (monitoredWanted.length === 0) return [];
-  monitoredWanted.sort(
-    (left, right) =>
-      Number(right.job.createdAt || 0) - Number(left.job.createdAt || 0) ||
-      String(left.job.trackName || "").localeCompare(String(right.job.trackName || "")),
+  const isUnmonitored = indexUnmonitoredJobs(candidates);
+  candidates.sort(
+    (a, b) =>
+      b.createdAt - a.createdAt ||
+      a.trackName.localeCompare(b.trackName) ||
+      a.id.localeCompare(b.id),
   );
-  const seenCutoffPaths = new Set<string>();
-  const wantedJobs = monitoredWanted.filter(({ job }) => {
-    if (job.status !== "done" || !job.finalPath) return true;
-    const resolvedPath = path.resolve(job.finalPath);
-    if (seenCutoffPaths.has(resolvedPath)) return false;
-    seenCutoffPaths.add(resolvedPath);
-    return true;
+  const seen = new Set<string>();
+  const ids = candidates
+    .filter((job) => {
+      if (isUnmonitored(job)) return false;
+      if (job.status !== "done") return true;
+      if (!job.finalPath || !isAurralOwnedPath(job.finalPath, readOnlyRoots, downloadRoot))
+        return false;
+      if (linksLibraryFileIntoFlow(job, { downloadRoot, readOnlyRoots })) return false;
+      const file = path.resolve(job.finalPath);
+      if (activeUpgradePaths.has(file) || seen.has(file)) return false;
+      seen.add(file);
+      return true;
+    })
+    .filter(
+      (job) =>
+        !q ||
+        [job.trackName, job.artistName, job.albumName].some((value) =>
+          value?.toLowerCase().includes(q),
+        ),
+    )
+    .map((job) => job.id);
+  const offset = page?.offset ?? 0;
+  if (page?.count) return { items: [], total: ids.length };
+  const selected = page ? ids.slice(offset, offset + 25) : ids;
+  const jobs = downloadTracker.getJobs(selected);
+  const wantedJobs = selected.flatMap((id) => {
+    const job = jobs.get(id);
+    return job ? [{ job, publicJob: toPublicJob(job, profile, readOnlyRoots, downloadRoot) }] : [];
   });
   const trackArtwork = trackArtworkFor(wantedJobs.map(({ job }) => job));
-  return wantedJobs.map(({ job, publicJob }) => {
+  const items = wantedJobs.map(({ job, publicJob }) => {
     const {
       albumTrackTitles: _albumTrackTitles,
       artistAliases: _artistAliases,
@@ -338,6 +395,7 @@ function listWantedJobs(user: RequestUser | undefined) {
       ...trackArtwork(job, job.playlistType || job.playlistId),
     };
   });
+  return { items, total: ids.length };
 }
 
 function parsePositiveLimit(raw: string | string[] | undefined): number | null {
@@ -417,6 +475,15 @@ async function enqueueManualSelection(
   jobId: string,
   selection: ReturnType<typeof getManualMissingSelection>,
 ) {
+  if (selection.mode === "review") {
+    const { blockedAt } = selection;
+    if (blockedAt == null) return false;
+    return isDownloadOwnerProcess()
+      ? downloadTracker.enqueueManualReviewSelection(jobId, selection, blockedAt)
+      : requestDownloadOwner("enqueueManualReviewSelection", [jobId, selection, blockedAt], {
+          timeoutMs: 30_000,
+        });
+  }
   const replacement = selection.mode === "replacement";
   if (isDownloadOwnerProcess()) {
     return replacement
@@ -432,47 +499,66 @@ async function enqueueManualSelection(
 
 export default new Hono<AppEnv>()
   .basePath("/playlists")
-  .get("/status", requirePlaylistAccess, noCache, (c) => {
+  .get("/status", requireCollectionAccess, noCache, (c) => {
     return c.json(getPlaylistStatusSnapshot({ user: c.var.user }), 200);
   })
-  .get("/wanted", requirePlaylistAccess, noCache, (c) => {
-    return c.json(listWantedJobs(c.var.user), 200);
+  .get("/wanted", requireCollectionAccess, noCache, (c) => {
+    return c.json(listWantedJobs(c.var.user).items, 200);
   })
-  .get("/containing", requirePlaylistAccess, noCache, validate("query", containingQuery), (c) =>
+  .get("/wanted/page", requireCollectionAccess, noCache, validate("query", wantedPageQuery), (c) =>
+    c.json(listWantedJobs(c.var.user, c.req.valid("query")), 200),
+  )
+  .get("/containing", requireCollectionAccess, noCache, validate("query", containingQuery), (c) =>
     c.json({ playlists: getPlaylistsContainingTrack(c.var.user, c.req.valid("query")) }, 200),
   )
   .get(
     "/jobs/:playlistId",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     noCache,
     validate("query", v.object({ limit: queryValue })),
     async (c) => {
       const playlistId = c.req.param("playlistId");
       const user = c.var.user;
-      if (!canAccessPlaylistType(user, playlistId)) {
+      const flow = flowPlaylistConfig.getFlow(playlistId);
+      const staticPlaylist = flow
+        ? null
+        : flowPlaylistConfig.getStaticPlaylistForUser(user, playlistId);
+      if (flow ? !flowPlaylistConfig.canUserAccessFlow(user, flow) : !staticPlaylist) {
         return c.json({ error: "Playlist not found" }, 404);
       }
       const limit = parsePositiveLimit(c.req.valid("query").limit);
-      const staticPlaylist = flowPlaylistConfig.getStaticPlaylist(playlistId);
-      const jobs = staticPlaylist
-        ? orderJobsByPlaylistTracks(staticPlaylistJobs(staticPlaylist), staticPlaylist.tracks)
-            .slice(0, limit ?? undefined)
-            .map((job) => ({ ...job, playlistId, playlistType: playlistId }))
+      const paired = staticPlaylist
+        ? pairJobsWithPlaylistTracks(
+            staticPlaylistJobs(staticPlaylist),
+            staticPlaylist.tracks,
+          ).slice(0, limit ?? undefined)
+        : null;
+      const jobs = paired
+        ? paired.map(({ job }) => job)
         : downloadTracker.getByPlaylistType(playlistId, limit);
       const profile = getQualityProfile();
       const readOnlyRoots = readOnlyFolderPaths();
       const downloadRoot = path.resolve(resolveDownloadRoot());
-      let accessibleJobs = filterJobsForUser(user, jobs);
-      const libraryTags = libraryTagsByPath(accessibleJobs.map((job) => job.finalPath));
-      accessibleJobs = refreshPinnedLibraryPaths(accessibleJobs, staticPlaylist, libraryTags);
+      const libraryTags = libraryTagsByPath(jobs.map((job) => job.finalPath));
+      const accessibleJobs = refreshPinnedLibraryPaths(jobs, staticPlaylist, libraryTags);
       const ownedByIndex = findOwnedUntaggedIndices(accessibleJobs, libraryTags);
       const favoriteIds = playlistTrackFavoriteIds(playlistId, accessibleJobs);
       const trackArtwork = trackArtworkFor(accessibleJobs);
       const addedBy = staticPlaylist?.memberUserIds ? trackAdders(staticPlaylist) : null;
+      const addedAt = paired?.map(
+        ({ trackIndex }) => staticPlaylist?.tracks[trackIndex]?.addedAt ?? null,
+      );
+      const playlistOverride = staticPlaylist ? playlistId : undefined;
       return c.json(
         accessibleJobs.map((job, index) => {
           const currentTags = job.finalPath ? libraryTags.get(job.finalPath) : undefined;
-          const publicJob = toPlaylistPublicJob(job, profile, readOnlyRoots, downloadRoot);
+          const publicJob = toPlaylistPublicJob(
+            job,
+            profile,
+            readOnlyRoots,
+            downloadRoot,
+            playlistOverride,
+          );
           return {
             ...publicJob,
             ...currentTags,
@@ -482,6 +568,7 @@ export default new Hono<AppEnv>()
             libraryOwned: Boolean(currentTags) || ownedByIndex.has(index),
             favoriteId: favoriteIds[index],
             ...(addedBy && { addedBy: addedBy.get(job.id) ?? null }),
+            ...(addedAt && { addedAt: addedAt[index] ?? null }),
             ...trackArtwork(job, playlistId),
           };
         }),
@@ -491,7 +578,7 @@ export default new Hono<AppEnv>()
   )
   .get(
     "/jobs",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     noCache,
     validate("query", v.object({ status: queryValue })),
     (c) => {
@@ -515,14 +602,14 @@ export default new Hono<AppEnv>()
       );
     },
   )
-  .get("/jobs/:jobId/files", requirePlaylistAccess, requireAdmin, noCache, (c) => {
+  .get("/jobs/:jobId/files", requireCollectionAccess, requireAdmin, noCache, (c) => {
     const job = downloadTracker.getJob(c.req.param("jobId"));
     if (!job) return c.json({ error: "Track not found" }, 404);
     return c.json({ paths: job.finalPath ? [job.finalPath] : [] }, 200);
   })
   .get(
     "/jobs/:jobId/manual-search/sources",
-    requirePlaylistAccess,
+    requireDownload,
     noCache,
     validate("query", manualSearchQuery),
     (c) => {
@@ -538,7 +625,7 @@ export default new Hono<AppEnv>()
   )
   .post(
     "/jobs/:jobId/manual-search",
-    requirePlaylistAccess,
+    requireDownload,
     validate(
       "json",
       v.object({
@@ -585,7 +672,7 @@ export default new Hono<AppEnv>()
   )
   .post(
     "/jobs/:jobId/manual-search/select",
-    requirePlaylistAccess,
+    requireDownload,
     validate("json", v.object({ sessionId: v.string(), resultId: v.string() })),
     async (c) => {
       const jobId = c.req.param("jobId");
@@ -624,13 +711,13 @@ export default new Hono<AppEnv>()
   )
   .get(
     "/jobs/:jobId/library-files",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     noCache,
     validate("query", v.object({ q: v.optional(v.string()), playlistId: v.optional(v.string()) })),
     (c) => {
       const { q = "", playlistId } = c.req.valid("query");
       const job = downloadTracker.getJob(c.req.param("jobId"));
-      if (!job || !canAccessJobThroughPlaylist(c.var.user, job, playlistId)) {
+      if (!job || !canChangeJobThroughPlaylist(c.var.user, job, playlistId)) {
         return c.json({ error: "Track not found" }, 404);
       }
       if (!canLinkLibraryFile(job)) {
@@ -641,7 +728,8 @@ export default new Hono<AppEnv>()
   )
   .post(
     "/jobs/:jobId/link-file",
-    requirePlaylistAccess,
+    requireCollectionAccess,
+    requireDownload,
     validate(
       "json",
       v.object({ fileId: v.pipe(v.number(), v.integer()), playlistId: v.optional(v.string()) }),
@@ -649,7 +737,7 @@ export default new Hono<AppEnv>()
     async (c) => {
       const { fileId, playlistId } = c.req.valid("json");
       const job = downloadTracker.getJob(c.req.param("jobId"));
-      if (!job || !canAccessJobThroughPlaylist(c.var.user, job, playlistId)) {
+      if (!job || !canChangeJobThroughPlaylist(c.var.user, job, playlistId)) {
         return c.json({ error: "Track not found" }, 404);
       }
       if (!canLinkLibraryFile(job)) {
@@ -678,7 +766,7 @@ export default new Hono<AppEnv>()
   )
   .get(
     "/jobs/:jobId/disk-files",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     requireAdmin,
     noCache,
     validate("query", v.object({ path: v.optional(v.string()) })),
@@ -695,7 +783,7 @@ export default new Hono<AppEnv>()
   )
   .get(
     "/jobs/:jobId/disk-files/search",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     requireAdmin,
     noCache,
     validate("query", v.object({ q: v.string(), path: v.optional(v.string()) })),
@@ -713,7 +801,7 @@ export default new Hono<AppEnv>()
   )
   .get(
     "/jobs/:jobId/disk-files/validate",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     requireAdmin,
     noCache,
     validate("query", v.object({ path: v.string() })),
@@ -726,13 +814,13 @@ export default new Hono<AppEnv>()
   )
   .post(
     "/jobs/:jobId/import-file",
-    requirePlaylistAccess,
+    requireCollectionAccess,
     requireAdmin,
     validate("json", v.object({ path: v.string(), playlistId: v.optional(v.string()) })),
     async (c) => {
       const { path: filePath, playlistId } = c.req.valid("json");
       const job = downloadTracker.getJob(c.req.param("jobId"));
-      if (!job || !canAccessJobThroughPlaylist(c.var.user, job, playlistId)) {
+      if (!job || !canChangeJobThroughPlaylist(c.var.user, job, playlistId)) {
         return c.json({ error: "Track not found" }, 404);
       }
       try {
@@ -756,12 +844,12 @@ export default new Hono<AppEnv>()
       }
     },
   )
-  .post("/research-missing", requirePlaylistAccess, async (c) => {
+  .post("/research-missing", requireCollectionAccess, requireDownload, async (c) => {
     try {
       const result = await playlistOperationQueue.enqueuePayload(
         {
           kind: "research-missing",
-          playlistIds: [LIBRARY_JOB_TYPE, ...getAccessiblePlaylistIds(c.var.user)],
+          playlistIds: getAccessiblePlaylistIds(c.var.user),
         },
         { dedupeKey: `research-missing:${getActorId(c.var.user)}` },
       );
@@ -773,49 +861,55 @@ export default new Hono<AppEnv>()
       );
     }
   })
-  .post("/quality-upgrades", requirePlaylistAccess, async (c) => {
+  .post("/quality-upgrades", requireCollectionAccess, requireDownload, async (c) => {
     const operationId = enqueueSystemTask(
       {
         kind: "quality-upgrade-check",
         force: true,
-        playlistIds: [LIBRARY_JOB_TYPE, ...getAccessiblePlaylistIds(c.var.user)],
+        playlistIds: getAccessiblePlaylistIds(c.var.user),
         limit: null,
       },
       { dedupeKey: `quality-upgrades:${getActorId(c.var.user)}` },
     );
     return c.json({ success: true, operationId }, 202);
   })
-  .post("/quality-upgrades/:playlistId/:jobId", requirePlaylistAccess, async (c) => {
-    const playlistId = c.req.param("playlistId");
-    const jobId = c.req.param("jobId");
-    if (!canAccessJobType(c.var.user, playlistId)) {
-      return c.json({ error: "Playlist not found" }, 404);
-    }
-    const job = downloadTracker.getJob(jobId);
-    if (!job || job.playlistType !== playlistId) {
-      return c.json({ error: "Track not found" }, 404);
-    }
-    const result = isDownloadOwnerProcess()
-      ? await queueQualityUpgrade(job)
-      : await requestDownloadOwner("queueQualityUpgradeForJob", [job.id], {
-          timeoutMs: 10 * 60 * 1000,
-        });
-    if (result === "already-queued") {
-      return c.json({ success: true, queued: 0, alreadyQueued: true, jobId }, 200);
-    }
-    if (result === "unmonitored") {
-      return c.json(
-        { error: "This track is not monitored. Monitor it first.", code: "unmonitored_track" },
-        409,
-      );
-    }
-    if (result !== "queued") {
-      return c.json({ error: "Track is not eligible for an upgrade" }, 409);
-    }
-    invalidateRequestsCache();
-    return c.json({ success: true, queued: 1, jobId }, 200);
-  })
-  .post("/jobs/:jobId/approve", requirePlaylistAccess, (c) => {
+  .post(
+    "/quality-upgrades/:playlistId/:jobId",
+    requireCollectionAccess,
+    requireDownload,
+    async (c) => {
+      const playlistId = c.req.param("playlistId");
+      const jobId = c.req.param("jobId");
+      if (!canAccessJobType(c.var.user, playlistId)) {
+        return c.json({ error: "Playlist not found" }, 404);
+      }
+      const job = downloadTracker.getJob(jobId);
+      if (!job || job.playlistType !== playlistId) {
+        return c.json({ error: "Track not found" }, 404);
+      }
+      if (!canControlJob(c.var.user, job)) return c.json({ error: "Forbidden" }, 403);
+      const result = isDownloadOwnerProcess()
+        ? await queueQualityUpgrade(job)
+        : await requestDownloadOwner("queueQualityUpgradeForJob", [job.id], {
+            timeoutMs: 10 * 60 * 1000,
+          });
+      if (result === "already-queued") {
+        return c.json({ success: true, queued: 0, alreadyQueued: true, jobId }, 200);
+      }
+      if (result === "unmonitored") {
+        return c.json(
+          { error: "Watch this track before requesting an upgrade.", code: "unmonitored_track" },
+          409,
+        );
+      }
+      if (result !== "queued") {
+        return c.json({ error: "Track is not eligible for an upgrade" }, 409);
+      }
+      invalidateRequestsCache();
+      return c.json({ success: true, queued: 1, jobId }, 200);
+    },
+  )
+  .post("/jobs/:jobId/approve", requireDownload, (c) => {
     const jobId = c.req.param("jobId");
     if (c.var.user.role !== "admin") {
       const access = getControllableJob(c, c.var.user, jobId);
@@ -823,7 +917,7 @@ export default new Hono<AppEnv>()
     }
     return reviewBlockedJob(c, "approveBlockedJob", jobId);
   })
-  .post("/jobs/:jobId/deny", requirePlaylistAccess, (c) => {
+  .post("/jobs/:jobId/deny", requireDownload, (c) => {
     const jobId = c.req.param("jobId");
     if (c.var.user.role !== "admin") {
       const access = getControllableJob(c, c.var.user, jobId);
@@ -864,6 +958,7 @@ export default new Hono<AppEnv>()
   .post(
     "/jobs/retry",
     requireAuth,
+    requireDownload,
     validate("query", v.object({ status: v.picklist(RETRY_ALL_STATUSES) })),
     async (c) => {
       const user = c.var.user;
@@ -892,9 +987,6 @@ export default new Hono<AppEnv>()
     const access = getControllableJob(c, c.var.user, c.req.param("jobId"));
     if (access.failure) return access.failure;
     const { job } = access;
-    if (!ACTIVE_JOB_STATUSES.has(job.status)) {
-      return c.json({ error: "Track download is already finished", status: job.status }, 409);
-    }
     try {
       const result = isDownloadOwnerProcess()
         ? await cancelTrackDownload(job.id)
@@ -912,7 +1004,7 @@ export default new Hono<AppEnv>()
       );
     }
   })
-  .post("/jobs/:jobId/retry", requireAuth, async (c) => {
+  .post("/jobs/:jobId/retry", requireAuth, requireDownload, async (c) => {
     const access = getControllableJob(c, c.var.user, c.req.param("jobId"));
     if (access.failure) return access.failure;
     const { job } = access;

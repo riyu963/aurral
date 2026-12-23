@@ -1,237 +1,204 @@
-import { useState } from "react";
-import { Download, Plus } from "../../../components/icons";
-import { groupMenuItems, LibraryItemMenu } from "../../../components/LibraryItemMenu";
-import {
-  TrackPlaylistPickerContent,
-  type PlaylistSelection,
-  type PlaylistTrackIdentity,
-} from "../../../components/TrackPlaylistMenu";
-import { useActiveDownloads } from "../../../hooks/useActiveDownloads";
-import { DownloadingIcon } from "../../../components/DotLoader";
-import { useQueueTrackActions } from "../../../hooks/useQueueTrackActions";
-import { resolveAuthenticatedApiAssetUrl } from "../../../utils/api/core.ts";
-import type { ResolvedPopularTrack } from "../popularTracks.ts";
-import type { useStaticPlaylists } from "../../../hooks/useStaticPlaylists";
+import { type ReactNode, useMemo, useState } from "react";
 import { DotLoader } from "../../../components/DotLoader";
-import { ArtistTrackRow, formatTrackDuration } from "./ArtistTrackRow";
+import { TrackList } from "../../../components/TrackList";
+import { useSongMenu, useSongSelectionMenu } from "../../../components/TrackActions";
+import { formatDuration } from "../../library/libraryShared";
+import { resolveAuthenticatedApiAssetUrl } from "../../../utils/api/core.ts";
+import { ownedSong, type ResolvedPopularTrack } from "../popularTracks.ts";
+import { ARTIST_TRACK_LIMIT } from "../../../utils/libraryViewQuery.ts";
+import RouteLink from "../../../components/RouteLink";
+import {
+  CollectionSectionHeading,
+  collectionSectionView,
+} from "../../../components/CollectionSectionHeading";
+import type { LocalArtist } from "../../library/useLibraryArtist";
+import type { useTrackPlayback } from "../../../hooks/useTrackPlayback";
+import type { OwnedTrack } from "../hooks/useArtistDetails";
 
-export const POPULAR_TRACK_LIMIT = 5;
+function popularSong({ track, owned, id }: ResolvedPopularTrack, artistName: string, mbid: string) {
+  const albumName = track.album || owned?.album;
+  const durationMs = owned?.durationMs ?? track.duration_ms;
+  return {
+    id,
+    artistName,
+    trackName: track.title,
+    albumName,
+    artistMbid: mbid,
+    albumMbid: track.albumMbid || owned?.albumMbid,
+    trackMbid: track.trackMbid || owned?.trackMbid,
+    durationMs,
+    libraryTrackId: owned?.libraryTrackId,
+    libraryAlbumId: owned?.libraryAlbumId,
+    reason: owned ? null : "Artist preview",
+  };
+}
 
-type PopularTrackMenuProps = {
-  mbid: string;
+type SongProps = {
+  mbid?: string;
+  local?: LocalArtist;
+  libraryId?: string | null;
+  files: OwnedTrack[];
+  owned: boolean;
+  onChange: (owned: boolean) => void;
   artistName: string;
-  playlists: ReturnType<typeof useStaticPlaylists>["staticPlaylists"];
-  playlistsLoading: boolean;
-  playlistSavingKey: string;
-  libraryTrackSavingKeys: ReadonlySet<string> | undefined;
-  playlistError: string;
-  getDefaultPlaylistName?: (entry: ResolvedPopularTrack) => string;
-  onLoadPlaylists: () => Promise<unknown>;
-  onAddTrackToLibrary?: (entry: ResolvedPopularTrack, trackKey: string) => unknown;
-  onAddTrackToPlaylist?: (entry: ResolvedPopularTrack, target: PlaylistSelection) => void;
-  resolveMembershipTrack?: (entry: ResolvedPopularTrack) => PlaylistTrackIdentity;
-  getQueueItems: ReturnType<typeof useQueueTrackActions>;
+  loadingPreview: boolean;
+  resolvedTracks: ResolvedPopularTrack[];
+  playback: ReturnType<typeof useTrackPlayback>["playback"];
 };
 
-function buildPopularTrackMenuItems({
-  entry,
-  mbid,
-  artistName,
-  playlists,
-  playlistsLoading,
-  playlistSavingKey,
-  libraryTrackSavingKeys,
-  playlistError,
-  getDefaultPlaylistName,
-  onAddTrackToLibrary,
-  onAddTrackToPlaylist,
-  resolveMembershipTrack,
-  getQueueItems,
-  downloading,
-}: PopularTrackMenuProps & { entry: ResolvedPopularTrack; downloading: boolean }) {
-  const { id: trackId, track, owned, queueTrack } = entry;
-  const membershipTrack = resolveMembershipTrack ? resolveMembershipTrack(entry) : track;
-  const librarySaving = Boolean(libraryTrackSavingKeys?.has(trackId));
-  const queueItems = queueTrack
-    ? getQueueItems(queueTrack, { source: { type: "artist-all", id: mbid, label: artistName } })
-    : [];
-  const addPlaylistItem = onAddTrackToPlaylist
-    ? {
-        id: "add-to-playlist",
-        label: "Add to playlist",
-        icon: Plus,
-        submenuContent: ({ closeMenu }: { closeMenu: () => void }) => (
-          <TrackPlaylistPickerContent
-            track={membershipTrack}
-            playlists={playlists}
-            loading={playlistsLoading}
-            saving={playlistSavingKey === trackId}
-            error={playlistError}
-            defaultNewPlaylistName={getDefaultPlaylistName?.(entry)}
-            onSelect={async (target: PlaylistSelection) => {
-              await onAddTrackToPlaylist(entry, target);
-              closeMenu();
-            }}
-          />
-        ),
-      }
-    : null;
-  const addLibraryItem =
-    !owned && onAddTrackToLibrary
-      ? {
-          id: "add-library",
-          label: downloading ? "Downloading…" : "Add to library",
-          icon: downloading ? DownloadingIcon : Download,
-          disabled: downloading || librarySaving,
-          onSelect: () => onAddTrackToLibrary(entry, trackId),
-        }
-      : null;
-  return groupMenuItems(queueItems, [addPlaylistItem, addLibraryItem]);
-}
-
-function PopularTrackMenu(props: PopularTrackMenuProps & { entry: ResolvedPopularTrack }) {
-  const { entry, onAddTrackToPlaylist, onLoadPlaylists, resolveMembershipTrack } = props;
-  const { track, owned, queueTrack } = entry;
-  const { isTrackDownloading } = useActiveDownloads();
-  if (!onAddTrackToPlaylist && !queueTrack) return null;
-  const membershipTrack = resolveMembershipTrack ? resolveMembershipTrack(entry) : track;
-  const downloading = !owned && isTrackDownloading(membershipTrack);
-  const items = buildPopularTrackMenuItems({ ...props, downloading });
-  return (
-    <LibraryItemMenu label={track.title || "Track"} items={items} onMenuOpen={onLoadPlaylists} />
-  );
-}
-
-function PopularTrackItem({
-  entry,
-  index,
-  playingPreviewId,
-  isArtistPlaybackActive,
-  handlePreviewPlay,
-  menuProps,
+function SongList({
+  props,
+  tracks,
+  label,
 }: {
-  entry: ResolvedPopularTrack;
-  index: number;
-  playingPreviewId: string | number | null;
-  isArtistPlaybackActive: boolean;
-  handlePreviewPlay: (entry: ResolvedPopularTrack) => void;
-  menuProps: PopularTrackMenuProps;
+  props: SongProps;
+  tracks: ResolvedPopularTrack[];
+  label: string;
 }) {
-  const { track, owned, queueTrack, previewOnly } = entry;
-  const active = Boolean(queueTrack && String(playingPreviewId) === String(queueTrack.id));
+  const { mbid, artistName, playback } = props;
+  const songMenu = useSongMenu();
+  const selectSongs = useSongSelectionMenu();
+  if (!mbid) return null;
+  const source = { type: "artist-all", id: mbid, label: artistName };
+  const mixed = props.resolvedTracks.some((entry) => entry.queueTrack?.isPreview);
+  const picks = tracks.map((entry) => ({
+    key: entry.id,
+    entry,
+    song: popularSong(entry, artistName, mbid),
+    queueTrack: entry.queueTrack,
+  }));
+  const rows = picks.map(({ entry, song }, index) => {
+    const { track, id, owned, queueTrack, previewOnly } = entry;
+    const albumPath = owned?.libraryAlbumId
+      ? `/library/album/${encodeURIComponent(owned.libraryAlbumId)}`
+      : undefined;
+    return {
+      key: id,
+      number: index + 1,
+      title: track.title,
+      subtitle:
+        albumPath && song.albumName ? (
+          <RouteLink to={albumPath}>{song.albumName}</RouteLink>
+        ) : (
+          song.albumName
+        ),
+      cover: {
+        src: resolveAuthenticatedApiAssetUrl(owned?.artworkUrl || track.artworkUrl),
+        label: song.albumName,
+        ...(albumPath && { to: albumPath }),
+      },
+      time: formatDuration(song.durationMs),
+      previewOnly,
+      ...playback(queueTrack),
+      ...(!mixed && owned && props.local?.playback?.track(owned.libraryTrackId)),
+      libraryTrackId: song.libraryTrackId,
+      ...songMenu(song, queueTrack, source),
+    };
+  });
+
   return (
-    <ArtistTrackRow
-      number={index + 1}
-      title={track.title}
-      subtitle={track.album || owned?.album || null}
-      artwork={resolveAuthenticatedApiAssetUrl(owned?.artworkUrl || track.artworkUrl) || null}
-      duration={formatTrackDuration(owned?.durationMs ?? track.duration_ms)}
-      active={active}
-      playing={active && isArtistPlaybackActive}
-      previewOnly={previewOnly}
-      onPlay={queueTrack ? () => handlePreviewPlay(entry) : null}
-      menu={<PopularTrackMenu entry={entry} {...menuProps} />}
+    <TrackList
+      rows={rows}
+      variant="compact"
+      label={label}
+      selectionMenu={selectSongs(picks, source)}
     />
   );
 }
 
-export function ArtistDetailsPreviewTracks({
-  mbid,
-  artistName,
-  loadingPreview,
-  resolvedTracks,
-  playingPreviewId,
-  isArtistPlaybackActive,
-  handlePreviewPlay,
-  onAddTrackToPlaylist,
-  onAddTrackToLibrary,
-  libraryTrackSavingKeys,
-  resolveMembershipTrack,
-  playlists,
-  playlistsLoading,
-  playlistSavingKey,
-  playlistError,
-  getDefaultPlaylistName,
-  onLoadPlaylists,
+function libraryLink(id: string | null | undefined, count: number, visible: number) {
+  if (!id || count <= visible) return null;
+  return (
+    <RouteLink to={`/library/tracks?artist=${encodeURIComponent(id)}`} className="section-show-all">
+      All tracks
+    </RouteLink>
+  );
+}
+
+function useSongView(props: SongProps, expanded: boolean) {
+  const { local, files, owned, mbid, loadingPreview, resolvedTracks } = props;
+  const count = local?.trackCount ?? files.length;
+  const hasPopular = Boolean(mbid && (loadingPreview || resolvedTracks.length || owned));
+  const label = local?.trackLabel ?? "Tracks";
+  const view = collectionSectionView(
+    owned,
+    hasPopular ? "Popular" : undefined,
+    count ? label : undefined,
+  );
+  const libraryTracks = useMemo(() => {
+    if (!view.owned || local) return [];
+    const slice = expanded ? files : files.slice(0, ARTIST_TRACK_LIMIT);
+    return slice.map(ownedSong);
+  }, [expanded, files, local, view.owned]);
+  return { label, count, view, libraryTracks, loading: !view.owned && loadingPreview };
+}
+
+function ExpandTracksButton({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className="section-show-all" aria-expanded={expanded} onClick={onToggle}>
+      {expanded ? "Show less" : "Show all"}
+    </button>
+  );
+}
+
+function ownedSectionAction({
+  libraryId,
+  count,
+  visibleCount,
+  canExpand,
+  expanded,
+  onToggle,
 }: {
-  mbid: string;
-  artistName: string;
-  loadingPreview: boolean;
-  resolvedTracks: ResolvedPopularTrack[];
-  playingPreviewId: string | number | null;
-  isArtistPlaybackActive: boolean;
-  handlePreviewPlay: (entry: ResolvedPopularTrack) => void;
-  onAddTrackToPlaylist?: (entry: ResolvedPopularTrack, target: PlaylistSelection) => void;
-  onAddTrackToLibrary?: (entry: ResolvedPopularTrack, trackKey: string) => unknown;
-  libraryTrackSavingKeys: ReadonlySet<string> | undefined;
-  resolveMembershipTrack?: (entry: ResolvedPopularTrack) => PlaylistTrackIdentity;
-  playlists: ReturnType<typeof useStaticPlaylists>["staticPlaylists"];
-  playlistsLoading: boolean;
-  playlistSavingKey: string;
-  playlistError: string;
-  getDefaultPlaylistName?: (entry: ResolvedPopularTrack) => string;
-  onLoadPlaylists: () => Promise<unknown>;
-}) {
-  const [expandedMbid, setExpandedMbid] = useState<string | null>(null);
-  const expanded = expandedMbid === mbid;
-  const canExpand = resolvedTracks.length > POPULAR_TRACK_LIMIT;
-  const popularTracks = expanded ? resolvedTracks : resolvedTracks.slice(0, POPULAR_TRACK_LIMIT);
-  const getQueueItems = useQueueTrackActions();
+  libraryId: string | null | undefined;
+  count: number;
+  visibleCount: number;
+  canExpand: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+}): ReactNode {
+  if (libraryId) return libraryLink(libraryId, count, visibleCount);
+  if (!canExpand) return null;
+  return <ExpandTracksButton expanded={expanded} onToggle={onToggle} />;
+}
 
-  if (!loadingPreview && resolvedTracks.length === 0) {
-    return null;
+export function ArtistDetailsPreviewTracks(props: SongProps) {
+  const { local, libraryId, files, resolvedTracks, onChange } = props;
+  const [expanded, setExpanded] = useState(false);
+  const { view, label, count, libraryTracks, loading } = useSongView(props, expanded);
+  if (view.empty) return null;
+  const toggleExpanded = () => setExpanded((current) => !current);
+  const popular = expanded ? resolvedTracks : resolvedTracks.slice(0, ARTIST_TRACK_LIMIT);
+  let content = <SongList props={props} tracks={popular} label="Popular tracks" />;
+  let action: ReactNode = resolvedTracks.length > ARTIST_TRACK_LIMIT && (
+    <ExpandTracksButton expanded={expanded} onToggle={toggleExpanded} />
+  );
+  if (view.owned) {
+    content = (
+      <>{local?.songs ?? <SongList props={props} tracks={libraryTracks} label={label} />}</>
+    );
+    action = ownedSectionAction({
+      libraryId,
+      count,
+      visibleCount: local?.visibleCount ?? libraryTracks.length,
+      canExpand: files.length > ARTIST_TRACK_LIMIT,
+      expanded,
+      onToggle: toggleExpanded,
+    });
   }
-
-  const menuProps: PopularTrackMenuProps = {
-    mbid,
-    artistName,
-    playlists,
-    playlistsLoading,
-    playlistSavingKey,
-    libraryTrackSavingKeys,
-    playlistError,
-    getDefaultPlaylistName,
-    onLoadPlaylists,
-    onAddTrackToLibrary,
-    onAddTrackToPlaylist,
-    resolveMembershipTrack,
-    getQueueItems,
-  };
-
+  if (loading) {
+    content = (
+      <div className="artist-loading">
+        <DotLoader size="xl" label={null} />
+      </div>
+    );
+    action = null;
+  }
   return (
     <section className="artist-section artist-popular">
-      <div className="artist-section-head">
-        <h2 className="artist-section-title">Popular</h2>
-        {!loadingPreview && canExpand ? (
-          <button
-            type="button"
-            className="section-show-all"
-            aria-expanded={expanded}
-            onClick={() => setExpandedMbid(expanded ? null : mbid)}
-          >
-            {expanded ? "Show less" : "Show all"}
-          </button>
-        ) : null}
-      </div>
-      {loadingPreview ? (
-        <div className="artist-loading">
-          <DotLoader size="xl" label={null} />
-        </div>
-      ) : (
-        <div className="artist-tracks" role="list" aria-label="Popular tracks">
-          {popularTracks.map((entry, index) => (
-            <PopularTrackItem
-              key={entry.id}
-              entry={entry}
-              index={index}
-              playingPreviewId={playingPreviewId}
-              isArtistPlaybackActive={isArtistPlaybackActive}
-              handlePreviewPlay={handlePreviewPlay}
-              menuProps={menuProps}
-            />
-          ))}
-        </div>
-      )}
+      <CollectionSectionHeading {...view} onChange={onChange}>
+        {action}
+      </CollectionSectionHeading>
+      {content}
     </section>
   );
 }

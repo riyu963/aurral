@@ -13,19 +13,20 @@ import discovery from "./discovery/index.ts";
 import filesystem from "./filesystem.ts";
 import health from "./health.ts";
 import imageProxy from "./imageProxy.ts";
-import inbox from "./inbox.ts";
 import labels from "./labels.ts";
 import library from "./library/index.ts";
+import fileDownloads from "./library/fileDownloads.ts";
 import libraryStreams from "./library/streams.ts";
 import lidarrFeed from "./lidarrFeed.ts";
 import logs from "./logs.ts";
 import lounge from "./lounge.ts";
 import mcp from "./mcp.ts";
-import news from "./news.ts";
 import onboarding from "./onboarding.ts";
 import lyrics from "./lyrics.ts";
+import previews from "./previews.ts";
 import playEvents from "./playEvents.ts";
 import playQueue from "./playQueue.ts";
+import player from "./player.ts";
 import plex from "./plex.ts";
 import plugins from "./plugins.ts";
 import playlistArtwork from "./playlists/handlers/artwork.ts";
@@ -62,7 +63,7 @@ export const api = new Hono<AppEnv>()
   .use((c, next) =>
     c.req.header("content-type")?.includes("json") ? jsonBodyLimit(c, next) : next(),
   )
-  .route("/", inbox)
+  .route("/", fileDownloads)
   .route("/", libraryStreams)
   .route("/", library)
   .route("/", requests)
@@ -78,6 +79,7 @@ export const api = new Hono<AppEnv>()
   .route("/", search)
   .route("/", imageProxy)
   .route("/", deezer)
+  .route("/", previews)
   .route("/", settings)
   .route("/", settingsDownloadClients)
   .route("/", updates)
@@ -94,11 +96,11 @@ export const api = new Hono<AppEnv>()
   .route("/", mcp)
   .route("/", filesystem)
   .route("/", discovery)
-  .route("/", news)
   .route("/", lyrics)
   .route("/", visualizer)
   .route("/", playEvents)
   .route("/", playQueue)
+  .route("/", player)
   .route("/", hubLink)
   .route("/", friendLibraries)
   .route("/", people)

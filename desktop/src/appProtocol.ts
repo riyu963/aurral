@@ -2,10 +2,11 @@ import { protocol } from "electron";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-export const APP_SCHEME = "aurral";
+const APP_SCHEME = "aurral";
 export const APP_URL = `${APP_SCHEME}://app/`;
 
-const CONTENT_SECURITY_POLICY = "script-src 'self'; object-src 'none'; base-uri 'none'";
+const CONTENT_SECURITY_POLICY =
+  "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'";
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

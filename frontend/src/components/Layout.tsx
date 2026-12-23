@@ -5,34 +5,45 @@ import {
   useEffect,
   useRef,
   useCallback,
-  useMemo,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { activitySearch, activityViews, activityPath } from "../navigation/activityNavConfig";
+import { playlistStatusQueryOptions } from "../utils/playlistOrderQuery";
+import { hasReviewActivity } from "../utils/playlistStats";
+import { isPlaylistsPath } from "../navigation/playlistPaths";
 import RouteLink from "./RouteLink";
-import { useLocation, useNavigate, useNavigationType } from "react-router";
+import { Navigate, useLocation, useNavigate, useNavigationType } from "react-router";
 import { useEdgeSwipeBack } from "../hooks/useEdgeSwipeBack.ts";
 import {
   Sparkles,
+  Heart,
   Library,
+  ListMusic,
   Activity,
-  Ellipsis,
+  MoreHorizontal,
   Ticket,
   Workflow,
   Settings,
   User,
   LogOut,
   ChevronLeft,
-  Inbox,
+  LayoutBottom,
+  LayoutRight,
+  Puzzle,
   Search,
 } from "./icons";
+import { usePluginPlacements } from "../hooks/usePluginActions.ts";
 import Sidebar from "./Sidebar";
+import { MobileSupporter } from "./SidebarSupporter";
 import DesktopHistoryButtons from "./DesktopHistoryButtons";
 import { desktop } from "../utils/desktop.ts";
 import { PlayerRail, usePlayerRail } from "./PlayerRailShell";
+import TooltipButton from "./TooltipButton";
 import UserProfileMenu from "./UserProfileMenu";
 import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import { useMyProfileLink } from "../hooks/useMyProfileLink.ts";
@@ -59,7 +70,6 @@ const PLAYER_MINIMIZED_KEY = "playerMinimized";
 const SettingsModal = lazy(() => import("../pages/Settings/SettingsModal"));
 const GlobalPlayerBar = lazy(() => import("./GlobalPlayerBar"));
 const GlobalSearch = lazy(() => import("./GlobalSearch"));
-const InboxMenu = lazy(() => import("./InboxMenu"));
 
 const GlobalSearchPlaceholder = () => (
   <div className="global-search" aria-hidden="true">
@@ -82,14 +92,6 @@ const GlobalSearchPlaceholder = () => (
         </div>
       </div>
     </div>
-  </div>
-);
-
-const InboxMenuPlaceholder = () => (
-  <div className="app-inbox-menu" aria-hidden="true">
-    <span className="app-header-link app-inbox-menu__trigger">
-      <Inbox aria-hidden="true" />
-    </span>
   </div>
 );
 
@@ -116,51 +118,86 @@ function isEditableKeyboardTarget(target: EventTarget | null) {
   );
 }
 
-function hasInboxAccount(
-  inboxEnabled: boolean | undefined,
-  userId: string | number | null | undefined,
-) {
-  if (inboxEnabled === false || userId == null) return false;
-  const numeric = Number(userId);
-  return Number.isInteger(numeric) && numeric > 0;
-}
+const ActivityPanel = lazy(() => import("../pages/activity/ActivityPanel"));
 
-function LayoutInboxControl({
-  afterPaint,
-  showInboxPlaceholder,
-}: {
-  afterPaint: boolean;
-  showInboxPlaceholder: boolean;
-}) {
-  const placeholder = showInboxPlaceholder ? <InboxMenuPlaceholder /> : null;
-  if (!afterPaint) return placeholder;
+function ActivityToggle() {
+  const { hasPermission } = useAuth();
+  const location = useLocation();
+  const { pathname, search, hash } = location;
+  const raw: unknown = location.state;
+  const state = raw && typeof raw === "object" ? raw : {};
+  const navigate = useNavigate();
+  const selected = new URLSearchParams(search).get("activity");
+  const view = selected === "overview";
+  const legacy =
+    selected === "recent" ? "history" : activityViews.find((value) => value === selected);
+  const toggle = () => {
+    if (view && "activityOpen" in state && state.activityOpen) return navigate(-1);
+    return navigate(
+      { pathname, search: activitySearch(search, view ? null : "overview"), hash },
+      { replace: view, state: view ? state : { ...state, activityOpen: true } },
+    );
+  };
+  const { dialogRef, handleBackdropClick } = useModalDialog({
+    open: view,
+    onClose: toggle,
+    include: ".global-player",
+  });
+  const { data: needsReview } = useQuery({
+    ...playlistStatusQueryOptions(),
+    enabled: hasPermission("accessPlaylists") || hasPermission("accessFlows"),
+    select: hasReviewActivity,
+  });
+  if (legacy) return <Navigate replace to={activityPath(legacy)} state={state} />;
   return (
-    <Suspense fallback={placeholder}>
-      <InboxMenu />
-    </Suspense>
+    <div
+      className="app-activity"
+      ref={dialogRef}
+      role={view ? "dialog" : undefined}
+      aria-label={view ? "Activity" : undefined}
+    >
+      <TooltipButton
+        label="Activity"
+        tooltipPlacement="top"
+        onClick={toggle}
+        className="app-header-link app-activity-link"
+        aria-haspopup="dialog"
+        aria-label={needsReview ? "Activity (needs review)" : "Activity"}
+        aria-expanded={view}
+      >
+        <Activity aria-hidden="true" />
+        {needsReview && <span className="app-activity-link__alert" aria-hidden="true" />}
+      </TooltipButton>
+      {view && (
+        <>
+          <div className="app-activity__backdrop" onClick={handleBackdropClick} />
+          <Suspense fallback={null}>
+            <ActivityPanel close={toggle} />
+          </Suspense>
+        </>
+      )}
+    </div>
   );
 }
 
 function LayoutTopbar({
-  hasSectionRoot,
+  isMobileRoot,
   sectionNav,
   sidebarMode,
   afterPaint,
-  showInboxPlaceholder,
-  headerActions,
+  children,
   onMobileBack,
 }: {
-  hasSectionRoot: boolean;
+  isMobileRoot: boolean;
   sectionNav: ReturnType<typeof useSectionNav>;
   sidebarMode: "icons" | "full";
   afterPaint: boolean;
-  showInboxPlaceholder: boolean;
-  headerActions: ReactNode;
+  children: ReactNode;
   onMobileBack: () => void;
 }) {
   return (
     <header className="app-topbar">
-      {!hasSectionRoot ? (
+      {!isMobileRoot ? (
         <button
           type="button"
           className="app-mobile-back"
@@ -175,7 +212,7 @@ function LayoutTopbar({
 
       {sectionNav ? (
         <nav className="app-topbar-tabs" aria-label={sectionNav.label}>
-          {sidebarMode === "icons" ? (
+          {sidebarMode === "icons" && sectionNav.id !== "discover" ? (
             <span className="app-topbar-tabs__title">{sectionNav.title}</span>
           ) : null}
           {sectionNav.items.map((item) => (
@@ -201,9 +238,8 @@ function LayoutTopbar({
       )}
 
       <div className="app-header-actions">
-        <LayoutInboxControl afterPaint={afterPaint} showInboxPlaceholder={showInboxPlaceholder} />
-        <UserProfileMenu />
-        {headerActions}
+        <ActivityToggle />
+        {children}
       </div>
     </header>
   );
@@ -214,6 +250,42 @@ type MobileNavItem = {
   label: string;
   icon: typeof Sparkles;
 };
+
+function useMobileNavigation(sectionRoot: ReturnType<typeof useSectionNav>) {
+  const { hasPermission, hasFeature } = useAuth();
+  const { pathname } = useLocation();
+  const placements = usePluginPlacements();
+  const pinnedHomes = hasFeature("pluginSections")
+    ? placements.homes.filter((home) => home.pinned && !home.hidden)
+    : [];
+  const canUsePlaylists = hasPermission("accessPlaylists");
+  const mobilePrimaryItems: MobileNavItem[] = [
+    { path: "/", label: "Discover", icon: Sparkles },
+    { path: "/favorites", label: "Favorites", icon: Heart },
+    { path: "/library", label: "Library", icon: Library },
+    ...(canUsePlaylists
+      ? [{ path: "/library/playlists", label: "Playlists", icon: ListMusic }]
+      : []),
+  ];
+  const titleCounts = new Map<string, number>();
+  for (const home of pinnedHomes) {
+    titleCounts.set(home.title, (titleCounts.get(home.title) ?? 0) + 1);
+  }
+  const mobileOverflowItems: MobileNavItem[] = [
+    ...(hasPermission("accessFlows") ? [{ path: "/flows", label: "Flows", icon: Workflow }] : []),
+    { path: "/shows/all", label: "Shows", icon: Ticket },
+    ...pinnedHomes.map((home) => ({
+      path: `/plugins/${encodeURIComponent(home.pluginId)}/${home.page}`,
+      label:
+        (titleCounts.get(home.title) ?? 0) > 1 ? `${home.title} (${home.pluginName})` : home.title,
+      icon: Puzzle,
+    })),
+  ];
+  const isMobileRoot =
+    Boolean(sectionRoot) || mobilePrimaryItems.some((item) => item.path === pathname);
+
+  return { mobilePrimaryItems, mobileOverflowItems, isMobileRoot };
+}
 
 function LayoutMobileMenu({
   presence,
@@ -270,6 +342,7 @@ function LayoutMobileMenu({
               </RouteLink>
             );
           })}
+          <MobileSupporter onClose={onClose} />
           {profileLink ? (
             <RouteLink
               ref={overflowItems.length === 0 ? initialFocusRef : undefined}
@@ -342,7 +415,7 @@ function LayoutMobileNav({
                 main.scrollTo({ top: 0, behavior: "smooth" });
               }}
             >
-              <Icon aria-hidden="true" />
+              <Icon aria-hidden="true" fill={item.icon === Heart ? "currentColor" : "none"} />
               <span>{item.label}</span>
             </RouteLink>
           );
@@ -355,7 +428,7 @@ function LayoutMobileNav({
           aria-expanded={isMobileMenuOpen}
           aria-controls="mobile-navigation-menu"
         >
-          <Ellipsis aria-hidden="true" />
+          <MoreHorizontal aria-hidden="true" />
           <span>More</span>
         </button>
       </div>
@@ -395,7 +468,12 @@ function LayoutSectionBar({
 }) {
   if (!sectionRoot) return null;
   return (
-    <nav ref={sectionBarRef} className="app-section-bar" aria-label={sectionRoot.label}>
+    <nav
+      ref={sectionBarRef}
+      className="app-section-bar"
+      data-section={sectionRoot.id}
+      aria-label={sectionRoot.label}
+    >
       {sectionRoot.items.map((item) => (
         <RouteLink
           key={item.id}
@@ -774,21 +852,29 @@ function useMainScrollbar(mainScrollRef: RefObject<HTMLElement | null>, contentD
   };
 }
 
-function usePlayerMinimizedState() {
-  const [playerMinimized, setPlayerMinimized] = useState(() => {
+function usePlayerLayout(desktop: boolean) {
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const { lounge } = useLounge();
+  const active = useAudioActive() || Boolean(lounge);
+  const [minimized, setMinimized] = useState(() => {
     try {
       return localStorage.getItem(PLAYER_MINIMIZED_KEY) === "true";
     } catch {
       return false;
     }
   });
-  const changePlayerMinimized = useCallback((minimized: boolean) => {
-    setPlayerMinimized(minimized);
+  const toggle = () => {
+    setMinimized(!minimized);
     try {
-      localStorage.setItem(PLAYER_MINIMIZED_KEY, String(minimized));
+      localStorage.setItem(PLAYER_MINIMIZED_KEY, String(!minimized));
     } catch {}
-  }, []);
-  return { playerMinimized, changePlayerMinimized };
+  };
+  const mode = minimized ? "floating" : "docked";
+  const restore = () => {
+    toggle();
+    toggleRef.current?.focus({ preventScroll: true });
+  };
+  return { active, mode: desktop ? mode : "mobile", toggleRef, toggle, restore } as const;
 }
 
 function useMainScrollRestoration({
@@ -824,8 +910,8 @@ function useMainScrollRestoration({
     const startedAt = performance.now();
     const restore = () => {
       if (!node) return;
+      node.scrollTo({ top: savedTop, left: 0, behavior: "auto" });
       const restored = Math.abs(node.scrollTop - savedTop) < 1;
-      if (!restored) node.scrollTo({ top: savedTop, left: 0, behavior: "auto" });
       if (!restored && performance.now() - startedAt < 4000) {
         frameId = window.requestAnimationFrame(restore);
         return;
@@ -841,26 +927,40 @@ function useMainScrollRestoration({
   return scrollPositionsRef;
 }
 
-function LayoutPlayerBar({
-  isPlayerActive,
-  playerMinimized,
-  changePlayerMinimized,
+function PlayerLayoutControls({
   rail,
+  player,
 }: {
-  isPlayerActive: boolean;
-  playerMinimized: boolean;
-  changePlayerMinimized: (minimized: boolean) => void;
   rail: ReturnType<typeof usePlayerRail>;
+  player: ReturnType<typeof usePlayerLayout>;
 }) {
-  if (!isPlayerActive) return null;
+  const docked = player.mode === "docked";
+  const playerAction = docked ? "Minimize player" : "Expand player";
   return (
-    <Suspense fallback={null}>
-      <GlobalPlayerBar
-        minimized={playerMinimized}
-        onMinimizedChange={changePlayerMinimized}
-        rail={rail}
-      />
-    </Suspense>
+    <>
+      <TooltipButton
+        ref={player.toggleRef}
+        className="app-header-link app-layout-toggle"
+        label={player.active ? playerAction : "Start playback to resize the player"}
+        aria-label="Bottom player"
+        aria-pressed={player.active && docked}
+        disabled={!player.active}
+        onClick={player.toggle}
+      >
+        <LayoutBottom />
+      </TooltipButton>
+      <TooltipButton
+        ref={rail.toggleRef}
+        className="app-header-link app-layout-toggle"
+        label={rail.open ? "Hide side panel" : "Show side panel"}
+        aria-label="Side panel"
+        aria-controls={rail.id}
+        aria-expanded={rail.open}
+        onClick={() => rail.setOpen(!rail.open)}
+      >
+        <LayoutRight />
+      </TooltipButton>
+    </>
   );
 }
 
@@ -896,11 +996,11 @@ function Layout({ children, headerActions }: LayoutProps) {
   const mobileMenuInitialFocusRef = useRef<HTMLAnchorElement>(null);
   const mobileMenuPresence = useMobileMenuPresence(isMobileMenuOpen);
   const sidebar = useSidebarState();
-  const { playerMinimized, changePlayerMinimized } = usePlayerMinimizedState();
+  const hasRail = useMediaQuery("(min-width: 768px)");
+  const player = usePlayerLayout(hasRail);
   const mainScrollbar = useMainScrollbar(mainScrollRef, children);
   const afterPaint = useAfterPaint();
   const rail = usePlayerRail();
-  const hasRail = useMediaQuery("(min-width: 768px)");
   const location = useLocation();
   const navigate = useNavigate();
   const navigationType = useNavigationType();
@@ -908,14 +1008,13 @@ function Layout({ children, headerActions }: LayoutProps) {
   const sectionRoot = sectionNav?.root ? sectionNav : null;
   const { isDiscoverSectionActive } = useDiscoverRecent();
   const sectionBarRef = useRef<HTMLElement>(null);
-  const { authRequired, canLogOut, logout, user, bootstrap } = useAuth();
+  const { authRequired, canLogOut, logout } = useAuth();
   const profileLink = useMyProfileLink(mobileMenuPresence !== "closed");
-  const isAudioActive = useAudioActive();
-  const { lounge } = useLounge();
-  const isPlayerActive = isAudioActive || Boolean(lounge);
-  const isArtistDetailsRoute = /^\/artist\/[^/]+(\/(albums|appears-on))?$/.test(location.pathname);
+  const isArtistDetailsRoute =
+    /^\/library\/artist\/[^/]+$/.test(location.pathname) ||
+    /^\/artist\/[^/]+(\/(albums|appears-on))?$/.test(location.pathname);
   const settingsOpen = readSettingsPath(location.search) !== null;
-  const pageSearch = withoutSettingsParam(location.search);
+  const pageSearch = activitySearch(withoutSettingsParam(location.search), null);
   const closeMobileMenu = useCallback(() => setIsMobileMenuOpen(false), []);
   const mobileMenuDialog = useModalDialog({
     open: mobileMenuPresence !== "closed",
@@ -933,8 +1032,10 @@ function Layout({ children, headerActions }: LayoutProps) {
 
   const isActive = useCallback(
     (path: string) => {
+      if (isPlaylistsPath(location.pathname)) return path === "/library/playlists";
+      if (sectionNav?.id === "favorites") return path === "/favorites";
       if (path === "/") {
-        return isDiscoverSectionActive || location.pathname === "/discover/news";
+        return isDiscoverSectionActive;
       }
       if (path.startsWith("/shows")) {
         return location.pathname.startsWith("/shows");
@@ -942,40 +1043,16 @@ function Layout({ children, headerActions }: LayoutProps) {
       if (path.startsWith("/flows")) {
         return location.pathname.startsWith("/flows");
       }
-      if (path.startsWith("/activity")) {
-        return location.pathname.startsWith("/activity");
-      }
       if (path === "/library") {
         return isLibrarySectionPath(location.pathname, isDiscoverSectionActive);
       }
       return location.pathname === path;
     },
-    [isDiscoverSectionActive, location.pathname],
+    [isDiscoverSectionActive, location.pathname, sectionNav],
   );
 
-  const mobilePrimaryItems: MobileNavItem[] = [
-    { path: "/", label: "Discover", icon: Sparkles },
-    { path: "/library", label: "Library", icon: Library },
-    { path: "/activity/queue", label: "Activity", icon: Activity },
-  ];
-
-  const mobileOverflowItems = useMemo(() => {
-    const items = [
-      {
-        path: "/flows",
-        label: "Flows",
-        icon: Workflow,
-        permission: "accessPlaylists",
-      },
-      ...(bootstrap?.ticketmasterConfigured
-        ? [{ path: "/shows/all", label: "Shows", icon: Ticket }]
-        : []),
-    ];
-    return items.filter(
-      (item) =>
-        !item.permission || user?.role === "admin" || Boolean(user?.permissions[item.permission]),
-    );
-  }, [bootstrap?.ticketmasterConfigured, user]);
+  const { mobilePrimaryItems, mobileOverflowItems, isMobileRoot } =
+    useMobileNavigation(sectionRoot);
 
   const handleMobileBack = useCallback(() => {
     const historyState: unknown = window.history.state;
@@ -987,7 +1064,7 @@ function Layout({ children, headerActions }: LayoutProps) {
   }, [navigate]);
 
   useEdgeSwipeBack(mainWrapRef, {
-    enabled: !sectionRoot,
+    enabled: !isMobileRoot,
     onBack: handleMobileBack,
     resetKey: location.key,
   });
@@ -1005,27 +1082,24 @@ function Layout({ children, headerActions }: LayoutProps) {
     activeChip?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [location.pathname, location.search, sectionRoot?.id]);
 
-  const showInboxPlaceholder = hasInboxAccount(bootstrap?.inboxEnabled, user?.id);
   const { contentClass, mainClass } = buildLayoutClassNames(
     sidebar.sidebarMode,
-    isPlayerActive,
+    player.active,
     isArtistDetailsRoute,
   );
-  const onRestorePlayer = playerMinimized ? () => changePlayerMinimized(false) : null;
 
   return (
     <div
       className="app-shell"
       data-sidebar-mode={sidebar.sidebarMode}
       data-resizing={boolDataAttr(sidebar.isResizing)}
-      data-player-docked={boolDataAttr(!playerMinimized)}
+      data-player={player.active ? player.mode : undefined}
       style={{ "--sidebar-width": `${sidebar.sidebarWidth}px` }}
     >
       <Sidebar
         mode={sidebar.sidebarMode}
         width={sidebar.sidebarWidth}
         onToggle={sidebar.toggleSidebarPin}
-        onRestorePlayer={onRestorePlayer}
       />
 
       <LayoutSidebarResizeHandle
@@ -1040,14 +1114,16 @@ function Layout({ children, headerActions }: LayoutProps) {
 
       <div className={contentClass}>
         <LayoutTopbar
-          hasSectionRoot={Boolean(sectionRoot)}
+          isMobileRoot={isMobileRoot}
           sectionNav={sectionNav}
           sidebarMode={sidebar.sidebarMode}
           afterPaint={afterPaint}
-          showInboxPlaceholder={showInboxPlaceholder}
-          headerActions={headerActions}
           onMobileBack={handleMobileBack}
-        />
+        >
+          {hasRail && <PlayerLayoutControls rail={rail} player={player} />}
+          <UserProfileMenu />
+          {headerActions}
+        </LayoutTopbar>
 
         <LayoutSectionBar sectionRoot={sectionRoot} sectionBarRef={sectionBarRef} />
 
@@ -1082,12 +1158,11 @@ function Layout({ children, headerActions }: LayoutProps) {
           {hasRail ? <PlayerRail rail={rail} /> : null}
         </div>
 
-        <LayoutPlayerBar
-          isPlayerActive={isPlayerActive}
-          playerMinimized={playerMinimized}
-          changePlayerMinimized={changePlayerMinimized}
-          rail={rail}
-        />
+        {player.active && (
+          <Suspense fallback={null}>
+            <GlobalPlayerBar rail={rail} mode={player.mode} onRestore={player.restore} />
+          </Suspense>
+        )}
 
         <LayoutMobileMenu
           presence={mobileMenuPresence}

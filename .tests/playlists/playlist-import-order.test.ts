@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import { playlistTrack, requireFixture } from "./fixtures.ts";
 import { signedInAs } from "../helpers/honoApp.ts";
-import { testUser } from "../helpers/userFixtures.ts";
+import { seedPlaylistOwner, testUser } from "../helpers/userFixtures.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import fs from "fs/promises";
@@ -232,6 +232,7 @@ async function writeReusableTrack(
 
 beforeEach(async () => {
   await resetDatabase(db);
+  seedPlaylistOwner(db, 7);
   dbOps.updateSettings({
     integrations: {},
     onboardingComplete: true,
@@ -402,6 +403,7 @@ test("YouTube Music preview and import trust the refetched source title", async 
       id: "PLabcdefghij_123",
       artworkUrl: "https://images.example.test/playlist.jpg",
       name: "Refetched source title",
+      description: "From the source",
       tracks: sourceTracks,
       stats: { sourceItems: 3, unavailable: 1, podcast: 0, incomplete: 0, duplicate: 0 },
       excluded: [{ position: 3, reason: "unavailable" }],
@@ -439,6 +441,7 @@ test("YouTube Music preview and import trust the refetched source title", async 
   const queued = enqueue.mock.calls[0]?.[0];
   assert.partialDeepStrictEqual(queued, {
     sourceName: "YouTube Music",
+    description: "From the source",
     importSource: {
       provider: "youtube-music-playlist",
       externalId: "PLabcdefghij_123",
@@ -676,6 +679,7 @@ test("mixed reuse seeding keeps import job order", async () => {
 
     const playlist = flowPlaylistConfig.createStaticPlaylist({
       name: "Import Order",
+      ownerUserId: 7,
       tracks: [],
     });
     const imported = [reusableA, missingB, reusableC, missingD];
@@ -686,6 +690,9 @@ test("mixed reuse seeding keeps import job order", async () => {
     assert.equal(result.tracksQueued, 2);
 
     const jobs = playlistJobs(playlist.id);
+    const { getTrackJobRequesterId } =
+      await import("../../backend/services/aurralHistoryService.ts");
+    assert.equal(getTrackJobRequesterId(requireFixture(jobs[1]).id), 7);
     assert.deepEqual(
       jobs.map((job) => `${job.artistName}:${job.trackName}:${job.status}`),
       [
@@ -1349,9 +1356,11 @@ test("ListenBrainz sync uses the shared import update path", async () => {
     const syncedTracks = requireFixture(flowPlaylistConfig.getStaticPlaylist(playlist.id)).tracks;
     assert.ok(syncedTracks[0]?.membershipId);
     assert.notEqual(syncedTracks[0].membershipId, requireFixture(playlist.tracks[0]).membershipId);
+    assert.ok(Number(syncedTracks[0].addedAt) >= Number(playlist.createdAt));
     assert.deepEqual(
       syncedTracks.map(
-        ({ membershipId: _membershipId, canonicalJobId: _jobId, ...track }) => track,
+        ({ membershipId: _membershipId, canonicalJobId: _jobId, addedAt: _addedAt, ...track }) =>
+          track,
       ),
       [
         {

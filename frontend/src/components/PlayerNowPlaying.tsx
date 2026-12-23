@@ -1,13 +1,16 @@
-import { useMemo, useState } from "react";
+import { favoriteActionLabel } from "./FavoriteButton";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Link } from "react-router";
+import PlayerSubtitle from "./PlayerSubtitle";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
 import ArtworkImage from "./ArtworkImage";
+import { usePlayerContextMenu } from "./PlayerContextMenu";
 import PlayerOriginLink from "./PlayerOriginLink";
 import TooltipButton from "./TooltipButton";
 import { Heart, Music, Play, Radio, Share } from "./icons";
 import { useAudioQueue, useAudioQueueActions } from "../contexts/audioQueueContext";
-import { usePlayerFavorite } from "../hooks/usePlayerFavorite";
+import { usePlayerFavorite } from "../hooks/useTrackFavorites";
 import { useStartRadio } from "../hooks/useQueueTrackActions";
 import { useLibraryShareAction, useShareAction } from "../hooks/useShareAction";
 import { useTrackLyrics } from "./PlayerLyrics";
@@ -44,10 +47,16 @@ function lyricStateClass(synced: boolean, index: number, active: number) {
   return "";
 }
 
-function NowPlayingArtwork({ src }: { src?: string | null }) {
+function NowPlayingArtwork({
+  src,
+  onContextMenu,
+}: {
+  src?: string | null;
+  onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+}) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   return (
-    <PlayerOriginLink className="player-now__art" cover>
+    <PlayerOriginLink className="player-now__art" cover onContextMenu={onContextMenu}>
       {src && src !== failedSrc ? (
         <ArtworkImage
           src={src}
@@ -65,52 +74,52 @@ function NowPlayingArtwork({ src }: { src?: string | null }) {
   );
 }
 
-function TrackArtistLabel({ label, path }: { label: string; path: string }) {
-  if (!label) return null;
-  if (path) {
-    return (
-      <Link to={path} className="player-now__track-artist">
-        {label}
-      </Link>
-    );
-  }
-  return <span className="player-now__track-artist">{label}</span>;
-}
-
 function TrackHero({
   track,
   artistLabel,
   artistPath,
   onStartRadio,
   onShareTrack,
+  onCoverContextMenu,
+  onTrackContextMenu,
+  onArtistContextMenu,
 }: {
   track: QueueEntry;
   artistLabel: string;
   artistPath: string;
   onStartRadio: () => void;
   onShareTrack: () => void;
+  onCoverContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
+  onTrackContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
+  onArtistContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const favorite = usePlayerFavorite(track);
   const canShareTrack = Boolean(track.title && artistLabel);
 
   return (
     <div className="player-now__hero">
-      <NowPlayingArtwork src={track.artwork} />
+      <NowPlayingArtwork src={track.artwork} onContextMenu={onCoverContextMenu} />
       <div className="player-now__track-row">
         <div className="player-now__track-meta">
-          <h2 className="player-now__track-title">
+          <h2 className="player-now__track-title" onContextMenu={onTrackContextMenu}>
             <PlayerOriginLink className="global-player__link">
               {track.title || "Track"}
             </PlayerOriginLink>
           </h2>
-          <TrackArtistLabel label={artistLabel} path={artistPath} />
+          <PlayerSubtitle
+            className="player-now__track-artist"
+            isPreview={track.isPreview}
+            artistLabel={artistLabel}
+            artistPath={artistPath}
+            onArtistContextMenu={onArtistContextMenu}
+          />
         </div>
         <div className="player-now__track-icons">
           {favorite ? (
             <TooltipButton
-              label={favorite.active ? "Remove from favorites" : "Add to favorites"}
+              label={favoriteActionLabel(favorite.active)}
               className={`btn btn-ghost btn-icon btn-xs player-now__like${favorite.active ? " is-active" : ""}`}
-              onClick={favorite.toggle}
+              onClick={() => void favorite.onToggle()}
               disabled={favorite.pending}
               aria-pressed={favorite.active}
             >
@@ -121,16 +130,18 @@ function TrackHero({
               />
             </TooltipButton>
           ) : null}
-          <TooltipButton
-            label="Start radio"
-            className="btn btn-ghost btn-icon btn-xs"
-            onClick={onStartRadio}
-          >
-            <Radio className="artist-icon-sm" aria-hidden="true" />
-          </TooltipButton>
+          {!track.isPreview ? (
+            <TooltipButton
+              label="Start radio"
+              className="btn btn-ghost btn-icon btn-xs"
+              onClick={onStartRadio}
+            >
+              <Radio className="artist-icon-sm" aria-hidden="true" />
+            </TooltipButton>
+          ) : null}
           {canShareTrack ? (
             <TooltipButton
-              label="Share track"
+              label="Share"
               className="btn btn-ghost btn-icon btn-xs"
               onClick={onShareTrack}
             >
@@ -235,6 +246,7 @@ function AboutArtistCard({
   bio,
   tags,
   onStartRadio,
+  onArtistContextMenu,
 }: {
   artistName: string;
   artistPath: string;
@@ -242,14 +254,24 @@ function AboutArtistCard({
   bio: string;
   tags: { key: string; name: string }[];
   onStartRadio: () => void;
+  onArtistContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const [failedBanner, setFailedBanner] = useState<string | null>(null);
   const bannerSrc = artistImage && artistImage !== failedBanner ? artistImage : null;
 
   if (!artistName && !bio && !bannerSrc) return null;
 
+  const handleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest(".player-now__tag, button")) return;
+    onArtistContextMenu(event);
+  };
+
   return (
-    <section className="player-now__card player-now__card--flush" aria-label="About the artist">
+    <section
+      className="player-now__card player-now__card--flush"
+      aria-label="About the artist"
+      onContextMenu={handleContextMenu}
+    >
       {bannerSrc ? (
         <div className="player-now__artist-banner">
           <ArtworkImage
@@ -467,6 +489,7 @@ export default function PlayerNowPlaying({
   const sharePlain = useShareAction();
   const shareLibrary = useLibraryShareAction();
   const videosEnabled = useArtistVideos();
+  const contextMenu = usePlayerContextMenu(track);
 
   const artistMbid = String(track.artistMbid ?? "").trim();
   const artistLabel = track.artist || "";
@@ -507,6 +530,9 @@ export default function PlayerNowPlaying({
         artistPath={artistPath}
         onStartRadio={handleStartRadio}
         onShareTrack={handleShareTrack}
+        onCoverContextMenu={contextMenu.onCoverContextMenu}
+        onTrackContextMenu={contextMenu.onTrackContextMenu}
+        onArtistContextMenu={contextMenu.onArtistContextMenu}
       />
 
       <LyricsPreviewCard
@@ -523,6 +549,7 @@ export default function PlayerNowPlaying({
         bio={artist.bio}
         tags={artist.tags}
         onStartRadio={handleStartRadio}
+        onArtistContextMenu={contextMenu.onArtistContextMenu}
       />
 
       {videosEnabled && artist.hasValidMbid && artistLabel ? (
@@ -534,6 +561,8 @@ export default function PlayerNowPlaying({
           channelId={artist.youtubeChannelId}
         />
       ) : null}
+
+      {contextMenu.menu}
     </div>
   );
 }

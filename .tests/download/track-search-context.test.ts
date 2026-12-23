@@ -66,7 +66,13 @@ test("pickResolvedDurationMs replaces a stale playlist duration with the matched
   );
 });
 
-test("resolveTrackSearchContext replaces a stale album MBID before resolving duration", async (t: import("vite-plus/test").TestContext) => {
+function stubMetadata(
+  t: import("vite-plus/test").TestContext,
+  respond: (
+    path: string,
+    params: NonNullable<NonNullable<Parameters<typeof http.get>[1]>["query"]>,
+  ) => unknown,
+) {
   const originalSettings = dbOps.getSettings();
   dbOps.updateSettings({
     ...originalSettings,
@@ -79,97 +85,91 @@ test("resolveTrackSearchContext replaces a stale album MBID before resolving dur
     },
   });
   clearMetadataProviderCaches();
+  clearReleaseManifests();
   t.onTestFinished(() => {
     clearMetadataProviderCaches();
+    clearReleaseManifests();
     dbOps.updateSettings(originalSettings);
   });
+  return vi.spyOn(http, "get").mockImplementation(async (url, options) => ({
+    status: 200,
+    statusText: "OK",
+    headers: {},
+    data: respond(new URL(url).pathname, options?.query || {}) ?? {},
+  }));
+}
 
-  vi.spyOn(http, "get").mockImplementation(async (url, options) => {
-    const path = new URL(url).pathname;
+test("resolveTrackSearchContext replaces a stale album MBID before resolving duration", async (t) => {
+  stubMetadata(t, (path, params) => {
     if (path === "/v1/search/album") {
       return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: {
-          albums: options?.query?.artist
-            ? [
-                {
-                  id: "wrong-album",
-                  title: "Jet Set Radio",
-                  artistId: "wrong-artist",
-                  artistName: "Vulgar Unicorn",
-                },
-              ]
-            : [
-                {
-                  id: "correct-album",
-                  title: "Jet Set Radio Future Original Sound Tracks",
-                  artistId: "correct-artist",
-                  artistName: "長沼英樹",
-                  releaseDate: "2002-03-20",
-                },
-              ],
-        },
+        albums: params.artist
+          ? [
+              {
+                id: "wrong-album",
+                title: "Jet Set Radio",
+                artistId: "wrong-artist",
+                artistName: "Vulgar Unicorn",
+              },
+            ]
+          : [
+              {
+                id: "correct-album",
+                title: "Jet Set Radio Future Original Sound Tracks",
+                artistId: "correct-artist",
+                artistName: "長沼英樹",
+                releaseDate: "2002-03-20",
+              },
+            ],
       };
     }
     if (path === "/v1/album/wrong-album") {
       return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: {
-          id: "wrong-album",
-          title: "Jet Set Radio",
-          artistId: "wrong-artist",
-          artists: [{ id: "wrong-artist", name: "Vulgar Unicorn" }],
-          releases: [
-            {
-              id: "wrong-release",
-              status: "Official",
-              tracks: [
-                {
-                  title: "I Saw the Messenger of the New God There",
-                  trackPosition: 4,
-                  durationMs: 524773,
-                  recordingId: "wrong-track",
-                },
-              ],
-            },
-          ],
-        },
+        id: "wrong-album",
+        title: "Jet Set Radio",
+        artistId: "wrong-artist",
+        artists: [{ id: "wrong-artist", name: "Vulgar Unicorn" }],
+        releases: [
+          {
+            id: "wrong-release",
+            status: "Official",
+            tracks: [
+              {
+                title: "I Saw the Messenger of the New God There",
+                trackPosition: 4,
+                durationMs: 524773,
+                recordingId: "wrong-track",
+              },
+            ],
+          },
+        ],
       };
     }
     if (path === "/v1/album/correct-album") {
       return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: {
-          id: "correct-album",
-          title: "Jet Set Radio Future Original Sound Tracks",
-          artistId: "correct-artist",
-          artists: [{ id: "correct-artist", name: "長沼英樹", aliases: ["Hideki Naganuma"] }],
-          releaseDate: "2002-03-20",
-          releases: [
-            {
-              id: "correct-release",
-              status: "Official",
-              releaseDate: "2002-03-20",
-              tracks: [
-                {
-                  title: "The Concept of Love",
-                  trackPosition: 1,
-                  durationMs: 222813,
-                  recordingId: "correct-track",
-                },
-              ],
-            },
-          ],
-        },
+        id: "correct-album",
+        title: "Jet Set Radio Future Original Sound Tracks",
+        artistId: "correct-artist",
+        artists: [{ id: "correct-artist", name: "長沼英樹", aliases: ["Hideki Naganuma"] }],
+        releaseDate: "2002-03-20",
+        releases: [
+          {
+            id: "correct-release",
+            status: "Official",
+            releaseDate: "2002-03-20",
+            tracks: [
+              {
+                title: "The Concept of Love",
+                trackPosition: 1,
+                durationMs: 222813,
+                recordingId: "correct-track",
+              },
+            ],
+          },
+        ],
       };
     }
-    return { status: 200, statusText: "OK", headers: {}, data: {} };
+    return null;
   });
 
   const resolved = await resolveTrackSearchContext({
@@ -189,84 +189,63 @@ test("resolveTrackSearchContext replaces a stale album MBID before resolving dur
   assert.deepEqual(resolved.albumTrackTitles, ["The Concept of Love"]);
 });
 
-test("resolveTrackSearchContext preserves a recording from a non-representative edition", async (t: import("vite-plus/test").TestContext) => {
-  const originalSettings = dbOps.getSettings();
-  dbOps.updateSettings({
-    ...originalSettings,
-    integrations: {
-      ...originalSettings.integrations,
-      metadata: {
-        ...originalSettings.integrations.metadata,
-        baseUrl: "https://brainzmash.example.test",
-      },
-    },
-  });
-  clearMetadataProviderCaches();
-  t.onTestFinished(() => {
-    clearMetadataProviderCaches();
-    dbOps.updateSettings(originalSettings);
-  });
-  const get = vi.spyOn(http, "get").mockImplementation(async (url) => {
-    assert.equal(new URL(url).pathname, "/v1/album/b1392450-e666-3926-a536-22c65f834433");
+test("resolveTrackSearchContext preserves a recording from a non-representative edition", async (t) => {
+  const get = stubMetadata(t, (path) => {
+    assert.equal(path, "/v1/album/b1392450-e666-3926-a536-22c65f834433");
     return {
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: {
-        id: "b1392450-e666-3926-a536-22c65f834433",
-        title: "OK Computer",
-        artistId: "earlier-alias-artist",
-        artists: [
-          {
-            id: "earlier-alias-artist",
-            name: "Different Artist",
-            aliases: ["Radiohead"],
-          },
-          { id: "a74b1b7f-71a5-4011-9441-d0b5e4122711", name: "Radiohead" },
-        ],
-        releases: [
-          {
-            id: "ok-computer-representative",
-            status: "Official",
-            tracks: [
-              {
-                id: "airbag-representative-track",
-                recordingId: "airbag-representative-recording",
-                title: "Airbag",
-                trackPosition: 1,
-                durationMs: 287000,
-              },
-              {
-                id: "paranoid-representative-track",
-                recordingId: "paranoid-representative-recording",
-                title: "Paranoid Android",
-                trackPosition: 2,
-                durationMs: 382000,
-              },
-            ],
-          },
-          {
-            id: "ok-computer-remaster",
-            status: "Official",
-            tracks: [
-              {
-                id: "airbag-remaster-track",
-                recordingId: "airbag-remaster-recording",
-                title: "Airbag",
-                trackPosition: 1,
-                durationMs: 288000,
-              },
-              {
-                id: "release-track-from-musicbrainz",
-                recordingId: "recording-from-musicbrainz",
-                title: "Paranoid Android",
-                trackPosition: 2,
-                durationMs: 383000,
-              },
-            ],
-          },
-        ],
-      },
+      id: "b1392450-e666-3926-a536-22c65f834433",
+      title: "OK Computer",
+      artistId: "earlier-alias-artist",
+      artists: [
+        {
+          id: "earlier-alias-artist",
+          name: "Different Artist",
+          aliases: ["Radiohead"],
+        },
+        { id: "a74b1b7f-71a5-4011-9441-d0b5e4122711", name: "Radiohead" },
+      ],
+      releases: [
+        {
+          id: "ok-computer-representative",
+          status: "Official",
+          tracks: [
+            {
+              id: "airbag-representative-track",
+              recordingId: "airbag-representative-recording",
+              title: "Airbag",
+              trackPosition: 1,
+              durationMs: 287000,
+            },
+            {
+              id: "paranoid-representative-track",
+              recordingId: "paranoid-representative-recording",
+              title: "Paranoid Android",
+              trackPosition: 2,
+              durationMs: 382000,
+            },
+          ],
+        },
+        {
+          id: "ok-computer-remaster",
+          status: "Official",
+          tracks: [
+            {
+              id: "airbag-remaster-track",
+              recordingId: "airbag-remaster-recording",
+              title: "Airbag",
+              trackPosition: 1,
+              durationMs: 288000,
+            },
+            {
+              id: "release-track-from-musicbrainz",
+              recordingId: "recording-from-musicbrainz",
+              title: "Paranoid Android",
+              trackPosition: 2,
+              durationMs: 383000,
+            },
+          ],
+        },
+      ],
     };
   });
   const job = {
@@ -289,23 +268,7 @@ test("resolveTrackSearchContext preserves a recording from a non-representative 
   assert.deepEqual(resolved.albumTrackTitles, job.albumTrackTitles);
 });
 
-test("resolveTrackSearchContext learns a track's disc and keeps a known disc for a recording on two discs", async (t: import("vite-plus/test").TestContext) => {
-  const originalSettings = dbOps.getSettings();
-  dbOps.updateSettings({
-    ...originalSettings,
-    integrations: {
-      ...originalSettings.integrations,
-      metadata: {
-        ...originalSettings.integrations.metadata,
-        baseUrl: "https://brainzmash.example.test",
-      },
-    },
-  });
-  clearMetadataProviderCaches();
-  t.onTestFinished(() => {
-    clearMetadataProviderCaches();
-    dbOps.updateSettings(originalSettings);
-  });
+test("resolveTrackSearchContext learns a track's disc and keeps a known disc for a recording on two discs", async (t) => {
   const track = (
     mediumNumber: number,
     trackPosition: number,
@@ -319,28 +282,23 @@ test("resolveTrackSearchContext learns a track's disc and keeps a known disc for
     mediumNumber,
     durationMs: 200000,
   });
-  vi.spyOn(http, "get").mockImplementation(async () => ({
-    status: 200,
-    statusText: "OK",
-    headers: {},
-    data: {
-      id: "sixteen-stone",
-      title: "Sixteen Stone",
-      artistId: "bush",
-      artists: [{ id: "bush", name: "Bush" }],
-      releases: [
-        {
-          id: "deluxe",
-          status: "Official",
-          tracks: [
-            track(1, 1, "Swim", "swim"),
-            track(1, 3, "Bomb", "bomb"),
-            track(2, 1, "Swim", "swim-demo"),
-            track(2, 3, "Bomb", "bomb"),
-          ],
-        },
-      ],
-    },
+  stubMetadata(t, () => ({
+    id: "sixteen-stone",
+    title: "Sixteen Stone",
+    artistId: "bush",
+    artists: [{ id: "bush", name: "Bush" }],
+    releases: [
+      {
+        id: "deluxe",
+        status: "Official",
+        tracks: [
+          track(1, 1, "Swim", "swim"),
+          track(1, 3, "Bomb", "bomb"),
+          track(2, 1, "Swim", "swim-demo"),
+          track(2, 3, "Bomb", "bomb"),
+        ],
+      },
+    ],
   }));
   const resolve = (trackMbid: string, trackNumber: number, discNumber: number | null) =>
     resolveTrackSearchContext({
@@ -372,50 +330,29 @@ test("resolveTrackSearchContext learns a track's disc and keeps a known disc for
   );
 });
 
-test("resolveTrackSearchContext repairs a stored Last.fm release-track ID", async (t: import("vite-plus/test").TestContext) => {
-  const originalSettings = dbOps.getSettings();
-  dbOps.updateSettings({
-    ...originalSettings,
-    integrations: {
-      ...originalSettings.integrations,
-      metadata: {
-        ...originalSettings.integrations.metadata,
-        baseUrl: "https://brainzmash.example.test",
-      },
-    },
-  });
-  clearMetadataProviderCaches();
-  t.onTestFinished(() => {
-    clearMetadataProviderCaches();
-    dbOps.updateSettings(originalSettings);
-  });
-  vi.spyOn(http, "get").mockImplementation(async (url) => {
-    assert.equal(new URL(url).pathname, "/v1/album/legacy-album");
+test("resolveTrackSearchContext repairs a stored Last.fm release-track ID", async (t) => {
+  stubMetadata(t, (path) => {
+    assert.equal(path, "/v1/album/legacy-album");
     return {
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: {
-        id: "legacy-album",
-        title: "ROCKISDEAD",
-        artistId: "legacy-artist",
-        artists: [{ id: "legacy-artist", name: "Dorothy" }],
-        releases: [
-          {
-            id: "legacy-release",
-            status: "Official",
-            tracks: [
-              {
-                id: "be758dcb-9166-4c33-87ff-30ba2d32e501",
-                recordingId: "befc26a0-5403-4d73-b0f8-3f6a6fb0c292",
-                title: "What's Coming To Me",
-                trackPosition: 1,
-                durationMs: 203000,
-              },
-            ],
-          },
-        ],
-      },
+      id: "legacy-album",
+      title: "ROCKISDEAD",
+      artistId: "legacy-artist",
+      artists: [{ id: "legacy-artist", name: "Dorothy" }],
+      releases: [
+        {
+          id: "legacy-release",
+          status: "Official",
+          tracks: [
+            {
+              id: "be758dcb-9166-4c33-87ff-30ba2d32e501",
+              recordingId: "befc26a0-5403-4d73-b0f8-3f6a6fb0c292",
+              title: "What's Coming To Me",
+              trackPosition: 1,
+              durationMs: 203000,
+            },
+          ],
+        },
+      ],
     };
   });
 
@@ -436,7 +373,7 @@ test("resolveTrackSearchContext repairs a stored Last.fm release-track ID", asyn
   assert.equal(resolved.trackMbid, "befc26a0-5403-4d73-b0f8-3f6a6fb0c292");
 });
 
-test("resolveTrackSearchContext drops an unverified stored recording ID", async (t: import("vite-plus/test").TestContext) => {
+test("resolveTrackSearchContext drops an unverified stored recording ID", async (t) => {
   clearMetadataProviderCaches();
   t.onTestFinished(() => clearMetadataProviderCaches());
   vi.spyOn(http, "get").mockImplementation(async () => {
@@ -461,39 +398,6 @@ test("resolveTrackSearchContext drops an unverified stored recording ID", async 
 
   assert.equal(resolved.trackMbid, null);
 });
-
-function stubMetadata(
-  t: import("vite-plus/test").TestContext,
-  respond: (
-    path: string,
-    params: NonNullable<NonNullable<Parameters<typeof http.get>[1]>["query"]>,
-  ) => unknown,
-) {
-  const originalSettings = dbOps.getSettings();
-  dbOps.updateSettings({
-    ...originalSettings,
-    integrations: {
-      ...originalSettings.integrations,
-      metadata: {
-        ...originalSettings.integrations.metadata,
-        baseUrl: "https://brainzmash.example.test",
-      },
-    },
-  });
-  clearMetadataProviderCaches();
-  clearReleaseManifests();
-  t.onTestFinished(() => {
-    clearMetadataProviderCaches();
-    clearReleaseManifests();
-    dbOps.updateSettings(originalSettings);
-  });
-  vi.spyOn(http, "get").mockImplementation(async (url, options) => ({
-    status: 200,
-    statusText: "OK",
-    headers: {},
-    data: respond(new URL(url).pathname, options?.query || {}) ?? {},
-  }));
-}
 
 const artistEntry = (id: string, name: string, extra: { disambiguation?: string } = {}) => ({
   id,
@@ -1363,6 +1267,310 @@ test("an album that lists the track's recording is the track's album whatever th
   const unlisted = await resolveTrackSearchContext({ ...track, trackMbid: "hits-1" });
   assert.equal(unlisted.albumMbid, "hits");
   assert.equal(unlisted.albumName, "Greatest Hits");
+});
+
+test("a download named for another album leaves a Various Artists compilation that also lists the recording", async (t) => {
+  const tameImpala = artistEntry("tame-impala", "Tame Impala");
+  const various = artistEntry(VARIOUS_ARTISTS_MBID, "Various Artists");
+  const dracula = (trackPosition: number) => ({
+    id: `dracula-track-${trackPosition}`,
+    recordingId: "dracula-recording",
+    title: "Dracula",
+    trackPosition,
+    mediumNumber: 1,
+    durationMs: 214000,
+  });
+  const release = (id: string, tracks: ReturnType<typeof dracula>[]) => ({
+    id,
+    status: "Official",
+    tracks,
+  });
+  const compilation = {
+    id: "now-123",
+    title: "Now That's What I Call Music! 123",
+    type: "Album",
+    artistId: various.id,
+    artists: [various, tameImpala],
+    releases: [release("now-123-release", [dracula(7)])],
+  };
+  const album = {
+    id: "deadbeat",
+    title: "Deadbeat",
+    type: "Album",
+    artistId: tameImpala.id,
+    artists: [tameImpala],
+    releases: [release("deadbeat-release", [dracula(1)])],
+  };
+  stubMetadata(t, (path) => {
+    if (path === `/v1/artist/${tameImpala.id}`) {
+      return {
+        ...tameImpala,
+        albums: [
+          {
+            id: "deadbeat",
+            title: "Deadbeat",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "2025-10-17",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/search/album") return { albums: [] };
+    if (path === "/v1/album/now-123") return compilation;
+    if (path === "/v1/album/deadbeat") return album;
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Tame Impala",
+    artistMbid: tameImpala.id,
+    trackName: "Dracula",
+    albumName: "Deadbeat",
+    albumMbid: "now-123",
+    trackMbid: "dracula-recording",
+    durationMs: 214000,
+  });
+
+  assert.equal(resolved.albumMbid, "deadbeat");
+  assert.equal(resolved.albumName, "Deadbeat");
+  assert.equal(resolved.trackMbid, "dracula-recording");
+  assert.equal(resolved.trackNumber, 1);
+  assert.deepEqual(resolved.albumTrackTitles, ["Dracula"]);
+});
+
+test("a download named for another album leaves a compilation credited to the artist", async (t) => {
+  const band = artistEntry("compilation-band", "Compilation Band");
+  const studio = albumEntry("studio", "Clear Computer", band, ["Opening", "Karma"]);
+  const hits = {
+    ...albumEntry("hits", "Greatest Hits", band, ["Karma"]),
+    secondaryTypes: ["Compilation"],
+  };
+  stubMetadata(t, (path) => {
+    if (path === `/v1/artist/${band.id}`) {
+      return {
+        ...band,
+        albums: [
+          {
+            id: "studio",
+            title: "Clear Computer",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "1997-05-21",
+          },
+          {
+            id: "hits",
+            title: "Greatest Hits",
+            type: "Album",
+            secondaryTypes: ["Compilation"],
+            firstReleaseDate: "2005-01-01",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/search/album") return { albums: [] };
+    if (path === "/v1/album/hits") return hits;
+    if (path === "/v1/album/studio") return studio;
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Compilation Band",
+    artistMbid: band.id,
+    trackName: "Karma",
+    albumName: "Clear Computer",
+    albumMbid: "hits",
+    trackMbid: "hits-1",
+    durationMs: 200000,
+  });
+
+  assert.equal(resolved.albumMbid, "studio");
+  assert.equal(resolved.albumName, "Clear Computer");
+  assert.equal(resolved.trackMbid, "studio-2");
+  assert.equal(resolved.trackNumber, 2);
+});
+
+test("a download named for the studio album leaves a live release that also lists the recording", async (t) => {
+  const band = artistEntry("live-band", "Live Band");
+  const song = (id: string) => ({
+    id: `${id}-track`,
+    recordingId: "live-recording",
+    title: "Live Song",
+    trackPosition: 1,
+    mediumNumber: 1,
+    durationMs: 180000,
+  });
+  const live = {
+    id: "live-at-somewhere",
+    title: "Live at Somewhere",
+    type: "Album",
+    secondaryTypes: ["Live"],
+    artistId: band.id,
+    artists: [band],
+    releases: [{ id: "live-release", status: "Official", tracks: [song("live")] }],
+  };
+  const studio = {
+    id: "studio-album",
+    title: "Studio Album",
+    type: "Album",
+    secondaryTypes: [],
+    artistId: band.id,
+    artists: [band],
+    releases: [{ id: "studio-release", status: "Official", tracks: [song("studio")] }],
+  };
+  stubMetadata(t, (path) => {
+    if (path === `/v1/artist/${band.id}`) {
+      return {
+        ...band,
+        albums: [
+          {
+            id: "studio-album",
+            title: "Studio Album",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "2020-01-01",
+          },
+          {
+            id: "live-at-somewhere",
+            title: "Live at Somewhere",
+            type: "Album",
+            secondaryTypes: ["Live"],
+            firstReleaseDate: "2021-01-01",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/search/album") return { albums: [] };
+    if (path === "/v1/album/live-at-somewhere") return live;
+    if (path === "/v1/album/studio-album") return studio;
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Live Band",
+    artistMbid: band.id,
+    trackName: "Live Song",
+    albumName: "Studio Album",
+    albumMbid: "live-at-somewhere",
+    trackMbid: "live-recording",
+    durationMs: 180000,
+  });
+
+  assert.equal(resolved.albumMbid, "studio-album");
+  assert.equal(resolved.albumName, "Studio Album");
+  assert.equal(resolved.trackMbid, "live-recording");
+});
+
+const vaCompilation = (
+  id: string,
+  title: string,
+  artist: ReturnType<typeof artistEntry>,
+  track: { title: string; recordingId: string },
+) => {
+  const various = artistEntry(VARIOUS_ARTISTS_MBID, "Various Artists");
+  return {
+    id,
+    title,
+    type: "Album",
+    artistId: various.id,
+    artists: [various, artist],
+    releases: [
+      {
+        id: `${id}-release`,
+        status: "Official",
+        tracks: [
+          {
+            id: `${track.recordingId}-track`,
+            recordingId: track.recordingId,
+            title: track.title,
+            trackPosition: 7,
+            mediumNumber: 1,
+            durationMs: 214000,
+          },
+        ],
+      },
+    ],
+  };
+};
+
+test("a download keeps the recording ID a compilation verified when the source album cannot be found", async (t) => {
+  const band = artistEntry("lost-band", "Lost Band");
+  const compilation = vaCompilation("lost-hits", "Lost Hits 2025", band, {
+    title: "Lost Song",
+    recordingId: "lost-recording",
+  });
+  stubMetadata(t, (path) => {
+    if (path === `/v1/artist/${band.id}`) return { ...band, albums: [] };
+    if (path === "/v1/search/album") return { albums: [] };
+    if (path === "/ws/2/release-group") return { "release-groups": [] };
+    if (path === "/v1/album/lost-hits") return compilation;
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Lost Band",
+    artistMbid: band.id,
+    trackName: "Lost Song",
+    albumName: "Lost Album",
+    albumMbid: "lost-hits",
+    trackMbid: "lost-recording",
+    durationMs: 214000,
+  });
+
+  assert.equal(resolved.albumMbid, null);
+  assert.equal(resolved.albumName, "Lost Album");
+  assert.equal(resolved.trackMbid, "lost-recording");
+  assert.equal(resolved.metadataUnreachable, undefined);
+});
+
+test("a download keeps the recording ID a compilation verified when the source album has no tracklist", async (t) => {
+  const artist = artistEntry("single-band", "Single Band");
+  const compilation = vaCompilation("single-hits", "Single Hits 2025", artist, {
+    title: "Single Song",
+    recordingId: "single-recording",
+  });
+  const single = {
+    id: "single-song-single",
+    title: "Single Song",
+    type: "Single",
+    artistId: artist.id,
+    artists: [artist],
+    releases: [],
+  };
+  stubMetadata(t, (path) => {
+    if (path === `/v1/artist/${artist.id}`) {
+      return {
+        ...artist,
+        albums: [
+          {
+            id: "single-song-single",
+            title: "Single Song",
+            type: "Single",
+            secondaryTypes: [],
+            firstReleaseDate: "2025-09-12",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/search/album") return { albums: [] };
+    if (path === "/v1/album/single-hits") return compilation;
+    if (path === "/v1/album/single-song-single") return single;
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Single Band",
+    artistMbid: artist.id,
+    trackName: "Single Song",
+    albumName: "Single Song",
+    albumMbid: "single-hits",
+    trackMbid: "single-recording",
+    durationMs: 214000,
+  });
+
+  assert.equal(resolved.albumMbid, "single-song-single");
+  assert.equal(resolved.albumName, "Single Song");
+  assert.equal(resolved.trackMbid, "single-recording");
 });
 
 const deezerSong = (title: string, duration?: number, artist = "Artist") => ({

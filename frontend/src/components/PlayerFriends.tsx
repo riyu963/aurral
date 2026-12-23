@@ -8,6 +8,7 @@ import RelativeTime from "./RelativeTime";
 import StatePanel from "./StatePanel";
 import TooltipButton from "./TooltipButton";
 import { ModalShell } from "./PlaylistModals";
+import { useFriends } from "../hooks/useFriends";
 import { useLounge } from "../contexts/LoungeContext";
 
 const LoungeFriendsBanner = lazy(() =>
@@ -52,17 +53,6 @@ export function useLocalPeople(enabled = true, live = false) {
   });
 }
 
-export function useFriends(enabled = true, live = false) {
-  const { user } = useAuth();
-  return useQuery({
-    queryKey: queryKeys.friends(user?.id),
-    queryFn: ({ signal }) => parseResponse(hubLinkClient.friends.$get({}, { init: { signal } })),
-    staleTime: 0,
-    refetchInterval: live ? LIVE_MS : false,
-    enabled,
-  });
-}
-
 export function useHubLink(enabled = true) {
   const { user } = useAuth();
   return useQuery({
@@ -80,7 +70,6 @@ export function useFriendActions() {
   const queryClient = useQueryClient();
   const settle = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.friends(user?.id) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(user?.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.hubProfiles(user?.id) });
   };
   const add = useMutation({
@@ -191,7 +180,7 @@ function HubPanel({
     <StatePanel
       icon={<Users />}
       title="Friends are off"
-      message="An admin turned off aurral.org accounts on this server."
+      message="An admin turned off Aurral accounts on this server."
     />
   ) : (
     <StatePanel
@@ -204,7 +193,7 @@ function HubPanel({
       message={
         data.state === "broken"
           ? "Relink to see your friends."
-          : "Link an aurral.org account to add friends and see what they're playing."
+          : "Link an Aurral account to add friends and see what they're playing."
       }
     >
       <SettingsLink to="profile" className="btn btn-secondary">
@@ -386,7 +375,7 @@ export default function PlayerFriends({
   onManage: () => void;
   onJoinedLounge?: () => void;
 }) {
-  const friends = useFriends(true, true);
+  const friends = useFriends();
   const people = useLocalPeople(true, true);
   const className = `player-friends player-friends--${variant}`;
   const linked = friends.data?.state === "linked" ? friends.data : null;
@@ -459,7 +448,7 @@ export function FriendsDialog({ open, onClose }: { open: boolean; onClose: () =>
             autoComplete="off"
             spellCheck={false}
             maxLength={21}
-            autoFocus
+            autoFocus={!lists?.incoming.length}
           />
           <button type="submit" className="btn btn-primary" disabled={busy || !handle.trim()}>
             Add

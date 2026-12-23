@@ -1,4 +1,7 @@
+import { relatedTracks } from "../../eden/metadata/search.ts";
+import { tourFor } from "../../eden/metadata/shows.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,8 +23,14 @@ import {
 } from "../../backend/services/apiClients/youtube.ts";
 import { implausibleBitrateKbps } from "../../backend/services/trackMatching/candidateNormalizer.ts";
 import { loadCatalogue } from "../../eden/catalogue/catalogue.ts";
-import { writeSilentFlac } from "../../eden/library/flac.ts";
-import { LOSSY_LABEL, planLibrary, planWorld, worldSongId } from "../../eden/library/generate.ts";
+import { writeFlac } from "../../eden/library/flac.ts";
+import {
+  LOSSY_LABEL,
+  planLibrary,
+  planWorld,
+  trackFileName,
+  worldSongId,
+} from "../../eden/library/generate.ts";
 import { createAuthority, hostIssuer } from "../../eden/outside/certificates.ts";
 import {
   LARGE_PLAYLIST_ID,
@@ -30,6 +39,13 @@ import {
 } from "../../eden/outside/deezer.ts";
 import { outsideByHost } from "../../eden/outside/index.ts";
 import { indexMusic } from "../../eden/outside/music.ts";
+import { buildPlaylistPools } from "../../eden/metadata/playlistPools.ts";
+import {
+  playlistIndexSchema,
+  publishedTracksSchema,
+  playlistPoolSchema,
+  relatedTrackSchema,
+} from "../../backend/services/providers/metadataMappers.ts";
 
 const folder = mkdtempSync(path.join(tmpdir(), "aurral-eden-"));
 afterAll(() => rmSync(folder, { recursive: true, force: true }));
@@ -45,7 +61,7 @@ const ask = (address: string) => {
 test("a generated track is a FLAC of the exact length that passes the download check", async () => {
   const file = path.join(folder, "track.flac");
   const durationMs = 251_426;
-  writeSilentFlac(file, {
+  writeFlac(file, {
     durationMs,
     tags: {
       TITLE: "Everything in Its Right Place",
@@ -64,6 +80,23 @@ test("a generated track is a FLAC of the exact length that passes the download c
   );
 });
 
+test("an audible fixture decodes to the tagged length with non-silent samples", () => {
+  const file = path.join(folder, "tone.flac");
+  writeFlac(file, { durationMs: 1250, frequency: 330, tags: {} });
+  const pcm = execFileSync("ffmpeg", [
+    "-v",
+    "error",
+    "-xerror",
+    "-i",
+    file,
+    "-f",
+    "s16le",
+    "pipe:1",
+  ]);
+  assert.equal(pcm.length, 44_100 * 1.25 * 2 * 2);
+  assert.ok(pcm.some((sample) => sample !== 0));
+});
+
 test("the world offers only albums the Library lacks, the same ones on every run", () => {
   const owned = new Set(planLibrary(catalogue).map((tracks) => tracks[0]?.album.id));
   const world = planWorld(catalogue);
@@ -78,6 +111,10 @@ test("the world offers only albums the Library lacks, the same ones on every run
     planWorld(catalogue).map((release) => release.name),
     world.map((release) => release.name),
   );
+  const scene = world.find((release) => release.tracks[0]?.album.title === "Get Ready");
+  const song = scene?.tracks.find(({ track }) => track.trackname === "Slow Jam");
+  assert.ok(song);
+  assert.equal(trackFileName(song, "flac"), "06-new_order-slow_jam.flac");
   const lossy = world.filter((release) => release.name.endsWith(LOSSY_LABEL));
   assert.equal(lossy.length, 1);
   assert.equal(world.at(-1), lossy[0]);
@@ -98,6 +135,40 @@ test("the certificate authority issues a certificate for the host a client asks 
 });
 
 test("the outside stand-ins answer in the shapes Aurral's clients read", async () => {
+  const artist = music.popular.find((entry) => entry.name === "Radiohead");
+  assert.ok(artist);
+  assert.ok(
+    tourFor(artist).some((show) => show.city === "Portland" && show.artists[0]?.mbid === artist.id),
+  );
+  const retired = music.popular.find((entry) => entry.name === "The Beatles");
+  assert.ok(retired);
+  assert.deepEqual(tourFor(retired), []);
+  assert.ok(artist.image);
+  assert.ok(tourFor(artist).every((show) => show.image === artist.image));
+  assert.partialDeepStrictEqual(ask("https://api.zippopotam.us/us/94103"), {
+    places: [{ "place name": "San Francisco", "state abbreviation": "CA" }],
+  });
+  const documents = buildPlaylistPools(music, () => null);
+  const { pools, editions, membership } = documents;
+  const index = v.parse(playlistIndexSchema, documents);
+  assert.ok(index.playlists.some(({ decade }) => decade));
+  for (const { id, version, decade } of index.playlists) {
+    const doc = v.parse(publishedTracksSchema(version), editions.get(id + "/" + version[0]));
+    for (const { artistId, year } of doc.tracks) {
+      assert.equal(membership.get(artistId.slice(0, 2))?.[artistId]?.[id], version);
+      if (decade) assert.ok(year && year >= decade && year < decade + 10);
+    }
+  }
+  for (const { key, artists } of index.genres) {
+    const pool = v.parse(playlistPoolSchema, pools.get(key));
+    assert.equal(pool.artists.length, artists);
+    assert.ok(
+      pool.artists.every(({ tracks }) =>
+        tracks.every(({ albumId }) => !catalogue.albums.get(albumId)?.secondarytypes?.length),
+      ),
+    );
+  }
+
   const artists = v.parse(
     v.object({ data: v.array(deezerArtistSchema) }),
     ask("https://api.deezer.com/search/artist?q=radiohead"),
@@ -174,4 +245,13 @@ test("Eden serves a paginated Deezer playlist larger than 5,000 tracks", () => {
   const last = v.parse(deezerPageSchema, ask(`${start}&index=5000`));
   assert.equal(last.data.length, 1);
   assert.equal(last.next, undefined);
+});
+
+test("related recordings include album neighbors and other artists in the metadata format", () => {
+  const seed = music.hits[0]!;
+  const tracks = v.parse(v.array(relatedTrackSchema), relatedTracks(music, seed.id));
+  assert.ok(tracks.some((track) => track.albumId === seed.album.id));
+  assert.ok(tracks.some((track) => track.artistId !== seed.artist.id));
+  assert.ok(tracks.every((track) => track.recordingId !== seed.id));
+  assert.deepEqual(relatedTracks(music, "missing"), []);
 });

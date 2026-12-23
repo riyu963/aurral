@@ -6,7 +6,8 @@ import { resolveAuthenticatedApiAssetUrl } from "../../../utils/api/core.ts";
 import { artistListeningQueryOptions } from "../../../utils/api/endpoints/artists.ts";
 import { normalizeStreamQueueTrack } from "../../../utils/audioQueue";
 import { getReleaseGroupCoverUrl, type ReleaseGroup } from "../utils";
-import { ArtistTrackRow } from "./ArtistTrackRow";
+import { TrackList } from "../../../components/TrackList";
+import { useSongMenu, useSongSelectionMenu } from "../../../components/TrackActions";
 
 const WEEK_MS = 7 * 86_400_000;
 const MIN_ACTIVE_WEEKS = 8;
@@ -107,14 +108,30 @@ export function ArtistDetailsListening({
   const { data } = useQuery(artistListeningQueryOptions(mbid, artistName));
   const { playTrack, togglePlayPause, matchesSource, currentTrack, isPlaying, isLoading } =
     useAudioQueue();
+  const songMenu = useSongMenu();
+  const selectSongs = useSongSelectionMenu();
   const listening = data?.listening;
   if (!listening) return null;
 
   const source = { type: "artist-listening", id: mbid, label: artistName };
   const fromHere = matchesSource(source);
-  const queue = listening.topTracks.flatMap((track) =>
-    track.queueTrack ? [normalizeStreamQueueTrack(track.queueTrack)] : [],
-  );
+  const picks = listening.topTracks.map((track) => {
+    const id = track.queueTrack?.id ?? track.title;
+    return {
+      key: id,
+      track,
+      song: {
+        ...track.queueTrack,
+        id,
+        artistName,
+        artistMbid: mbid,
+        albumName: track.album,
+        trackName: track.title,
+      },
+      queueTrack: track.queueTrack ? normalizeStreamQueueTrack(track.queueTrack) : null,
+    };
+  });
+  const queue = picks.flatMap((pick) => pick.queueTrack ?? []);
   const coverFor = (album: string | null) => {
     const match = album
       ? releaseGroups.find(
@@ -155,33 +172,34 @@ export function ArtistDetailsListening({
           <WeekStrip weeks={listening.weeks} since={listening.weeksSince} />
         ) : null}
       </div>
-      <div className="artist-tracks" role="list" aria-label={`Your top ${artistName} tracks`}>
-        {listening.topTracks.map((track, index) => {
-          const entry = track.queueTrack ? normalizeStreamQueueTrack(track.queueTrack) : null;
-          const active = Boolean(entry && fromHere && currentTrack?.id === entry.id);
-          return (
-            <ArtistTrackRow
-              key={track.title}
-              number={index + 1}
-              title={track.title}
-              subtitle={track.album}
-              artwork={
+      <TrackList
+        label={`Your top ${artistName} tracks`}
+        variant="compact"
+        rows={picks.map(({ track, song, queueTrack: entry }, index) => {
+          const active = !!entry && fromHere && currentTrack?.id === entry.id;
+          return {
+            key: song.id,
+            number: index + 1,
+            title: track.title,
+            subtitle: track.album,
+            cover: {
+              src:
                 resolveAuthenticatedApiAssetUrl(track.queueTrack?.artworkUrl) ||
-                coverFor(track.album) ||
-                null
-              }
-              duration={plural(track.plays, "play")}
-              active={active}
-              playing={active && (isPlaying || isLoading)}
-              onPlay={
-                entry
-                  ? () => (active ? togglePlayPause() : playTrack(entry, { source, queue }))
-                  : null
-              }
-            />
-          );
+                coverFor(track.album),
+              label: track.album,
+            },
+            time: plural(track.plays, "play"),
+            active,
+            playing: active && (isPlaying || isLoading),
+            onPlay: entry
+              ? () => (active ? togglePlayPause() : playTrack(entry, { source, queue }))
+              : null,
+            libraryTrackId: song.libraryTrackId,
+            ...songMenu(song, entry, source),
+          };
         })}
-      </div>
+        selectionMenu={selectSongs(picks, source)}
+      />
     </section>
   );
 }

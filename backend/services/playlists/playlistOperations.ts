@@ -1,10 +1,12 @@
+import { browseCoverSchema } from "../discovery/browseCoverSchema.ts";
 import { researchLibraryAlbum } from "../libraryAlbumResearchService.ts";
 import { db } from "../../config/db-sqlite.ts";
 import { DEFAULT_FLOW_SIZE } from "../../../lib/flows.ts";
 import { randomUUID } from "crypto";
 import * as v from "valibot";
 import { asAppError } from "../../../lib/errors.ts";
-import { dbOps, userOps } from "../../db/helpers/index.ts";
+import { ownerCan, playlistDownload } from "../downloadJobs/playlistOwnerStatus.ts";
+import { dbOps } from "../../db/helpers/index.ts";
 import {
   recordFlowGenerationStarted,
   recordFlowTracksGenerated,
@@ -121,12 +123,6 @@ const filterBlockedPlaylistTracks = <T extends ArtistMatchFields>(
 ) => {
   if (ownerUserId == null) return tracks;
   return filterBlockedArtistsForUser(String(ownerUserId), tracks);
-};
-
-const isOwnerActive = (ownerUserId: unknown) => {
-  if (ownerUserId == null) return true;
-  const owner = userOps.getUserById(Number(ownerUserId));
-  return owner?.status === "active";
 };
 
 type OperationPayload = Record<string, unknown>;
@@ -269,7 +265,8 @@ function validateFlowRunState(
   const flow = flowPlaylistConfig.getFlow(safeFlowId);
   if (!flow) return { outcome: { missing: true } };
   if (Boolean(requireEnabled) && flow.enabled !== true) return { outcome: { skipped: true } };
-  if (!isOwnerActive(flow.ownerUserId)) return { outcome: { skipped: true, inactiveOwner: true } };
+  if (!ownerCan(flow.ownerUserId, "accessFlows"))
+    return { outcome: { skipped: true, inactiveOwner: true } };
   return { flow };
 }
 
@@ -328,7 +325,10 @@ async function runFlowSeed({
         if (!isLatestPlaylistOperationToken(tokenScope, token)) {
           return { cancelled: true };
         }
-        const autoDownload = checked.flow.autoDownload && isAnyDownloadSourceConfigured();
+        const autoDownload =
+          checked.flow.autoDownload &&
+          ownerCan(checked.flow.ownerUserId, "accessFlows", true) &&
+          isAnyDownloadSourceConfigured();
         const seeded = await flowSeedingWorker().seedFlowRun(safeFlowId, checked.flow, {
           size: effectiveSize,
           plan: preparedPlan,
@@ -367,7 +367,9 @@ async function runFlowSeed({
 
 async function downloadSavedFlowTracks({ flowId }: OperationPayload = {}) {
   const safeFlowId = String(flowId || "").trim();
-  if (!flowPlaylistConfig.getFlow(safeFlowId)) return { missing: true };
+  const flow = flowPlaylistConfig.getFlow(safeFlowId);
+  if (!flow) return { missing: true };
+  if (!ownerCan(flow.ownerUserId, "accessFlows", true)) return { skipped: true };
   let queued = 0;
   for (const job of downloadTracker.getByPlaylistType(safeFlowId)) {
     if (job.status !== "saved" || !downloadTracker.setPending(job.id, null)) continue;
@@ -448,16 +450,11 @@ function afterTracksLinked(
   playlistId: string,
   {
     queuedJobIds,
-    reusedJobIds,
     reusedCount,
-  }: Pick<
-    Awaited<ReturnType<typeof linkTracksToLibrary>>,
-    "queuedJobIds" | "reusedJobIds" | "reusedCount"
-  >,
+  }: Pick<Awaited<ReturnType<typeof linkTracksToLibrary>>, "queuedJobIds" | "reusedCount">,
   reason: string,
 ) {
   playlistManager.requestPlaylistSync([playlistId]);
-  if (reusedJobIds.length > 0) playlistManager.scheduleScanLibrary();
   recordPlaylistHistory(playlistId, {
     tracksQueued: queuedJobIds.length,
     tracksReused: reusedCount,
@@ -478,7 +475,7 @@ async function createStaticPlaylist(payload: OperationPayload = {}) {
   );
   const linked = await linkTracksToLibrary(allowedTracks, {
     startedByPlaylist: safePlaylistId,
-    download: payload.downloadMissing !== false,
+    ...playlistDownload(ownerUserId, payload.downloadMissing !== false),
   });
   let playlist;
   try {
@@ -499,8 +496,10 @@ async function createStaticPlaylist(payload: OperationPayload = {}) {
     await discardLibraryJobs(linked.createdJobIds);
     throw error;
   }
-  const initialArtworkUrl = typeof payload.artworkUrl === "string" ? payload.artworkUrl : null;
-  await playlistManager.ensurePlaylistArtwork(safePlaylistId, initialArtworkUrl);
+  await playlistManager.ensurePlaylistArtwork(safePlaylistId, {
+    artworkUrl: typeof payload.artworkUrl === "string" ? payload.artworkUrl : null,
+    browseCover: v.is(browseCoverSchema, payload.browseCover) ? payload.browseCover : undefined,
+  });
   if (linked.tracks.length > 0) afterTracksLinked(safePlaylistId, linked, "static-playlist-create");
   else playlistManager.requestPlaylistSync([safePlaylistId]);
   return {
@@ -533,7 +532,10 @@ async function appendStaticPlaylistTracks({
   if (tracksToAdd.length === 0) {
     return { success: true, playlist, tracksQueued: 0, tracksReused: 0, jobIds: [] };
   }
-  const linked = await linkTracksToLibrary(tracksToAdd, { startedByPlaylist: safePlaylistId });
+  const linked = await linkTracksToLibrary(tracksToAdd, {
+    startedByPlaylist: safePlaylistId,
+    ...playlistDownload(actorUserId ?? playlist.ownerUserId),
+  });
   const updatedPlaylist = await withPlaylistMutationLock(safePlaylistId, () =>
     linked.commit(() =>
       flowPlaylistConfig.appendStaticPlaylistTracks(
@@ -696,6 +698,8 @@ function assertStaticPlaylistUpdateAllowed(
 async function applyStaticPlaylistUpdateInsideLock({
   safePlaylistId,
   safeName,
+  description,
+  recordHistory,
   normalizedTracks,
   hasNameUpdate,
   hasTracksUpdate,
@@ -706,6 +710,8 @@ async function applyStaticPlaylistUpdateInsideLock({
 }: {
   safePlaylistId: string;
   safeName: string;
+  description?: string | null;
+  recordHistory?: boolean;
   normalizedTracks: PlaylistTrack[];
   hasNameUpdate: boolean;
   hasTracksUpdate: boolean;
@@ -718,12 +724,15 @@ async function applyStaticPlaylistUpdateInsideLock({
   if (!lockedPlaylist) return null;
   if (mergeImportSource && !isSyncedStaticPlaylist(lockedPlaylist)) return null;
   const lockedImportSource = lockedPlaylist.importSource;
-  const metadata = buildStaticPlaylistMetadataPatch(lockedImportSource, safeName, {
-    hasNameUpdate,
-    hasImportSourceUpdate,
-    mergeImportSource,
-    importSourcePatch,
-  });
+  const metadata = {
+    ...buildStaticPlaylistMetadataPatch(lockedImportSource, safeName, {
+      hasNameUpdate,
+      hasImportSourceUpdate,
+      mergeImportSource,
+      importSourcePatch,
+    }),
+    ...(mergeImportSource ? { sourceDescription: description } : { description, recordHistory }),
+  };
   assertStaticPlaylistUpdateAllowed(lockedPlaylist, metadata, {
     hasTracksUpdate,
     hasImportSourceUpdate,
@@ -742,7 +751,10 @@ async function applyStaticPlaylistUpdateInsideLock({
   );
   const linked = await linkTracksToLibrary(
     normalizedTracks.filter((_, index) => !assigned.has(index)),
-    { startedByPlaylist: safePlaylistId },
+    {
+      startedByPlaylist: safePlaylistId,
+      ...playlistDownload(lockedPlaylist.ownerUserId),
+    },
   );
   onCreatedJobIds(linked.createdJobIds);
   const nextTracks = combineAssignedAndLinkedTracks(normalizedTracks, assigned, linked.tracks);
@@ -774,7 +786,6 @@ async function finalizeStaticPlaylistUpdate(
   await releaseLibraryJobs(safePlaylistId, removedJobIds, { dropFiles });
   const tracksQueued = linked?.queuedJobIds.length ?? 0;
   playlistManager.requestPlaylistSync([safePlaylistId]);
-  if (linked?.reusedJobIds.length) playlistManager.scheduleScanLibrary();
   if (tracksQueued > 0) recordPlaylistHistory(safePlaylistId, { tracksQueued });
   schedulePlaylistMbidEnrichment(safePlaylistId, {
     reason: hasTracksUpdate ? "static-playlist-track-update" : "static-playlist-update",
@@ -801,6 +812,8 @@ async function updateStaticPlaylistLocked(payload: OperationPayload = {}) {
     applyStaticPlaylistUpdateInsideLock({
       safePlaylistId,
       safeName,
+      description: v.parse(v.nullish(v.string()), payload.description),
+      recordHistory: v.parse(v.optional(v.boolean()), payload.recordHistory),
       normalizedTracks,
       hasNameUpdate,
       hasTracksUpdate,
@@ -856,9 +869,41 @@ async function deleteStaticPlaylistTrack({ playlistId, jobId }: OperationPayload
   return { success: true, playlist, removedJobId: safeJobId };
 }
 
+export async function setSmartOrganize(
+  playlistId: string,
+  enabled: boolean,
+  undo?: { updatedAt: number; membershipIds: string[] },
+) {
+  return withPlaylistMutationLock(playlistId, () => {
+    const current = flowPlaylistConfig.getStaticPlaylist(playlistId, true);
+    if (!current) return null;
+    if (
+      isSyncedStaticPlaylist(current) ||
+      (undo && (enabled || !current.smartOrganize || current.updatedAt !== undo.updatedAt))
+    ) {
+      return { conflict: true } as const;
+    }
+    if (current.smartOrganize === enabled) return { success: true } as const;
+    const tracks = undo
+      ? reorderInPlace(current.tracks, (track) => track.membershipId, undo.membershipIds)
+      : current.tracks;
+    const saved = flowPlaylistConfig.savePlaylistOrder(current, enabled, tracks);
+    playlistManager.requestPlaylistSync([playlistId]);
+    return {
+      success: true,
+      ...(enabled && {
+        undo: {
+          updatedAt: saved.updatedAt,
+          membershipIds: current.tracks.map((track) => track.membershipId),
+        },
+      }),
+    } as const;
+  });
+}
+
 export async function reorderStaticPlaylistTracks(playlistId: string, jobIds: string[]) {
   const playlist = await withPlaylistMutationLock(playlistId, () => {
-    const current = flowPlaylistConfig.getStaticPlaylist(playlistId);
+    const current = flowPlaylistConfig.getStaticPlaylist(playlistId, true);
     if (!current) return null;
     if (isSyncedStaticPlaylist(current)) {
       throw new Error("This playlist is synced. Stop syncing to edit its tracks.");
@@ -869,7 +914,7 @@ export async function reorderStaticPlaylistTracks(playlistId: string, jobIds: st
       jobIds,
     );
     if (tracks.every((track, index) => track === current.tracks[index])) return current;
-    return flowPlaylistConfig.updateStaticPlaylist(playlistId, { tracks });
+    return flowPlaylistConfig.savePlaylistOrder(current, current.smartOrganize, tracks);
   });
   if (playlist) playlistManager.requestPlaylistSync([playlistId]);
   return playlist;

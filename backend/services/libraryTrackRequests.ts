@@ -1,5 +1,8 @@
 import { db } from "../config/db-sqlite.ts";
-import { recordTrackJobQueued } from "./aurralHistoryService.ts";
+import { dbOps } from "../db/helpers/index.ts";
+import type { RequestUser } from "../middleware/requestUser.ts";
+import { jobActionsFor } from "./downloadJobs/jobAccess.ts";
+import { recordTrackJobQueued, requesterFromMetadata, stableId } from "./aurralHistoryService.ts";
 import { clearTrackMonitoringExclusion } from "./monitoringStore.ts";
 import {
   downloadTracker,
@@ -14,6 +17,31 @@ import { keepInLibrary } from "./playlists/playlistLibrary.ts";
 import { downloadWorker } from "./downloadJobs/downloadWorker.ts";
 import { reuseTrackForPlaylist } from "./downloadJobs/fileReuse.ts";
 import { libraryManager } from "./libraryManager.ts";
+
+export function libraryDownloadIssues(user: RequestUser) {
+  const issues = downloadTracker.getLibraryIssues();
+  const history =
+    user.role === "admin"
+      ? null
+      : dbOps.getAurralHistoryByIds(issues.map((row) => stableId("track_download", row.id)));
+  return issues.map((row) => {
+    const { canControl, canReview } = jobActionsFor(
+      user,
+      { id: row.id, playlistType: "library", playlistId: "library" },
+      () =>
+        requesterFromMetadata(history?.get(stableId("track_download", row.id))?.metadata)?.userId,
+    );
+    return {
+      mbid: row.track_mbid,
+      artistName: row.artist_name,
+      trackName: row.track_name,
+      albumMbid: row.album_mbid,
+      albumName: row.album_name,
+      status: row.status,
+      jobId: (row.status === "blocked" ? canReview : canControl) ? row.id : null,
+    };
+  });
+}
 
 const libraryTrackStmt = db.prepare("SELECT 1 FROM library_tracks WHERE mbid = ? LIMIT 1");
 
@@ -41,14 +69,18 @@ function jobMatchesAlbumScope(
   return true;
 }
 
-export function findQueuedLibraryTrackJob({
-  artistName,
-  trackName,
-  trackMbid = null,
-  albumMbid = null,
-  albumName = null,
-}: Pick<DownloadTrackInput, "artistName" | "trackName" | "trackMbid" | "albumMbid" | "albumName">) {
+export function findQueuedLibraryTrackJob(
+  {
+    artistName,
+    trackName,
+    trackMbid = null,
+    albumMbid = null,
+    albumName = null,
+  }: Pick<DownloadTrackInput, "artistName" | "trackName" | "trackMbid" | "albumMbid" | "albumName">,
+  { includeCancelled = true } = {},
+) {
   const match = downloadTracker.getPlaylistSummaries("library", UNFINISHED_STATUSES).find((job) => {
+    if (!includeCancelled && job.status === "cancelled") return false;
     const sameTrack = trackMbid
       ? job.trackMbid === trackMbid
       : sameText(job.artistName, artistName) && sameText(job.trackName, trackName);
@@ -116,6 +148,7 @@ function reuseOrRecordExistingTrackJob(
     automatic
       ? { artistName: track.artistName, trackName: track.trackName, trackMbid: track.trackMbid }
       : track,
+    { includeCancelled: automatic },
   );
   if (!existingJob) return null;
   if (existingJob.status === "saved") {
@@ -133,6 +166,7 @@ function isTrackAlreadyOwned(track: DownloadTrackInput, automatic: boolean) {
     artistName: track.artistName,
     trackName: track.trackName,
     ...(!automatic && {
+      source: "local",
       albumMbid: track.albumMbid,
       releaseMbid: track.releaseMbid,
       albumName: track.albumName,

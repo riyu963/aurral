@@ -106,6 +106,7 @@ test("a download whose audio doesn't match its stored MD5 fails validation, thou
     request: { artistName: "Pink Noise", trackName: "Noise", durationMs: 4000 },
     filePath: file,
     source: "slskd",
+    options: { manualSelection: true },
   });
   assert.equal(validation.decision, POST_DOWNLOAD_DECISIONS.FAILED);
   assert.match(String(validation.reason), /doesn't match the file's own checksum/);
@@ -118,4 +119,15 @@ test("a download is checked again only once its file changes", async () => {
   await writeFile(file, flipByte(encoded.get(".flac")!));
   await utimes(file, new Date(), new Date(Date.now() + 5000));
   assert.equal((await checkDownloadedAudio(file)).status, "corrupt");
+});
+
+test("simultaneous checks of one file share one check", async () => {
+  const file = path.join(folder, "shared.flac");
+  await writeFile(file, encoded.get(".flac")!);
+  const [first, second] = await Promise.all([
+    checkDownloadedAudio(file),
+    checkDownloadedAudio(file),
+  ]);
+  assert.equal(first.status, "clean");
+  assert.equal(first, second);
 });

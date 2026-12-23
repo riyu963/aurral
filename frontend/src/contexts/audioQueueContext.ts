@@ -1,9 +1,11 @@
+import type { SmartRepeatView } from "../utils/smartRepeat/player.ts";
 import { createContext, useContext } from "react";
 import type {
   ArtworkTarget,
   LibraryQueueSpec,
   QueueEntry,
   QueueSource,
+  QueueTrack,
   QueueTrackInput,
   RadioSeed,
   RepeatMode,
@@ -55,6 +57,7 @@ export type AudioVolumeValue = {
 
 export type AudioQueueActionsValue = Pick<
   AudioQueueValue,
+  | "capturePlayback"
   | "getPosition"
   | "getBufferedEnd"
   | "subscribeSeek"
@@ -87,6 +90,8 @@ export type AudioQueueActionsValue = Pick<
 >;
 
 export type AudioQueueValue = {
+  playDownloaded?: (track: QueueTrack, fromEntryId: string | null) => void;
+  promotePreview?: (entryId: string, track: QueueTrack) => void;
   queue: QueueEntry[];
   upcoming: { index: number; track: QueueEntry }[];
   currentTrack: QueueEntry | null;
@@ -100,6 +105,7 @@ export type AudioQueueValue = {
   isLoading: boolean;
   isStarting: boolean;
   duration: number;
+  capturePlayback?: () => MediaStream | null;
   getPosition: () => number;
   getBufferedEnd: () => number;
   subscribeSeek: (listener: () => void) => () => void;
@@ -111,6 +117,7 @@ export type AudioQueueValue = {
   isShuffleEnabled: boolean;
   setShuffleEnabled: (enabled: boolean) => void;
   repeatMode: RepeatMode;
+  smartRepeat: SmartRepeatView | null;
   toggleRepeat: () => void;
   autoplayEnabled: boolean;
   setAutoplayEnabled: (enabled: boolean) => void;

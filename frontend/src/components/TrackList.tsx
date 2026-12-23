@@ -1,6 +1,12 @@
+import { TrackDownloadDetail, TrackDownloadStatus } from "./TrackDownloadStatus";
+import type { DownloadStatus } from "../utils/activeDownloads";
+import { usePreviewHover } from "../hooks/usePreviewHover";
+import { useTouchControls } from "../hooks/useMediaQuery";
+import { useTrackFavorites } from "../hooks/useTrackFavorites";
 import ArtworkImage from "./ArtworkImage";
 import {
   lazy,
+  memo,
   Suspense,
   use,
   useCallback,
@@ -9,31 +15,49 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEventHandler,
-  type ComponentProps,
+  type CSSProperties,
+  type HTMLAttributes,
+  type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { defaultRangeExtractor, measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Check,
   Clock,
   Flame,
   GripVertical,
-  Pause,
-  Play,
+  MoreHorizontal,
+  SoundWave,
+  X,
 } from "./icons";
-import { FavoriteButton } from "./FavoriteButton";
+import type { FavoriteControl } from "./FavoriteButton";
 import type { SortableTrackRowComponent, TrackRowDrag } from "./SortableTrackList.tsx";
 import { DotLoader } from "./DotLoader";
-import PreviewChip from "./PreviewChip";
-import type { To } from "react-router";
-import { LibraryItemMenu } from "./LibraryItemMenu";
+import {
+  playbackAction,
+  trackPlayback,
+  type PlaybackControl,
+  type TrackPlayback,
+} from "./playbackAction";
+import { useLocation, type To } from "react-router";
+import { MusicItemMenu, type MusicMenu, type MusicMenuActions } from "./MusicItemMenu";
 import Tooltip from "./Tooltip";
 import TooltipButton from "./TooltipButton";
 import RouteLink from "./RouteLink";
 import { MainScrollContext } from "../contexts/mainScrollContext.ts";
+import { formatDate } from "../utils/dateTime.ts";
+import { groupMenuItems, LibraryItemMenu } from "./LibraryItemMenu";
+import {
+  NO_TRACKS_SELECTED,
+  selectTracks,
+  startTouchSelection,
+  type TrackSelectionState,
+} from "../utils/trackSelection.ts";
 
 const SortableTrackList = lazy(() => import("./SortableTrackList.tsx"));
 
@@ -43,11 +67,71 @@ const SORTABLE_HEADINGS = {
   artist: "artist",
   album: "album",
   year: "year",
+  addedAt: "added",
 } as const;
+
+export function PreviewChip({
+  waveform = false,
+  unavailable = false,
+}: {
+  waveform?: boolean;
+  unavailable?: boolean;
+}) {
+  return (
+    <span className="preview-chip">
+      {waveform && !unavailable ? <SoundWave aria-hidden="true" /> : null}
+      {unavailable ? "No preview" : "Preview"}
+    </span>
+  );
+}
 
 const ROW_SIZE_ESTIMATE = 56;
 const SECTION_SIZE_ESTIMATE = 46;
 const learnedRowSizes = new Map<string, number>();
+
+export function recordLearnedRowSize(sizes: Map<string, number>, variant: string, size: number) {
+  if (!Number.isFinite(size) || size <= 0) return;
+  const existing = sizes.get(variant);
+  if (existing === undefined || size < existing) {
+    sizes.set(variant, size);
+  }
+}
+
+export function virtualSliceStyle(offset: number): CSSProperties {
+  return {
+    position: "absolute",
+    insetInline: 0,
+    top: 0,
+    transform: `translateY(${offset}px)`,
+  };
+}
+
+function TrackRowElement({
+  index,
+  rowKey,
+  dragRef,
+  measure,
+  rowRefs,
+  ...props
+}: HTMLAttributes<HTMLDivElement> & {
+  index: number | null;
+  rowKey: string;
+  dragRef?: ((node: HTMLElement | null) => void) | undefined;
+  measure?: ((node: Element | null) => void) | undefined;
+  rowRefs: RefObject<Map<string, HTMLDivElement>>;
+}) {
+  const ref = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (index === null) return;
+      dragRef?.(node);
+      measure?.(node);
+      if (node) rowRefs.current.set(rowKey, node);
+      else rowRefs.current.delete(rowKey);
+    },
+    [dragRef, index, measure, rowKey, rowRefs],
+  );
+  return <div ref={ref} data-index={index ?? undefined} {...props} />;
+}
 
 type SortableHeading = keyof typeof SORTABLE_HEADINGS;
 type SortKey = (typeof SORTABLE_HEADINGS)[SortableHeading];
@@ -58,11 +142,26 @@ type TrackSort = {
   onSort: (key: SortKey) => void;
 };
 
-type TrackSelection = {
-  allSelected: boolean;
-  disabled?: boolean;
-  onToggleAll: ChangeEventHandler<HTMLInputElement>;
-};
+type BulkMenu = MusicMenu & { label: string };
+
+const ROW_CONTROLS = "a, button, input, label, select, textarea";
+
+function fromRowControl(event: { target: EventTarget; currentTarget: Element }) {
+  const { target, currentTarget } = event;
+  return (
+    !(target instanceof Element) ||
+    !currentTarget.contains(target) ||
+    target.closest(ROW_CONTROLS) !== null
+  );
+}
+
+function Cell({ children }: { children: ReactNode }) {
+  return (
+    <div role="gridcell" className="native-library-track__cell">
+      {children}
+    </div>
+  );
+}
 
 type TrackLinkField = {
   label?: string | null;
@@ -71,11 +170,11 @@ type TrackLinkField = {
   onOpen?: (() => void) | null;
 };
 
-type TrackCoverField = TrackLinkField & { src?: string | null };
+type TrackCoverField = TrackLinkField & { src?: string | null; playLabel?: string };
 
-export type TrackListRow = {
+export type TrackListRow = TrackPlayback & {
   key: string | number;
-  section?: string | null;
+  section?: ReactNode;
   title: string;
   number: ReactNode;
   year?: string | null;
@@ -83,27 +182,25 @@ export type TrackListRow = {
   timeMissing?: boolean;
   badge?: ReactNode;
   subtitle?: ReactNode;
+  downloadStatus?: DownloadStatus;
   detail?: ReactNode;
   reason?: ReactNode;
   addedBy?: string | null;
+  addedAt?: number | null;
   trailing?: ReactNode;
   active?: boolean;
   missing?: boolean;
   popular?: boolean;
   status?: { label: string; kind: "active" | "queued" | "missing" } | null;
-  playing?: boolean;
-  loading?: boolean;
-  selected?: boolean;
-  onToggleSelected?: ChangeEventHandler<HTMLInputElement>;
-  onPlay?: (() => void) | null;
-  playDisabled?: boolean;
-  previewOnly?: boolean;
+  titleLink?: { to: To; state?: unknown } | null;
+  libraryTrackId?: number | string | null;
+  favoriteId?: string | null;
   cover?: TrackCoverField | null;
   artist?: TrackLinkField | null;
   album?: TrackLinkField | null;
-  menu?: Omit<ComponentProps<typeof LibraryItemMenu>, "label">;
-  menuElement?: ReactNode;
-  favorite?: { active: boolean; pending: boolean; onToggle: () => void } | null;
+  menu?: MusicMenu;
+  renderMenu?: (actions: MusicMenuActions) => ReactNode;
+  favorite?: FavoriteControl | null;
 };
 
 export { FavoriteButton } from "./FavoriteButton";
@@ -113,7 +210,7 @@ function resolvePlayingIndicatorState(row: Pick<TrackListRow, "loading" | "playi
   return row.playing ? "playing" : "paused";
 }
 
-export function PlayingIndicator({ row }: { row: Pick<TrackListRow, "loading" | "playing"> }) {
+function PlayingIndicator({ row }: { row: Pick<TrackListRow, "loading" | "playing"> }) {
   const state = resolvePlayingIndicatorState(row);
   return (
     <span className={`track-playing-indicator is-${state}`} aria-hidden="true">
@@ -163,6 +260,10 @@ function useFailedCover(src: string | null | undefined) {
   return { failed, markFailed: () => setFailedSrc(src ?? null) };
 }
 
+function coverActionLabel(cover?: TrackCoverField | null) {
+  return cover?.playLabel ?? `Open ${cover?.label || "album"}`;
+}
+
 function TrackCover({
   cover,
   indicator = null,
@@ -172,7 +273,7 @@ function TrackCover({
 }) {
   const { failed, markFailed } = useFailedCover(cover?.src);
   const label = cover?.label || "";
-  const openLabel = `Open ${label || "album"}`;
+  const openLabel = coverActionLabel(cover);
   const content = (
     <TrackCoverMedia src={cover?.src} label={label} failed={failed} onError={markFailed} />
   );
@@ -257,11 +358,21 @@ function HeadingCell({
   className?: string;
 }) {
   const sortKey = SORTABLE_HEADINGS[id];
-  if (!sort) return <span className={className}>{label}</span>;
+  if (!sort) {
+    return (
+      <span role="columnheader" className={className}>
+        {label}
+      </span>
+    );
+  }
   const active = sort.key === sortKey;
   const Icon = sort.direction === "asc" ? ArrowUp : ArrowDown;
   return (
-    <span className={className} aria-sort={resolveAriaSort(active, sort.direction)}>
+    <span
+      role="columnheader"
+      className={className}
+      aria-sort={resolveAriaSort(active, sort.direction)}
+    >
       <button
         type="button"
         className="native-library-track__sort"
@@ -272,11 +383,6 @@ function HeadingCell({
       </button>
     </span>
   );
-}
-
-function resolveTrackPlayLabel(row: TrackListRow) {
-  if (row.playing) return `Pause ${row.title}`;
-  return row.previewOnly ? `Preview ${row.title}` : `Play ${row.title}`;
 }
 
 function buildTrackRowClassName(
@@ -307,27 +413,14 @@ function TrackStatusIcon({ kind }: { kind: "active" | "queued" | "missing" }) {
 }
 
 function TrackRowLeading({
+  Icon,
   row,
-  selection,
   playLabel,
 }: {
   row: TrackListRow;
-  selection: TrackSelection | null;
   playLabel: string;
+  Icon: ReturnType<typeof playbackAction>["Icon"];
 }) {
-  if (selection) {
-    return (
-      <span className="native-library-track__select">
-        <input
-          type="checkbox"
-          checked={Boolean(row.selected)}
-          disabled={selection.disabled}
-          onChange={row.onToggleSelected}
-          aria-label={`Select ${row.title}`}
-        />
-      </span>
-    );
-  }
   if (row.status) {
     return (
       <Tooltip content={row.status.label}>
@@ -342,40 +435,84 @@ function TrackRowLeading({
       <TooltipButton
         className="native-library-track__play"
         onClick={row.onPlay}
-        disabled={row.playDisabled}
         label={playLabel}
         aria-label={playLabel}
       >
-        {row.playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+        <Icon aria-hidden="true" />
       </TooltipButton>
     );
   }
   return <span aria-hidden="true" />;
 }
 
-function TrackRowTitle({
+function TrackName({
   row,
-  selection,
+  playback,
   playLabel,
 }: {
   row: TrackListRow;
-  selection: TrackSelection | null;
+  playback: PlaybackControl | null;
   playLabel: string;
+}) {
+  if (!row.titleLink) return row.title;
+  if (playback) {
+    return (
+      <button
+        type="button"
+        className="native-library-track__play-title"
+        onClick={playback.toggle}
+        aria-label={playLabel}
+      >
+        {row.title}
+      </button>
+    );
+  }
+  return (
+    <RouteLink to={row.titleLink.to} state={row.titleLink.state}>
+      {row.title}
+    </RouteLink>
+  );
+}
+
+function TrackSubtitle({ row }: { row: TrackListRow }) {
+  if (!row.subtitle && !row.previewOnly && !row.status && !row.downloadStatus) return null;
+  return (
+    <small>
+      {row.previewOnly || row.status ? (
+        <span className="native-library-track__mobile-status">
+          {row.previewOnly ? <PreviewChip unavailable={!row.onPlay} /> : row.status?.label}
+          {row.subtitle || row.downloadStatus ? " · " : null}
+        </span>
+      ) : null}
+      <TrackDownloadDetail status={row.downloadStatus}>{row.subtitle}</TrackDownloadDetail>
+    </small>
+  );
+}
+
+function TrackRowTitle({
+  row,
+  picking,
+  playLabel,
+  touchPlayback,
+}: {
+  row: TrackListRow;
+  picking: boolean;
+  playLabel: string;
+  touchPlayback: PlaybackControl | null;
 }) {
   const inner = (
     <>
       <span>
-        {row.previewOnly ? <PreviewChip /> : null}
         {row.badge}
-        {row.title}
+        <TrackName row={row} playback={touchPlayback} playLabel={playLabel} />
       </span>
-      {row.subtitle ? <small>{row.subtitle}</small> : null}
+      <TrackSubtitle row={row} />
       {row.detail ? <small className="native-library-track__detail">{row.detail}</small> : null}
     </>
   );
-  if (row.onPlay && !row.playDisabled && !selection) {
+  if (row.onPlay && !row.titleLink && !picking) {
     return (
-      <Tooltip content={row.title}>
+      <Tooltip content={row.title} placement="top" delay={500}>
         <button
           type="button"
           className="native-library-track__title"
@@ -388,14 +525,13 @@ function TrackRowTitle({
     );
   }
   return (
-    <Tooltip content={row.title}>
+    <Tooltip content={row.title} placement="top" delay={500}>
       <span className="native-library-track__title">{inner}</span>
     </Tooltip>
   );
 }
 
-function TrackRowPopular({ showPopular, popular }: { showPopular: boolean; popular?: boolean }) {
-  if (!showPopular) return null;
+function TrackRowPopular({ popular }: { popular?: boolean }) {
   if (!popular) return <span className="native-library-track__popular" />;
   return (
     <Tooltip content="Popular on this album">
@@ -408,91 +544,89 @@ function TrackRowPopular({ showPopular, popular }: { showPopular: boolean; popul
 
 function TrackRowMenuCell({
   row,
-  selection,
+  playback,
+  bulkMenu,
+  onLongPress,
 }: {
   row: TrackListRow;
-  selection: TrackSelection | null;
+  playback: PlaybackControl | null;
+  bulkMenu: BulkMenu | null;
+  onLongPress?: () => void;
 }) {
-  if (selection) return <span />;
-  if (row.menuElement) return <>{row.menuElement}</>;
-  if (row.menu) return <LibraryItemMenu label={row.title || "Track"} {...row.menu} />;
-  return <span />;
-}
-
-function TrackRowFavoriteOrGrip({
-  row,
-  drag,
-  selection,
-}: {
-  row: TrackListRow;
-  drag: TrackRowDrag | null;
-  selection: TrackSelection | null;
-}) {
-  if (drag) return <>{drag.handle}</>;
-  if (row.favorite && !selection) {
-    return (
-      <FavoriteButton
-        className="native-library-track__favorite"
-        active={row.favorite.active}
-        pending={row.favorite.pending}
-        label={row.title || "track"}
-        onClick={row.favorite.onToggle}
-      />
-    );
-  }
-  return <span />;
+  if (bulkMenu) return <LibraryItemMenu {...bulkMenu} onLongPress={onLongPress} />;
+  const actions = { favorite: row.favorite, playback, onLongPress };
+  if (row.renderMenu) return row.renderMenu(actions);
+  if (!row.menu && !row.favorite && !playback) return <span />;
+  return <MusicItemMenu label={row.title || "Track"} {...row.menu} {...actions} />;
 }
 
 function TrackListHeader({
+  rowIndex,
   isCollection,
   sort,
-  selection,
   showReason,
   showAddedBy,
   showYear,
+  showAddedAt,
   showPopular,
 }: {
+  rowIndex: number | undefined;
   isCollection: boolean;
   sort: TrackSort | null;
-  selection: TrackSelection | null;
   showReason: boolean;
   showAddedBy: boolean;
   showYear: boolean;
+  showAddedAt: boolean;
   showPopular: boolean;
 }) {
   return (
     <div
       className="native-library-track native-library-track--heading"
-      aria-hidden={sort || selection ? undefined : "true"}
+      role="row"
+      aria-rowindex={rowIndex}
     >
-      {selection ? (
-        <span className="native-library-track__select">
-          <input
-            type="checkbox"
-            checked={selection.allSelected}
-            disabled={selection.disabled}
-            onChange={selection.onToggleAll}
-            aria-label="Select all tracks"
-          />
-        </span>
-      ) : (
-        <span />
-      )}
+      <span role="columnheader" />
       <HeadingCell id="number" label="#" sort={sort} className="native-library-track__number" />
-      {isCollection ? <span /> : null}
+      {isCollection ? <span role="columnheader" /> : null}
       <HeadingCell id="title" label="Title" sort={sort} />
-      {isCollection ? <HeadingCell id="artist" label="Artist" sort={sort} /> : null}
-      {isCollection ? <HeadingCell id="album" label="Album" sort={sort} /> : null}
-      {showReason ? <span className="native-library-track__reason">Why</span> : null}
-      {showAddedBy ? <span className="native-library-track__added-by">Added by</span> : null}
+      {isCollection ? (
+        <HeadingCell
+          id="artist"
+          label="Artist"
+          sort={sort}
+          className="native-library-track__artist"
+        />
+      ) : null}
+      {isCollection ? (
+        <HeadingCell id="album" label="Album" sort={sort} className="native-library-track__album" />
+      ) : null}
+      {showReason ? (
+        <span role="columnheader" className="native-library-track__reason">
+          Why
+        </span>
+      ) : null}
+      {showAddedBy ? (
+        <span role="columnheader" className="native-library-track__added-by">
+          Added by
+        </span>
+      ) : null}
       {showYear ? (
         <HeadingCell id="year" label="Year" sort={sort} className="native-library-track__year" />
       ) : null}
-      {showPopular ? <span /> : null}
-      <span className="native-library-track__time">Time</span>
-      <span />
-      <span />
-      <span />
+      {showAddedAt ? (
+        <HeadingCell
+          id="addedAt"
+          label="Date added"
+          sort={sort}
+          className="native-library-track__added-at"
+        />
+      ) : null}
+      {showPopular ? <span role="columnheader" /> : null}
+      <span role="columnheader" className="native-library-track__time">
+        Time
+      </span>
+      <span role="columnheader" />
+      <span role="columnheader" />
     </div>
   );
 }
@@ -502,6 +636,7 @@ function buildTrackListClassName({
   showYear,
   showReason,
   showAddedBy,
+  showAddedAt,
   wideTime,
   showPopular,
 }: {
@@ -509,6 +644,7 @@ function buildTrackListClassName({
   showYear: boolean;
   showReason: boolean;
   showAddedBy: boolean;
+  showAddedAt: boolean;
   wideTime: boolean;
   showPopular: boolean;
 }) {
@@ -518,12 +654,18 @@ function buildTrackListClassName({
     showYear ? "native-library-track-list--year" : "",
     showReason ? "native-library-track-list--reason" : "",
     showAddedBy ? "native-library-track-list--added-by" : "",
+    showAddedAt ? "native-library-track-list--added-at" : "",
     wideTime ? "native-library-track-list--wide-time" : "",
     showPopular ? "native-library-track-list--popular" : "",
   ]
     .filter(Boolean)
     .join(" ");
 }
+
+export type SelectionMenu = (
+  keys: TrackListRow["key"][],
+  retain: (keys: Set<string> | null) => void,
+) => MusicMenu | null;
 
 type TrackListProps = {
   label: string;
@@ -532,129 +674,463 @@ type TrackListProps = {
   showYear?: boolean;
   showReason?: boolean;
   showAddedBy?: boolean;
+  showAddedAt?: boolean;
   wideTime?: boolean;
   variant?: "collection" | "release" | "compact";
   sort?: TrackSort | null;
-  selection?: TrackSelection | null;
+  toolbar?: ReactNode;
+  selectionMenu: SelectionMenu;
   highlightKey?: string | number | null;
 };
 
+function rowCover(row: TrackListRow, playLabel: string) {
+  if (!row.onPlay || row.cover?.to || row.cover?.onOpen) return row.cover;
+  return { ...row.cover, onOpen: row.onPlay, playLabel };
+}
+
+const TrackAddedAt = memo(function TrackAddedAt({
+  addedAt,
+}: {
+  addedAt: number | null | undefined;
+}) {
+  if (addedAt == null) return <span className="native-library-track__added-at">—</span>;
+  const date = new Date(addedAt);
+  return (
+    <time className="native-library-track__added-at" dateTime={date.toISOString()}>
+      {formatDate(date, { year: "numeric", month: "short", day: "numeric" })}
+    </time>
+  );
+});
+
+function TrackArtist({ row }: { row: TrackListRow }) {
+  return row.downloadStatus ? (
+    <span className="native-library-track__artist track-download-artist">
+      <TrackLink link={row.artist} className="track-download-artist__name" />
+      <TrackDownloadStatus status={row.downloadStatus} separator={!!row.artist?.label} />
+    </span>
+  ) : (
+    <TrackLink link={row.artist} className="native-library-track__artist" />
+  );
+}
+
+function TrackRowDetailCells({
+  row,
+  showReason,
+  showAddedBy,
+  showYear,
+  showAddedAt,
+}: {
+  row: TrackListRow;
+  showReason: boolean;
+  showAddedBy: boolean;
+  showYear: boolean;
+  showAddedAt: boolean;
+}) {
+  return (
+    <>
+      {showReason ? (
+        <Cell>
+          <span className="native-library-track__reason">{row.reason}</span>
+        </Cell>
+      ) : null}
+      {showAddedBy ? (
+        <Cell>
+          <span className="native-library-track__added-by">{row.addedBy}</span>
+        </Cell>
+      ) : null}
+      {showYear ? (
+        <Cell>
+          <span className="native-library-track__year">{row.year}</span>
+        </Cell>
+      ) : null}
+      {showAddedAt ? (
+        <Cell>
+          <TrackAddedAt addedAt={row.addedAt} />
+        </Cell>
+      ) : null}
+    </>
+  );
+}
+
 function TrackRowCells({
   row,
-  drag,
-  selection,
+  touchPlayback,
+  trailing,
+  onLongPress,
+  picking,
+  bulkMenu,
   hasCover,
   isCollection,
   showReason,
   showAddedBy,
   showYear,
+  showAddedAt,
   showPopular,
 }: {
   row: TrackListRow;
-  drag: TrackRowDrag | null;
-  selection: TrackSelection | null;
+  touchPlayback: PlaybackControl | null;
+  trailing: ReactNode;
+  onLongPress?: () => void;
+  picking: boolean;
+  bulkMenu: BulkMenu | null;
   hasCover: boolean;
   isCollection: boolean;
   showReason: boolean;
   showAddedBy: boolean;
   showYear: boolean;
+  showAddedAt: boolean;
   showPopular: boolean;
 }) {
-  const playLabel = resolveTrackPlayLabel(row);
+  const { Icon, label } = playbackAction(row);
+  const playLabel = `${label} ${row.title}`;
   return (
     <>
-      <TrackRowLeading row={row} selection={selection} playLabel={playLabel} />
-      <span className="native-library-track__number" aria-hidden="true">
-        {row.active ? <PlayingIndicator row={row} /> : row.number}
-      </span>
+      <Cell>
+        <TrackRowLeading Icon={Icon} row={row} playLabel={playLabel} />
+      </Cell>
+      <Cell>
+        <span className="native-library-track__number" aria-hidden="true">
+          {row.active ? <PlayingIndicator row={row} /> : row.number}
+        </span>
+      </Cell>
       {hasCover ? (
-        <TrackCover
-          cover={row.cover}
-          indicator={row.active ? <PlayingIndicator row={row} /> : null}
-        />
+        <Cell>
+          <TrackCover
+            cover={rowCover(row, playLabel)}
+            indicator={row.active ? <PlayingIndicator row={row} /> : null}
+          />
+        </Cell>
       ) : null}
-      <TrackRowTitle row={row} selection={selection} playLabel={playLabel} />
+      <Cell>
+        <TrackRowTitle
+          row={row}
+          picking={picking}
+          playLabel={playLabel}
+          touchPlayback={touchPlayback}
+        />
+      </Cell>
       {isCollection ? (
         <>
-          <TrackLink link={row.artist} className="native-library-track__artist" />
-          <TrackLink link={row.album} className="native-library-track__album" />
+          <Cell>
+            <TrackArtist row={row} />
+          </Cell>
+          <Cell>
+            <TrackLink link={row.album} className="native-library-track__album" />
+          </Cell>
         </>
       ) : null}
-      {showReason ? <span className="native-library-track__reason">{row.reason}</span> : null}
-      {showAddedBy ? <span className="native-library-track__added-by">{row.addedBy}</span> : null}
-      {showYear ? <span className="native-library-track__year">{row.year}</span> : null}
-      <TrackRowPopular showPopular={showPopular} popular={row.popular} />
-      <span className={"native-library-track__time" + (row.timeMissing ? " is-missing" : "")}>
-        {row.time}
-      </span>
-      {row.trailing || <span />}
-      <TrackRowMenuCell row={row} selection={selection} />
-      <TrackRowFavoriteOrGrip row={row} drag={drag} selection={selection} />
+      <TrackRowDetailCells
+        row={row}
+        showReason={showReason}
+        showAddedBy={showAddedBy}
+        showYear={showYear}
+        showAddedAt={showAddedAt}
+      />
+      {showPopular ? (
+        <Cell>
+          <TrackRowPopular popular={row.popular} />
+        </Cell>
+      ) : null}
+      <Cell>
+        <span className={"native-library-track__time" + (row.timeMissing ? " is-missing" : "")}>
+          {row.previewOnly ? <PreviewChip waveform unavailable={!row.onPlay} /> : row.time}
+        </span>
+      </Cell>
+      <Cell>{trailing ?? <span />}</Cell>
+      <Cell>
+        <TrackRowMenuCell
+          row={row}
+          onLongPress={onLongPress}
+          playback={touchPlayback}
+          bulkMenu={bulkMenu}
+        />
+      </Cell>
     </>
   );
+}
+
+function rowRole(index: number | null, rowIndexOf: (index: number) => number | undefined) {
+  if (index === null) return { "aria-hidden": "true" as const };
+  return { role: "row", "aria-rowindex": rowIndexOf(index) };
+}
+
+const SELECTION_SHORTCUTS = ["queue-next", "queue-add", "add-to-playlist", "favorite"];
+
+function SelectionToolbar({
+  count,
+  menu,
+  clear,
+  selectAll,
+}: {
+  selectAll: (() => void) | null;
+  count: number;
+  menu: MusicMenu | null;
+  clear: () => void;
+}) {
+  const items = menu?.items ?? [];
+  const options = groupMenuItems(
+    [
+      selectAll && {
+        id: "select-all",
+        label: "Select all tracks",
+        icon: Check,
+        onSelect: selectAll,
+      },
+    ],
+    items,
+  );
+  return (
+    <>
+      <strong role="status">{count} selected</strong>
+      {SELECTION_SHORTCUTS.map((id) => {
+        const item = items.find((entry) => entry.id === id);
+        if (!item?.icon) return null;
+        const { icon: Icon, label, disabled, submenuContent, onSelect } = item;
+        const className = `native-library-icon-button track-selection__${id}`;
+        if (submenuContent) {
+          return (
+            <LibraryItemMenu
+              key={id}
+              label={label}
+              triggerLabel={label}
+              triggerClassName={className}
+              triggerIcon={<Icon />}
+              triggerText={label}
+              content={submenuContent}
+              onMenuOpen={menu?.onMenuOpen}
+            />
+          );
+        }
+        return (
+          <TooltipButton
+            key={id}
+            className={className}
+            label={label}
+            disabled={disabled}
+            onClick={onSelect}
+          >
+            <Icon />
+            {id !== "favorite" && <span>{label}</span>}
+          </TooltipButton>
+        );
+      })}
+      {options.length > 0 && (
+        <LibraryItemMenu
+          label={`${count} selected`}
+          items={options}
+          onMenuOpen={menu?.onMenuOpen}
+          triggerClassName="native-library-icon-button"
+          triggerIcon={<MoreHorizontal aria-hidden="true" />}
+        />
+      )}
+      <TooltipButton className="native-library-icon-button" label="Clear selection" onClick={clear}>
+        <X aria-hidden="true" />
+      </TooltipButton>
+    </>
+  );
+}
+
+function selectionContextMenu(menu: MusicMenu | null, count: number): BulkMenu | null {
+  if (!menu?.items?.length || count < 2) return null;
+  const [first, ...rest] = menu.items;
+  if (!first) return null;
+  return {
+    ...menu,
+    label: `${count} selected tracks`,
+    items: [{ ...first, sectionTitle: `${count} selected` }, ...rest],
+  };
+}
+
+function useTrackPicking({
+  rows,
+  touch,
+  toolbar,
+  selectionMenu,
+  rowRefs,
+}: {
+  rows: TrackListRow[];
+  touch: boolean;
+  toolbar: ReactNode;
+  selectionMenu: SelectionMenu;
+  rowRefs: RefObject<Map<string, HTMLDivElement>>;
+}) {
+  const [picked, setPicked] = useState<TrackSelectionState>(NO_TRACKS_SELECTED);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const pickedKeys = picked.keys.size
+    ? rows.filter((row) => picked.keys.has(String(row.key))).map((row) => row.key)
+    : [];
+  const count = pickedKeys.length;
+  if (count !== picked.keys.size) {
+    setPicked({ ...picked, keys: new Set(pickedKeys.map(String)) });
+  }
+  const hasPicks = count > 0;
+  const touchSelection = hasPicks && picked.touch;
+  const picking = !touch || hasPicks;
+  const clear = () => setPicked(NO_TRACKS_SELECTED);
+
+  useEffect(() => {
+    if (!hasPicks) return undefined;
+    const clearOutside = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || gridRef.current?.contains(target) || toolbarRef.current?.contains(target))
+        return;
+      if (target.closest("[role='menu'], [role='dialog'], [role='alertdialog'], .popup-backdrop"))
+        return;
+      setPicked(NO_TRACKS_SELECTED);
+    };
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setPicked(NO_TRACKS_SELECTED);
+    };
+    document.addEventListener("pointerdown", clearOutside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", clearOutside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [hasPicks]);
+
+  const rowOrder = () => rows.map((row) => String(row.key));
+  const retain = (keys: Set<string> | null) => {
+    setPicked((current) => {
+      if (current !== picked) return current;
+      return keys?.size ? { ...current, keys, anchor: null } : NO_TRACKS_SELECTED;
+    });
+  };
+  const showToolbar = Boolean(toolbar) && count >= (touchSelection ? 1 : 2);
+  const menu = count > 1 || showToolbar ? selectionMenu(pickedKeys, retain) : null;
+  const selectAll = (anchor: string | null) =>
+    setPicked({ ...picked, keys: new Set(rowOrder()), anchor });
+  const bulkMenu = selectionContextMenu(menu, count);
+  const heading = showToolbar ? (
+    <div className="collection-tracks__toolbar track-selection" ref={toolbarRef}>
+      <SelectionToolbar
+        count={count}
+        menu={menu}
+        clear={clear}
+        selectAll={count < rows.length ? () => selectAll(picked.anchor) : null}
+      />
+    </div>
+  ) : (
+    toolbar
+  );
+
+  const step = (row: TrackListRow, by: number, range: boolean) => {
+    const order = rowOrder();
+    const next = order[order.indexOf(String(row.key)) + by];
+    if (next === undefined) return false;
+    setPicked((current) => selectTracks(current, order, next, { range }));
+    rowRefs.current.get(next)?.focus();
+    return true;
+  };
+
+  const keyActions: Record<string, (event: KeyboardEvent, row: TrackListRow) => boolean> = {
+    Enter: (_event, row) => {
+      row.onPlay?.();
+      return true;
+    },
+    a: (event, row) => {
+      if (!event.ctrlKey && !event.metaKey) return false;
+      selectAll(picked.anchor ?? String(row.key));
+      return true;
+    },
+    ArrowDown: (event, row) => step(row, 1, event.shiftKey),
+    ArrowUp: (event, row) => step(row, -1, event.shiftKey),
+  };
+
+  const pickRow = (row: TrackListRow, index: number | null) => {
+    const key = String(row.key);
+    const selected = picked.keys.has(key);
+    const onLongPress =
+      toolbar && index !== null && !touchSelection
+        ? () => setPicked((current) => startTouchSelection(current, key))
+        : undefined;
+    if (!picking || index === null)
+      return { picking: false, bulkMenu: null, props: {}, onLongPress };
+    return {
+      picking: true,
+      onLongPress,
+      bulkMenu: selected ? bulkMenu : null,
+      props: {
+        "aria-selected": selected,
+        tabIndex: -1,
+        onClick: (event: MouseEvent<HTMLDivElement>) => {
+          if (fromRowControl(event)) return;
+          const toggle = event.ctrlKey || event.metaKey;
+          const tap =
+            touchSelection &&
+            (!(event.nativeEvent instanceof PointerEvent) ||
+              event.nativeEvent.pointerType !== "mouse");
+          setPicked((current) =>
+            selectTracks(current, rowOrder(), key, { toggle, range: event.shiftKey, touch: tap }),
+          );
+        },
+        onDoubleClick: (event: MouseEvent<HTMLDivElement>) => {
+          if (!touch && !touchSelection && !fromRowControl(event)) row.onPlay?.();
+        },
+        onContextMenu: (event: MouseEvent<HTMLDivElement>) => {
+          const target = event.target instanceof Node ? event.target : null;
+          if (selected || !event.currentTarget.contains(target)) return;
+          setPicked((current) => selectTracks(current, rowOrder(), key));
+        },
+        onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+          const action = keyActions[event.key.length === 1 ? event.key.toLowerCase() : event.key];
+          if (event.target === event.currentTarget && action?.(event, row)) event.preventDefault();
+        },
+      },
+    };
+  };
+
+  return { gridRef, pickRow, heading, picking, touchSelection };
 }
 
 const TRACK_LIST_DEFAULTS = {
   variant: "collection" as "collection" | "release" | "compact",
   sort: null as TrackSort | null,
-  selection: null as TrackSelection | null,
   highlightKey: null as string | number | null,
   showYear: false,
   showReason: false,
   showAddedBy: false,
+  showAddedAt: false,
   wideTime: false,
   onReorder: null as ((keys: TrackListRow["key"][]) => void) | null,
 };
 
-export function TrackList(rawProps: TrackListProps) {
-  const {
-    label,
-    rows,
-    variant,
-    sort,
-    selection,
-    highlightKey,
-    showYear,
-    showReason,
-    showAddedBy,
-    wideTime,
-    onReorder,
-  } = { ...TRACK_LIST_DEFAULTS, ...rawProps };
-  const rowRefs = useRef(new Map<string, HTMLDivElement>());
-  const [listNode, setListNode] = useState<HTMLDivElement | null>(null);
-  const isCollection = variant === "collection";
-  const hasCover = variant !== "release";
-  const showPopular = rows.some((row) => row.popular);
-  const items = useMemo(
-    () =>
-      rows.flatMap((row) => {
-        const entry = { key: String(row.key), row, section: false };
-        return row.section ? [{ key: `section-${row.key}`, row, section: true }, entry] : [entry];
-      }),
-    [rows],
-  );
-  const ids = useMemo(() => rows.map((row) => row.key), [rows]);
-  const getItemKey = useCallback((index: number) => items[index]?.key ?? index, [items]);
-  const [pickedKey, setPickedKey] = useState<string | null>(null);
-  const pickedIndex =
-    pickedKey === null || !onReorder ? -1 : items.findIndex((item) => item.key === pickedKey);
-
+function useTrackListVirtualizer({
+  items,
+  variant,
+  pickedIndex,
+  listNode,
+}: {
+  items: Array<{ key: string; section: boolean }>;
+  variant: "collection" | "release" | "compact";
+  pickedIndex: number;
+  listNode: HTMLDivElement | null;
+}) {
   const scroller = use(MainScrollContext);
   const windowed = variant !== "compact" && scroller !== null;
   const [scrollMargin, setScrollMargin] = useState(0);
+  const [rowEstimate, setRowEstimate] = useState(
+    () => learnedRowSizes.get(variant) ?? ROW_SIZE_ESTIMATE,
+  );
+  const [estimateVariant, setEstimateVariant] = useState(variant);
+  if (estimateVariant !== variant) {
+    setEstimateVariant(variant);
+    setRowEstimate(learnedRowSizes.get(variant) ?? ROW_SIZE_ESTIMATE);
+  }
+  const getItemKey = useCallback((index: number) => items[index]?.key ?? index, [items]);
   const virtualizer = useVirtualizer({
     count: items.length,
     enabled: windowed,
     getScrollElement: () => scroller?.current ?? null,
     initialOffset: () => scroller?.current?.scrollTop ?? 0,
     getItemKey,
-    estimateSize: (index) =>
-      items[index]?.section
-        ? SECTION_SIZE_ESTIMATE
-        : (learnedRowSizes.get(variant) ?? ROW_SIZE_ESTIMATE),
+    estimateSize: (index) => (items[index]?.section ? SECTION_SIZE_ESTIMATE : rowEstimate),
     measureElement: (element, entry, instance) => {
       const size = measureElement(element, entry, instance);
-      if (element.getAttribute("role") === "listitem") learnedRowSizes.set(variant, size);
+      if (element.classList.contains("native-library-track")) {
+        recordLearnedRowSize(learnedRowSizes, variant, size);
+      }
       return size;
     },
     overscan: 12,
@@ -670,36 +1146,91 @@ export function TrackList(rawProps: TrackListProps) {
   useLayoutEffect(() => {
     const main = scroller?.current;
     if (!windowed || !listNode || !main) return undefined;
-    const update = () =>
-      setScrollMargin(
+    const update = () => {
+      const next = Math.round(
         listNode.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop,
       );
+      setScrollMargin((current) => (current === next ? current : next));
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(main.firstElementChild ?? listNode);
     return () => observer.disconnect();
   }, [listNode, scroller, windowed]);
 
+  return { windowed, scrollMargin, virtualizer };
+}
+
+export function TrackList(rawProps: TrackListProps) {
+  const {
+    label,
+    rows,
+    variant,
+    sort,
+    toolbar,
+    selectionMenu,
+    highlightKey,
+    showYear,
+    showReason,
+    showAddedBy,
+    showAddedAt,
+    wideTime,
+    onReorder,
+  } = { ...TRACK_LIST_DEFAULTS, ...rawProps };
+  const touch = useTouchControls();
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const { gridRef, pickRow, heading, picking, touchSelection } = useTrackPicking({
+    rows,
+    toolbar,
+    touch,
+    selectionMenu,
+    rowRefs,
+  });
+  const [listNode, setListNode] = useState<HTMLDivElement | null>(null);
+  const isCollection = variant === "collection";
+  const hasCover = variant !== "release";
+  const showPopular = rows.some((row) => row.popular);
+  const items = useMemo(
+    () =>
+      rows.flatMap((row, rowIndex) => {
+        const entry = { key: String(row.key), row, rowIndex, section: false };
+        return row.section
+          ? [{ ...entry, key: `section-${row.key}`, section: true }, entry]
+          : [entry];
+      }),
+    [rows],
+  );
+  const ids = useMemo(() => rows.map((row) => row.key), [rows]);
+  const [pickedKey, setPickedKey] = useState<string | null>(null);
+  const pickedIndex =
+    pickedKey === null || !onReorder ? -1 : items.findIndex((item) => item.key === pickedKey);
+
+  const { windowed, scrollMargin, virtualizer } = useTrackListVirtualizer({
+    items,
+    variant,
+    pickedIndex,
+    listNode,
+  });
+
   const [flashKey, setFlashKey] = useState<string | null>(null);
-  const scrolledKey = useRef<string | null>(null);
+  const { key: navigationKey } = useLocation();
+  const scrolledFor = useRef<string | null>(null);
   const target = highlightKey ? String(highlightKey) : null;
   const targetIndex = target === null ? -1 : items.findIndex((item) => item.key === target);
 
   useEffect(() => {
-    if (!target) {
-      scrolledKey.current = null;
+    if (target === null || targetIndex < 0 || scrolledFor.current === navigationKey) {
       return undefined;
     }
-    if (targetIndex < 0 || scrolledKey.current === target) return undefined;
     // Layout resets the page scroll after child effects run, so scroll on the next frame.
     const frame = window.requestAnimationFrame(() => {
-      scrolledKey.current = target;
+      scrolledFor.current = navigationKey;
       if (windowed) virtualizer.scrollToIndex(targetIndex, { align: "center" });
       else rowRefs.current.get(target)?.scrollIntoView({ block: "center" });
       setFlashKey(target);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [target, targetIndex, windowed, virtualizer]);
+  }, [navigationKey, target, targetIndex, windowed, virtualizer]);
 
   useEffect(() => {
     if (!flashKey) return undefined;
@@ -707,36 +1238,58 @@ export function TrackList(rawProps: TrackListProps) {
     return () => window.clearTimeout(timeout);
   }, [flashKey]);
 
-  const renderRow = (row: TrackListRow, index: number | null, drag: TrackRowDrag | null) => (
-    <div
-      key={row.key}
-      data-index={index ?? undefined}
-      ref={(node) => {
-        if (index === null) return;
-        drag?.ref(node);
-        if (windowed) virtualizer.measureElement(node);
-        if (node) rowRefs.current.set(String(row.key), node);
-        else rowRefs.current.delete(String(row.key));
-      }}
-      style={drag?.style}
-      className={buildTrackRowClassName(row, index, drag, flashKey === String(row.key))}
-      data-library-menu-target={row.menu || row.menuElement ? true : undefined}
-      role={index === null ? undefined : "listitem"}
-      aria-current={row.active ? "true" : undefined}
-    >
-      <TrackRowCells
-        row={row}
-        drag={drag}
-        selection={selection}
-        hasCover={hasCover}
-        isCollection={isCollection}
-        showReason={showReason}
-        showAddedBy={showAddedBy}
-        showYear={showYear}
-        showPopular={showPopular}
-      />
-    </div>
+  const virtualItems = windowed ? virtualizer.getVirtualItems() : [];
+  const favoriteFor = useTrackFavorites(
+    rows,
+    windowed
+      ? virtualItems.map(({ index }) => items[index]?.rowIndex).filter((index) => index != null)
+      : undefined,
   );
+  const headerRows = Number(variant !== "compact");
+  const rowIndexOf = (index: number) => (windowed ? index + headerRows + 1 : undefined);
+  const previewHover = usePreviewHover();
+  const measureRow = windowed ? virtualizer.measureElement : undefined;
+  const renderRow = (row: TrackListRow, index: number | null, drag: TrackRowDrag | null) => {
+    const key = String(row.key);
+    const pick = pickRow(row, index);
+    return (
+      <TrackRowElement
+        key={row.key}
+        index={index}
+        rowKey={key}
+        dragRef={drag?.ref}
+        measure={measureRow}
+        rowRefs={rowRefs}
+        style={drag?.style}
+        className={buildTrackRowClassName(row, index, drag, flashKey === key)}
+        data-library-menu-target
+        {...previewHover(row.resolvePreview, { active: row.active, disabled: !row.onPlay })}
+        {...rowRole(index, rowIndexOf)}
+        aria-current={row.active ? "true" : undefined}
+        {...pick.props}
+      >
+        <TrackRowCells
+          row={
+            (row.libraryTrackId != null || row.favoriteId) && !row.favorite
+              ? { ...row, favorite: favoriteFor(row) }
+              : row
+          }
+          touchPlayback={touch ? trackPlayback(row) : null}
+          trailing={drag?.handle ?? row.trailing}
+          onLongPress={pick.onLongPress}
+          picking={pick.picking}
+          bulkMenu={pick.bulkMenu}
+          hasCover={hasCover}
+          isCollection={isCollection}
+          showReason={showReason}
+          showAddedBy={showAddedBy}
+          showYear={showYear}
+          showAddedAt={showAddedAt}
+          showPopular={showPopular}
+        />
+      </TrackRowElement>
+    );
+  };
 
   const renderItem = (index: number, SortableRow: SortableTrackRowComponent | null) => {
     const item = items[index];
@@ -746,11 +1299,12 @@ export function TrackList(rawProps: TrackListProps) {
         <div
           key={item.key}
           data-index={index}
-          ref={windowed ? virtualizer.measureElement : undefined}
+          ref={measureRow}
           className="native-library-track-section"
-          role="presentation"
+          role="row"
+          aria-rowindex={rowIndexOf(index)}
         >
-          {item.row.section}
+          <div role="gridcell">{item.row.section}</div>
         </div>
       );
     }
@@ -778,7 +1332,6 @@ export function TrackList(rawProps: TrackListProps) {
     );
   };
 
-  const virtualItems = windowed ? virtualizer.getVirtualItems() : [];
   const pinned = virtualItems.find(
     (item) =>
       item.index === pickedIndex &&
@@ -786,25 +1339,30 @@ export function TrackList(rawProps: TrackListProps) {
   );
   const shown = virtualItems.filter((item) => item !== pinned);
   const first = shown[0];
-  const last = shown.at(-1);
   const renderList = (SortableRow: SortableTrackRowComponent | null) => (
     <div
       ref={setListNode}
-      role="list"
-      aria-label={label}
+      role="rowgroup"
       style={
         windowed
           ? {
               position: "relative",
-              paddingTop: first ? first.start - scrollMargin : 0,
-              paddingBottom: virtualizer.getTotalSize() - (last ? last.end - scrollMargin : 0),
+              height: virtualizer.getTotalSize(),
+              overflowAnchor: "none",
             }
           : undefined
       }
     >
-      {windowed
-        ? virtualItems.map((item) => renderItem(item.index, SortableRow))
-        : items.map((_, index) => renderItem(index, SortableRow))}
+      {windowed ? (
+        <>
+          {pinned ? renderItem(pinned.index, SortableRow) : null}
+          <div role="none" style={virtualSliceStyle(first ? first.start - scrollMargin : 0)}>
+            {shown.map((item) => renderItem(item.index, SortableRow))}
+          </div>
+        </>
+      ) : (
+        items.map((_, index) => renderItem(index, SortableRow))
+      )}
     </div>
   );
 
@@ -824,42 +1382,54 @@ export function TrackList(rawProps: TrackListProps) {
   };
 
   return (
-    <div
-      className={buildTrackListClassName({
-        variant,
-        showYear,
-        showReason,
-        showAddedBy,
-        wideTime,
-        showPopular,
-      })}
-    >
-      {variant === "compact" ? null : (
-        <TrackListHeader
-          isCollection={isCollection}
-          sort={sort}
-          selection={selection}
-          showReason={showReason}
-          showAddedBy={showAddedBy}
-          showYear={showYear}
-          showPopular={showPopular}
-        />
-      )}
-      {onReorder ? (
-        <Suspense fallback={renderList(null)}>
-          <SortableTrackList
-            ids={ids}
-            titleOf={(id) => rows.find((row) => row.key === id)?.title || "Track"}
-            onReorder={onReorder}
-            overlay={overlayRow}
-            onPickUp={(id) => setPickedKey(String(id))}
-          >
-            {(SortableRow) => renderList(SortableRow)}
-          </SortableTrackList>
-        </Suspense>
-      ) : (
-        renderList(null)
-      )}
-    </div>
+    <>
+      {heading}
+      <div
+        ref={gridRef}
+        className={buildTrackListClassName({
+          variant,
+          showYear,
+          showReason,
+          showAddedBy,
+          showAddedAt,
+          wideTime,
+          showPopular,
+        })}
+        role="grid"
+        aria-label={label}
+        data-windowed={windowed ? "" : undefined}
+        data-touch-selection={touchSelection || undefined}
+        aria-multiselectable={picking}
+        aria-rowcount={rowIndexOf(items.length - 1)}
+      >
+        {variant === "compact" ? null : (
+          <TrackListHeader
+            rowIndex={rowIndexOf(-1)}
+            isCollection={isCollection}
+            sort={sort}
+            showReason={showReason}
+            showAddedBy={showAddedBy}
+            showYear={showYear}
+            showAddedAt={showAddedAt}
+            showPopular={showPopular}
+          />
+        )}
+        {onReorder ? (
+          <Suspense fallback={renderList(null)}>
+            <SortableTrackList
+              ids={ids}
+              titleOf={(id) => rows.find((row) => row.key === id)?.title || "Track"}
+              onReorder={onReorder}
+              overlay={overlayRow}
+              onPickUp={(id) => setPickedKey(String(id))}
+            >
+              {(SortableRow) => renderList(SortableRow)}
+            </SortableTrackList>
+          </Suspense>
+        ) : (
+          renderList(null)
+        )}
+      </div>
+    </>
   );
 }

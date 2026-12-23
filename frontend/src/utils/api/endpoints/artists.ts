@@ -1,6 +1,7 @@
 import { queryOptions } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { apiFetchWithin, createCoverCache } from "../core.ts";
+import { RELEASE_PAGE_SIZE } from "../../../../../lib/artistDiscography.ts";
 import { artistsClient } from "../clients/artists.ts";
 import { queryClient, queryKeys } from "../../../queryClient.ts";
 
@@ -52,7 +53,7 @@ export function extractYoutubeChannelId(
 
 const coverFetch = apiFetchWithin(4000);
 
-export const getReleaseGroupTracks = (
+const getReleaseGroupTracks = (
   mbid: string,
   { release, signal }: { release?: string; signal?: AbortSignal } = {},
 ) =>
@@ -63,10 +64,13 @@ export const getReleaseGroupTracks = (
     ),
   );
 
-export type AlbumEditions = InferResponseType<
-  (typeof artistsClient)["release-group"][":mbid"]["editions"]["$get"],
-  200
->;
+export const releaseTracksQueryOptions = (mbid: string | null, release?: string) =>
+  queryOptions({
+    queryKey: queryKeys.releaseGroupTracks(mbid, release),
+    queryFn: ({ signal }) => getReleaseGroupTracks(mbid ?? "", { release, signal }),
+    enabled: Boolean(mbid),
+    staleTime: 5 * 60 * 1000,
+  });
 
 export const getReleaseGroupEditions = (mbid: string, { signal }: { signal?: AbortSignal } = {}) =>
   parseResponse(
@@ -169,21 +173,32 @@ export const artistArchiveQueryOptions = (
   {
     q = "",
     page = 1,
+    size = RELEASE_PAGE_SIZE,
     sort = "date",
     dir = sort === "name" ? "asc" : "desc",
   }: {
     q?: string;
     page?: number;
+    size?: number;
     sort?: "date" | "name" | "popularity";
     dir?: "asc" | "desc";
   } = {},
 ) =>
   queryOptions({
-    queryKey: queryKeys.artistArchive(mbid, { q, page, sort, dir }),
+    queryKey: queryKeys.artistArchive(mbid, { q, page, size, sort, dir }),
     queryFn: ({ signal }) =>
       parseResponse(
         artistsClient[":mbid"].archive.$get(
-          { param: { mbid }, query: { q, page: String(page), sort, dir } },
+          {
+            param: { mbid },
+            query: {
+              q,
+              page: String(page),
+              size: size === RELEASE_PAGE_SIZE ? undefined : String(size),
+              sort,
+              dir,
+            },
+          },
           { init: { signal } },
         ),
       ),
@@ -198,7 +213,7 @@ export const artistPlaylistsQueryOptions = (mbid: string, artistName: string) =>
         artistsClient[":mbid"].playlists.$get(
           {
             param: { mbid: encodeURIComponent(mbid) },
-            query: { artistName: artistName.trim() || undefined },
+            query: { artistName: artistName.trim() || undefined, catalog: "aurral" },
           },
           { init: { signal } },
         ),
@@ -206,16 +221,13 @@ export const artistPlaylistsQueryOptions = (mbid: string, artistName: string) =>
     staleTime: 60 * 60 * 1000,
   });
 
-export const artistShowsQueryOptions = (mbid: string, artistName: string) =>
+export const artistShowsQueryOptions = (mbid: string) =>
   queryOptions({
-    queryKey: queryKeys.artistShows(mbid, artistName),
+    queryKey: queryKeys.artistShows(mbid),
     queryFn: ({ signal }) =>
       parseResponse(
         artistsClient[":mbid"].shows.$get(
-          {
-            param: { mbid: encodeURIComponent(mbid) },
-            query: { artistName: artistName.trim() || undefined },
-          },
+          { param: { mbid: encodeURIComponent(mbid) } },
           { init: { signal } },
         ),
       ),

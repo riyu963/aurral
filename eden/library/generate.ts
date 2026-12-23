@@ -10,7 +10,7 @@ import {
   type CatalogueTrack,
 } from "../catalogue/catalogue.ts";
 import { generatedCover } from "./cover.ts";
-import { writeSilentFlac, type CoverImage } from "./flac.ts";
+import { writeFlac, type CoverImage } from "./flac.ts";
 
 const UNKNOWN_DATE = "0001-01-01";
 const UNKNOWN_LENGTH_MS = 180_000;
@@ -80,19 +80,22 @@ function trackTags({ album, release, track }: PlannedTrack) {
   return tags;
 }
 
-export function trackFileName({ release, track }: PlannedTrack, extension: string) {
+export function trackFileName({ album, release, track }: PlannedTrack, extension: string) {
   const discs = new Set((release.tracks ?? []).map((entry) => entry.mediumnumber ?? 1)).size;
   const position = String(track.trackposition ?? 0).padStart(2, "0");
   const prefix = discs > 1 ? `${track.mediumnumber ?? 1}-${position}` : position;
-  return `${prefix} - ${pathPart(track.trackname ?? "Untitled")}.${extension}`;
+  const title = pathPart(track.trackname ?? "Untitled");
+  if (album.id === "03fce663-c450-34ab-afea-b8824796bb46")
+    return `${prefix}-new_order-${title.toLowerCase().replaceAll(" ", "_")}.${extension}`;
+  return `${prefix} - ${title}.${extension}`;
 }
 
-export function albumFolder(album: CatalogueAlbum) {
+function albumFolder(album: CatalogueAlbum) {
   const artist = artistNames(album).get(album.artistid ?? "") ?? "Unknown Artist";
   return path.join(pathPart(artist), pathPart(album.title));
 }
 
-export function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
+function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
   const edition = albumEdition(album);
   if (!edition) return [];
   return edition.tracks.map((track) => ({
@@ -103,13 +106,24 @@ export function planAlbum(album: CatalogueAlbum): PlannedTrack[] {
   }));
 }
 
-export function writeTrack(folder: string, planned: PlannedTrack, cover: CoverImage) {
+const tones = new Map([
+  ["4a7fea2e-545b-4c63-bc9a-9943cc3a29d7", 110],
+  ["9f9cf187-d6f9-437f-9d98-d59cdbd52757", 165],
+  ["c2e874ec-0376-4afc-8f77-4c6596c5283f", 220],
+]);
+
+function writeTrack(folder: string, planned: PlannedTrack, cover: CoverImage) {
   const file = path.join(folder, trackFileName(planned, "flac"));
-  writeSilentFlac(file, { durationMs: planned.durationMs, tags: trackTags(planned), cover });
+  writeFlac(file, {
+    frequency: tones.get(planned.track.recordingid ?? ""),
+    durationMs: planned.durationMs,
+    tags: trackTags(planned),
+    cover,
+  });
   return file;
 }
 
-export function writeAlbum(folder: string, tracks: PlannedTrack[]) {
+function writeAlbum(folder: string, tracks: PlannedTrack[]) {
   const [first] = tracks;
   if (!first) return [];
   mkdirSync(folder, { recursive: true });
@@ -220,7 +234,7 @@ const worldManifestSchema = v.array(
     ),
   }),
 );
-export type WorldManifest = v.InferOutput<typeof worldManifestSchema>;
+type WorldManifest = v.InferOutput<typeof worldManifestSchema>;
 
 // YouTube IDs are 11 URL-safe characters.
 export const worldSongId = (release: number, track: number) =>
@@ -254,4 +268,35 @@ export function generateWorld(catalogue: Catalogue, root: string) {
   });
   writeFileSync(path.join(root, WORLD_MANIFEST), JSON.stringify(manifest));
   return manifest;
+}
+
+export function findMusic(catalogue: Catalogue, query: string) {
+  const library = new Set(planLibrary(catalogue).map((tracks) => tracks[0]?.album.id));
+  const world = new Set(planWorld(catalogue).map((release) => release.id));
+  const matches: Record<"audible" | "library" | "downloadable" | "unavailable", string[]> = {
+    audible: [],
+    library: [],
+    downloadable: [],
+    unavailable: [],
+  };
+  const sourceFor = (id: string) => {
+    if (library.has(id)) return "library";
+    return world.has(id) ? "downloadable" : "unavailable";
+  };
+  const term = query.toLowerCase();
+  for (const album of catalogue.albums.values()) {
+    const artist = artistNames(album).get(album.artistid ?? "");
+    if (!artist) continue;
+    const tracks = planAlbum(album);
+    if (!tracks.length) continue;
+    const name = `${artist} / ${album.title}`;
+    const source = sourceFor(album.id);
+    if (name.toLowerCase().includes(term)) matches[source].push(name);
+    for (const { track } of tracks) {
+      if (!tones.has(track.recordingid ?? "") || source === "unavailable") continue;
+      const title = `${name} / ${track.trackname} (${source})`;
+      if (title.toLowerCase().includes(term)) matches.audible.push(title);
+    }
+  }
+  return matches;
 }

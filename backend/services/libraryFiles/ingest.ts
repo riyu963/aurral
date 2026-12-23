@@ -37,6 +37,8 @@ import {
 } from "./fileTransfer.ts";
 import { writeAudioTags } from "../audioTags.ts";
 import { rekeyLibraryAlbum } from "../libraryMediaStore.ts";
+import { playlistManager } from "../playlists/playlistManager.ts";
+import { commitDuplicateRemoval, commitLibraryMove } from "./fileIdentity.ts";
 import { findLibraryTrackAtPath, matchLibraryRecord } from "./libraryMatch.ts";
 import {
   SAME_LENGTH_MS,
@@ -46,7 +48,9 @@ import {
   formatGap,
   readRecording,
 } from "./recordings.ts";
-import { planTagFill } from "./tagFill.ts";
+import { planTagFill, type IsrcFillHint } from "./tagFill.ts";
+import { isrcKey } from "../importLists/catalogueIds.ts";
+import { lookupIds } from "../providers/metadataProvider.ts";
 import {
   addLibraryFileOperationItems,
   deleteLibraryFileOperationItems,
@@ -61,6 +65,7 @@ import {
 import { scheduleLibraryScan } from "../libraryScanWorker.ts";
 
 const CHUNK = 200;
+const ISRC_PLAN_BATCH = 50;
 
 type LibraryFileOperation = IngestOperation;
 type LibraryFileItem = ReturnType<typeof listLibraryFileOperationItems>[number];
@@ -234,7 +239,8 @@ async function planFill(
   {
     allowTrackLookup = false,
     probeWritable = false,
-  }: { allowTrackLookup?: boolean; probeWritable?: boolean } = {},
+    isrcHint = null,
+  }: { allowTrackLookup?: boolean; probeWritable?: boolean; isrcHint?: IsrcFillHint | null } = {},
 ) {
   const durationS = Number(metadata.format.duration);
   const fallbackDuration = Number.isFinite(durationS) ? Math.round(durationS * 1000) : null;
@@ -252,6 +258,7 @@ async function planFill(
         discNumber: record.discNumber || null,
         durationMs: recording.durationMs ?? fallbackDuration,
       },
+      isrcHint,
       allowTrackLookup,
       requireWritable: false,
       probeWritable,
@@ -519,14 +526,22 @@ async function placeRecord(
   albums: TagFillAlbums,
   recording: Recording,
   {
-    allowTrackLookup = false,
-    fillTags = false,
-  }: { allowTrackLookup?: boolean; fillTags?: boolean } = {},
+    root,
+    allowTrackLookup,
+    fillTags,
+    isrcHint = null,
+  }: {
+    root: string;
+    allowTrackLookup: boolean;
+    fillTags: boolean;
+    isrcHint?: IsrcFillHint | null;
+  },
 ) {
   const sameTrack = async (found: LibraryMatch) => {
     const files = [];
     for (const file of found.files)
-      if (!differentTracks(recording, await readRecording(file))) files.push(file);
+      if (isPathInsideRoot(file, root) && !differentTracks(recording, await readRecording(file)))
+        files.push(file);
     return { ...found, files };
   };
   const match = await sameTrack(matchLibraryRecord(record));
@@ -538,6 +553,7 @@ async function placeRecord(
   const fill = await planFill(item, record, fillMatch, metadata, albums, recording, {
     allowTrackLookup,
     probeWritable: fillTags,
+    isrcHint,
   });
   const canWriteAlbumArtist = Boolean(
     fillTags && fill.writable !== false && tagText(fill.tags?.albumArtist),
@@ -796,35 +812,147 @@ function resolveIngestPositionAndTagWrite(
   return { canWriteTags, trackNumber, discNumber };
 }
 
-async function planItem(
+type PreparedPlanItem = {
+  item: LibraryFileItem;
+  read: Awaited<ReturnType<typeof readIngestSourceMetadata>>;
+  record: LibraryFileRecord | null;
+  isrcKeys: string[];
+  isrcHint: IsrcFillHint | null;
+};
+
+function extractIsrcKeys(metadata: IAudioMetadata): string[] {
+  const list = Array.isArray(metadata.common.isrcs) ? metadata.common.isrcs : [];
+  return [
+    ...new Set(list.map((value) => isrcKey(value)).filter((key): key is string => Boolean(key))),
+  ];
+}
+
+function folderConsensusAlbum(group: PreparedPlanItem[]): string | null {
+  if (group.length < 2) return null;
+  const albumCounts = new Map<string, number>();
+  for (const entry of group) {
+    const albumMbid = entry.isrcHint?.albumMbid;
+    if (albumMbid) albumCounts.set(albumMbid, (albumCounts.get(albumMbid) ?? 0) + 1);
+  }
+  const [top, second] = [...albumCounts.entries()].sort((left, right) => right[1] - left[1]);
+  if (!top || top[1] < 2 || (second && second[1] === top[1])) return null;
+  return top[0];
+}
+
+function applyFolderIsrcConsensus(entries: PreparedPlanItem[]) {
+  const byGroup = new Map<string, PreparedPlanItem[]>();
+  for (const entry of entries) {
+    if (!entry.record || !entry.isrcHint?.recordingMbid) continue;
+    const albumKey = hasUnknownAlbum(entry.record.albumName)
+      ? ""
+      : entry.record.albumName.trim().toLowerCase();
+    const groupKey = `${path.dirname(entry.item.sourcePath)}\u0000${albumKey}`;
+    const list = byGroup.get(groupKey);
+    if (list) list.push(entry);
+    else byGroup.set(groupKey, [entry]);
+  }
+  for (const group of byGroup.values()) {
+    const albumMbid = folderConsensusAlbum(group);
+    if (!albumMbid) continue;
+    for (const entry of group) {
+      if (entry.isrcHint && !entry.isrcHint.albumMbid) {
+        entry.isrcHint = { ...entry.isrcHint, albumMbid };
+      }
+    }
+  }
+}
+
+async function prepareIngestBatch(
   operation: LibraryFileOperation,
-  item: LibraryFileItem,
-  plannedTargets: Set<string>,
-  albums: TagFillAlbums,
+  batch: LibraryFileItem[],
+): Promise<PreparedPlanItem[]> {
+  const entries: PreparedPlanItem[] = [];
+  const pendingIsrcKeys = new Set<string>();
+  for (const item of batch) {
+    const read = await readIngestSourceMetadata(item.sourcePath);
+    if (!read.ok) {
+      entries.push({ item, read, record: null, isrcKeys: [], isrcHint: null });
+      continue;
+    }
+    const record = buildMetadataRecord(
+      read.metadata,
+      item.sourcePath,
+      operation.options.sourcePath,
+    );
+    const isrcKeys = !hasRecordMbid(record) ? extractIsrcKeys(read.metadata) : [];
+    for (const key of isrcKeys) pendingIsrcKeys.add(key);
+    entries.push({ item, read, record, isrcKeys, isrcHint: null });
+  }
+  if (pendingIsrcKeys.size > 0) {
+    const lookedUp = await lookupIds([...pendingIsrcKeys]).catch(() => null);
+    if (lookedUp && lookedUp.size > 0) {
+      for (const entry of entries) {
+        if (!entry.isrcKeys.length) continue;
+        const hits = entry.isrcKeys
+          .map((key) => lookedUp.get(key))
+          .filter(
+            (
+              hit,
+            ): hit is {
+              trackMbid: string;
+              albumMbid: string | null;
+              artistMbid: string | null;
+            } => typeof hit?.trackMbid === "string" && hit.trackMbid.length > 0,
+          );
+        const recordings = [...new Set(hits.map((hit) => hit.trackMbid))];
+        if (recordings.length === 1 && hits[0]) {
+          entry.isrcHint = {
+            recordingMbid: hits[0].trackMbid,
+            albumMbid: hits[0].albumMbid,
+          };
+        }
+      }
+      applyFolderIsrcConsensus(entries);
+    }
+  }
+  return entries;
+}
+
+function resolvePlanInputs(
+  operation: LibraryFileOperation,
+  record: LibraryFileRecord,
+  isrcHint: IsrcFillHint | null,
 ) {
-  const root = resolveDownloadRoot();
-  const read = await readIngestSourceMetadata(item.sourcePath);
-  if (!read.ok) return read.result;
-  const record = buildMetadataRecord(read.metadata, item.sourcePath, operation.options.sourcePath);
   const hasEmbeddedMbid = hasRecordMbid(record);
+  const hasIsrcHint = Boolean(isrcHint?.recordingMbid);
   const canLookupMissingAlbum =
     operation.options.fillTags === true &&
     !hasUnknownArtist(record.artistName) &&
     hasUnknownAlbum(record.albumName) &&
     Boolean(record.title);
-  if (unknownIdentity(record) && !hasEmbeddedMbid && !canLookupMissingAlbum) {
+  const hasLookupPath = hasEmbeddedMbid || canLookupMissingAlbum || hasIsrcHint;
+  return { canLookupMissingAlbum, hasLookupPath };
+}
+
+async function planItem(
+  operation: LibraryFileOperation,
+  plannedTargets: Set<string>,
+  albums: TagFillAlbums,
+  prepared: PreparedPlanItem,
+) {
+  const root = resolveDownloadRoot();
+  const { item, read, record, isrcHint } = prepared;
+  if (!read.ok || !record)
+    return read.ok
+      ? { status: "skipped", reason: "Aurral could not read this file." }
+      : read.result;
+  const { canLookupMissingAlbum, hasLookupPath } = resolvePlanInputs(operation, record, isrcHint);
+  if (unknownIdentity(record) && !hasLookupPath) {
     return { status: "skipped", reason: unknownIdentityReason(record) };
   }
   const recording = await readRecording(item.sourcePath, read.metadata);
   const { match, fill } = await placeRecord(item, record, read.metadata, albums, recording, {
+    root,
     allowTrackLookup: canLookupMissingAlbum,
     fillTags: operation.options.fillTags === true,
+    isrcHint,
   });
-  const unknownReason = resolveUnknownMatchSkipReason(
-    match,
-    fill,
-    canLookupMissingAlbum || hasEmbeddedMbid,
-  );
+  const unknownReason = resolveUnknownMatchSkipReason(match, fill, hasLookupPath);
   if (unknownReason) return { status: "skipped", reason: unknownReason };
   const { canWriteTags, trackNumber, discNumber } = resolveIngestPositionAndTagWrite(
     operation,
@@ -872,13 +1000,17 @@ export async function planIngest(operation: LibraryFileOperation, deadline: numb
   while (Date.now() < deadline) {
     const batch = listLibraryFileOperationItems(operation.id, { statuses: ["new"], limit: CHUNK });
     if (!batch.length) return true;
-    for (const item of batch) {
-      updateLibraryFileOperationItem(
-        operation.id,
-        item.position,
-        await planItem(operation, item, plannedTargets, albums),
-      );
-      if (Date.now() >= deadline) return false;
+    for (let start = 0; start < batch.length; start += ISRC_PLAN_BATCH) {
+      const slice = batch.slice(start, start + ISRC_PLAN_BATCH);
+      const prepared = await prepareIngestBatch(operation, slice);
+      for (const entry of prepared) {
+        updateLibraryFileOperationItem(
+          operation.id,
+          entry.item.position,
+          await planItem(operation, plannedTargets, albums, entry),
+        );
+        if (Date.now() >= deadline) return false;
+      }
     }
   }
   return false;
@@ -1057,7 +1189,7 @@ async function validateIngestItemSafety(item: FiledItem) {
   return null;
 }
 
-export async function applyIngestItem(operation: LibraryFileOperation, item: FiledItem) {
+async function fileIngestItem(operation: LibraryFileOperation, item: FiledItem) {
   const blocked = await validateIngestItemSafety(item);
   if (blocked) return blocked;
   if (item.details.action === "remove-duplicate") return removeDuplicateSource(item);
@@ -1078,6 +1210,23 @@ export async function applyIngestItem(operation: LibraryFileOperation, item: Fil
     : result;
 }
 
+export async function applyIngestItem(operation: LibraryFileOperation, item: FiledItem) {
+  const result = await fileIngestItem(operation, item);
+  if (
+    operation.options.mode !== "move" ||
+    (result.status !== "done" && result.status !== "duplicate")
+  )
+    return result;
+  if (!getLibraryMediaFile({ source: "aurral", path: item.sourcePath })) return result;
+  if (getLibraryMediaFile({ source: "aurral", path: item.targetPath })) {
+    commitDuplicateRemoval(item.sourcePath, item.targetPath);
+  } else {
+    commitLibraryMove(item.sourcePath, item.targetPath);
+  }
+  const details = ("details" in result && result.details) || item.details;
+  return { ...result, details: { ...details, relocated: true } };
+}
+
 export function ingestScanRequest(
   operation: LibraryFileOperation,
   items: { status: string; sourcePath: string; targetPath?: string | null }[],
@@ -1094,27 +1243,34 @@ type FinishIngestRow = Pick<
   "position" | "source_path" | "target_path" | "status" | "details_json"
 >;
 
+function keptInSource(details: ReturnType<typeof readItemDetails>) {
+  return details === null || details.removable === true;
+}
+
 function collectIngestFolderSummary(items: FinishIngestRow[], mode: TransferMode) {
   const folders = new Map<string, Set<string>>();
   const unfiled = new Set<string>();
   const filedFrom = new Map<string, FinishIngestRow[]>();
+  let relocated = false;
   for (const item of items) {
     const folder = path.dirname(item.source_path);
-    if (item.status === "done") filedFrom.set(folder, [...(filedFrom.get(folder) || []), item]);
+    if (item.status === "done") {
+      const filed = filedFrom.get(folder) ?? [];
+      filed.push(item);
+      filedFrom.set(folder, filed);
+    }
     const details = readItemDetails(item.details_json);
-    const kept =
-      mode === "move" &&
-      item.status === "duplicate" &&
-      (details === null || details.removable === true);
-    if (!["done", "duplicate"].includes(item.status) || !item.target_path || kept) {
+    const kept = mode === "move" && item.status === "duplicate" && keptInSource(details);
+    if (!item.target_path || kept || !["done", "duplicate"].includes(item.status)) {
       unfiled.add(folder);
       continue;
     }
-    const targets = folders.get(folder) || new Set<string>();
+    if (details?.relocated === true) relocated = true;
+    const targets = folders.get(folder) ?? new Set<string>();
     targets.add(path.dirname(item.target_path));
     folders.set(folder, targets);
   }
-  return { folders, unfiled, filedFrom };
+  return { folders, unfiled, filedFrom, relocated };
 }
 
 async function transferFolderAlbumArt(
@@ -1179,13 +1335,14 @@ export async function finishIngest(operation: LibraryFileOperation) {
       "SELECT position, source_path, target_path, status, details_json FROM library_file_operation_items WHERE operation_id = ?",
     )
     .all(operation.id);
-  const { folders, unfiled, filedFrom } = collectIngestFolderSummary(items, mode);
+  const { folders, unfiled, filedFrom, relocated } = collectIngestFolderSummary(items, mode);
   for (const [folder, targets] of folders) {
     const [target] = targets;
     if (!target || targets.size !== 1 || unfiled.has(folder)) continue;
     await transferFolderAlbumArt(operation.id, folder, target, mode, filedFrom.get(folder) || []);
   }
   if (mode === "move") {
+    if (relocated) playlistManager.requestPlaylistSync();
     const deepestFirst = [...folders.keys()].sort((left, right) => right.length - left.length);
     for (const folder of deepestFirst) await removeEmptyDirectories(folder, sourceRoot);
   }
@@ -1274,6 +1431,7 @@ async function takeBackDouble(
   media: LibraryMediaFilesRow,
   removed: Set<string>,
 ) {
+  const root = resolveDownloadRoot();
   const others = db
     .prepare<[number, number | null, string], string>(
       `SELECT path FROM library_media_files
@@ -1282,7 +1440,7 @@ async function takeBackDouble(
     )
     .pluck()
     .all(media.track_id, media.album_id, item.target_path)
-    .filter((other) => !removed.has(other));
+    .filter((other) => !removed.has(other) && isPathInsideRoot(other, root));
   const filed = await readRecording(item.target_path);
   const kept = [];
   for (const other of others) {
@@ -1298,7 +1456,7 @@ async function takeBackDouble(
       .pluck()
       .get(media.track_id) || details.title;
   const verdict = await compareWithLibrary(filed, kept, title);
-  if (verdict.reason) return null;
+  if (verdict.reason || !verdict.targetPath) return null;
   const sidecars = (details.sidecars || []).map(
     (extension: string) =>
       [
@@ -1313,16 +1471,28 @@ async function takeBackDouble(
     details,
     sidecars,
   );
-  if (reverted) removed.add(item.target_path);
+  if (reverted) {
+    removed.add(item.target_path);
+    if (details.relocated === true) {
+      commitDuplicateRemoval(item.target_path, verdict.targetPath);
+    }
+  }
   return reverted;
 }
 
 async function monitorTracks(operation: LibraryFileOperation, placed: Placed[]) {
-  const trackIds = new Set(placed.map(({ media }) => media.track_id));
   const albumIds = new Set(placed.map(({ media }) => media.album_id).filter(Boolean));
-  const monitorTrack = db.prepare("UPDATE library_tracks SET monitored = 1 WHERE id = ?");
+  const monitorAlbumTrack = db.prepare<[number, number]>(
+    "UPDATE library_album_tracks SET monitored = 1 WHERE album_id = ? AND track_id = ?",
+  );
+  const monitorAllTrackLinks = db.prepare<[number]>(
+    "UPDATE library_album_tracks SET monitored = 1 WHERE track_id = ?",
+  );
   db.transaction(() => {
-    for (const trackId of trackIds) monitorTrack.run(trackId);
+    for (const { media } of placed) {
+      if (media.album_id != null) monitorAlbumTrack.run(media.album_id, media.track_id);
+      else monitorAllTrackLinks.run(media.track_id);
+    }
   })();
   invalidateLibraryQueryCache({ persistedGenres: false });
   if (operation.options.monitor === "albums") {
@@ -1344,6 +1514,7 @@ async function settleIngestDoubles(operation: LibraryFileOperation, placed: Plac
   const removed = new Set<string>();
   const changed: string[] = [];
   const art = new Map<string, Map<string, string>>();
+  let relocated = false;
   for (const entry of placed) {
     try {
       const taken = await takeBackDouble(operation, entry.item, entry.media, removed);
@@ -1351,7 +1522,9 @@ async function settleIngestDoubles(operation: LibraryFileOperation, placed: Plac
       changed.push(...taken);
       const folder = path.dirname(entry.item.target_path);
       const images = art.get(folder) || new Map<string, string>();
-      for (const name of readItemDetails(entry.item.details_json)?.art || []) {
+      const details = readItemDetails(entry.item.details_json);
+      if (details?.relocated === true) relocated = true;
+      for (const name of details?.art || []) {
         images.set(name, path.dirname(entry.item.source_path));
       }
       art.set(folder, images);
@@ -1363,6 +1536,7 @@ async function settleIngestDoubles(operation: LibraryFileOperation, placed: Plac
       });
     }
   }
+  if (relocated) playlistManager.requestPlaylistSync();
   for (const [folder, images] of art) {
     await takeBackAlbumArt(folder, images, operation.options.mode);
   }

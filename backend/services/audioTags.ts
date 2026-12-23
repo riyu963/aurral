@@ -513,10 +513,16 @@ function cleanPatchComments(comments: TagPatch["comments"]) {
 }
 
 function buildId3ReplacementPatch(source: IAudioMetadata, patch: TagPatch): TagPatch {
-  const legacyTags =
-    source.native["ID3v2.3"] ?? source.native["ID3v2.2"] ?? source.native["ID3v2.4"] ?? [];
+  // A file can carry more than one ID3 tag, such as a v2.3 tag followed by a
+  // v2.4 tag. The writer drops user-defined TXXX frames from both, so keep
+  // them from every tag the file has.
+  const id3Tags = [
+    ...(source.native["ID3v2.3"] ?? []),
+    ...(source.native["ID3v2.2"] ?? []),
+    ...(source.native["ID3v2.4"] ?? []),
+  ];
   const native: Record<string, NonNullable<TagPatch["native"]>[string]> = unmappedLegacyTxxx(
-    legacyTags,
+    id3Tags,
     patch,
   );
   const identity = readIdentity(source);
@@ -786,6 +792,52 @@ function resolveTargetAlbumArtist(
   return "";
 }
 
+// Without a resolved release, keep the source edition unless the destination
+// contradicts it. An album-wide track count is not a per-disc total.
+function conflictsWithEdition(
+  current: ReturnType<typeof readFields>,
+  values: Record<string, TagFieldValue>,
+) {
+  if (current.trackTotal && positive(values.trackNumber) > current.trackTotal) return true;
+  if (current.discTotal && positive(values.discNumber) > current.discTotal) return true;
+  if (current.releaseMbid && values.releaseMbid) {
+    return current.releaseMbid.toLowerCase() !== text(values.releaseMbid).toLowerCase();
+  }
+  return (["album", "releaseGroupMbid"] as const).some(
+    (key) =>
+      current[key] && values[key] && current[key].toLowerCase() !== text(values[key]).toLowerCase(),
+  );
+}
+
+const SOURCE_EDITION_FIELDS: AudioTagField[] = [
+  "releaseMbid",
+  "releaseGroupMbid",
+  "trackTotal",
+  "discTotal",
+  "releaseTrackMbid",
+  "releaseCountry",
+  "label",
+  "media",
+  "barcode",
+  "catalogNumber",
+  "discSubtitle",
+];
+
+function fieldsToClear(
+  current: ReturnType<typeof readFields>,
+  values: Record<string, TagFieldValue>,
+  clear: AudioTagField[],
+  unresolvedEdition?: boolean,
+) {
+  if (!unresolvedEdition || !conflictsWithEdition(current, values)) return clear;
+  return [...clear, ...SOURCE_EDITION_FIELDS.filter((field) => isEmpty(values[field]))];
+}
+
+export type AudioCoverPicture = {
+  data: Uint8Array;
+  format: string;
+};
+
 export async function writeAudioTags(
   filePath: string,
   values: Record<string, TagFieldValue> = {},
@@ -793,12 +845,20 @@ export async function writeAudioTags(
     fillOnly = false,
     identity = null,
     clear = [],
-  }: { fillOnly?: boolean; identity?: object | null; clear?: AudioTagField[] } = {},
+    unresolvedEdition,
+    cover = null,
+  }: {
+    fillOnly?: boolean;
+    identity?: object | null;
+    clear?: AudioTagField[];
+    unresolvedEdition?: boolean;
+    cover?: AudioCoverPicture | null;
+  } = {},
 ) {
   const metadata = await readMetadata(filePath);
   const current = readFields(metadata);
   const changes = planChanges(current, values, fillOnly);
-  for (const field of clear) {
+  for (const field of fieldsToClear(current, values, clear, unresolvedEdition)) {
     if (!isEmpty(current[field])) changes[field] = null;
   }
   const changed = Object.keys(changes).filter(isAudioTagField);
@@ -812,6 +872,9 @@ export async function writeAudioTags(
     changes.albumArtist === null,
   );
   if (identity) applyIdentityTagPatch(metadata, identity, patch);
+  if (cover) {
+    patch.picture = [{ data: cover.data, format: cover.format, type: "Cover (front)" }];
+  }
   if (Object.keys(patch).length) await updateTags(filePath, metadata, patch);
   return changed;
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -33,8 +33,6 @@ const [
   { pendingLidarrConversion, setUpLidarrPlugin },
   { encryptWithKey },
   { getSettingsEncryptionKey },
-  { dbOps, userOps },
-  { getInboxForUser },
 ] = await setupIsolatedBackend(
   "plugin-install",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -47,8 +45,6 @@ const [
   () => import("../../backend/services/lidarrConversionReport.ts"),
   () => import("../../backend/config/encryption.ts"),
   () => import("../../backend/db/helpers/settings.ts"),
-  () => import("../../backend/db/helpers/index.ts"),
-  () => import("../../backend/services/inboxService.ts"),
 );
 
 const admin = signedInAs(testUser(1, { username: "admin", role: "admin" })).route(
@@ -114,14 +110,14 @@ let scratch = "";
 beforeEach(async () => {
   resetDatabase(db);
   resetOfficialCatalogCache();
-  scratch = await mkdtemp(path.join(tmpdir(), "aurral-plugin-install-"));
+  scratch = await fs.mkdtemp(path.join(tmpdir(), "aurral-plugin-install-"));
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   stopAllPlugins();
-  await rm(pluginsDir(), { recursive: true, force: true });
-  await rm(scratch, { recursive: true, force: true });
+  await fs.rm(pluginsDir(), { recursive: true, force: true });
+  await fs.rm(scratch, { recursive: true, force: true });
 });
 
 afterAll(async () => {
@@ -151,6 +147,27 @@ test("a plugin installs off from a compressed zip link and updates from the same
   served = plugin("1.1.0");
   await updatePluginFromSource("box");
   assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.1.0");
+});
+
+test("a plugin installs and updates when its staging folder is on another filesystem", async (t) => {
+  let served = plugin("1.0.0");
+  const server = await createMockHttpServer((_request, response) => response.end(served));
+  t.onTestFinished(server.close);
+  const rename = fs.rename.bind(fs);
+  vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (String(from).includes("plugin-installs"))
+      throw Object.assign(new Error("cross-device link not permitted, rename"), { code: "EXDEV" });
+    return rename(from, to);
+  });
+
+  const inspected = await inspectPluginLink(`${server.url}/box.zip`);
+  await installPluginLink(inspected.token, ["box"]);
+  assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.0.0");
+
+  served = plugin("1.1.0");
+  await updatePluginFromSource("box");
+  assert.equal((await listPlugins()).plugins[0]?.manifest?.version, "1.1.0");
+  assert.deepEqual(await fs.readdir(pluginsDir()), ["box"]);
 });
 
 test("a GitHub repo link offers each plugin in it and installs the ones chosen", async (t) => {
@@ -323,9 +340,6 @@ test("the daily check finds newer versions with what they add, and Update all in
   };
 
   box = JSON.stringify({ ...JSON.parse(manifest("1.1.0")), apiAccess: true });
-  const adminUser = userOps.createUser("admin", "hash", "admin");
-  const regularUser = userOps.createUser("listener", "hash", "user");
-  assert.ok(adminUser && regularUser);
   await checkPluginUpdates(1000);
   assert.deepEqual(await updates(), {
     checkedAt: 1000,
@@ -334,24 +348,12 @@ test("the daily check finds newer versions with what they add, and Update all in
       ["crate", "1.0.0", undefined, undefined],
     ],
   });
-  const adminInbox = getInboxForUser(adminUser.id);
-  assert.equal(adminInbox.items.length, 1);
-  assert.equal(adminInbox.items[0]?.kind, "pluginUpdate");
-  assert.equal(adminInbox.items[0]?.title, "Box 1.1.0 is available");
-  assert.equal(adminInbox.items[0]?.href, "?settings=plugins");
-  assert.equal(getInboxForUser(regularUser.id).items.length, 0);
-
-  dbOps.updateInboxItem(adminUser.id, adminInbox.items[0].id!, { isDismissed: true });
-  await checkPluginUpdates(2000);
-  assert.equal(getInboxForUser(adminUser.id).items.length, 0);
-
   const response = await admin.request("/plugins/updates", { method: "POST" });
   assert.deepEqual(await response.json(), { installed: [{ id: "box", version: "1.1.0" }] });
   assert.deepEqual((await updates()).plugins, [
     ["box", "1.1.0", undefined, undefined],
     ["crate", "1.0.0", undefined, undefined],
   ]);
-  assert.equal(getInboxForUser(adminUser.id).items.length, 0);
 });
 
 test("the official catalog reads catalog.json from the latest release, falls back on 404, and installs by id", async (t) => {
@@ -380,6 +382,7 @@ test("the official catalog reads catalog.json from the latest release, falls bac
           version: 1,
           plugins: [
             JSON.parse(manifest("1.0.0", "box")),
+            { ...JSON.parse(manifest("1.0.0", "unsupported")), requires: ["futureFeature"] },
             { ...JSON.parse(manifest("1.0.0", "future")), api: 99 },
           ],
         }),
@@ -423,13 +426,21 @@ test("the official catalog reads catalog.json from the latest release, falls bac
           name: "Box",
           version: "1.0.0",
           api: 1,
+          requires: [],
           apiAccess: false,
+          userAccess: false,
+          playerControl: false,
           downloadSource: null,
           events: [],
           importList: null,
           radio: false,
+          albumGroups: false,
+          pages: false,
+          sections: [],
+          search: false,
           schedule: null,
           settings: [],
+          personalSettings: [],
           test: false,
           uses: [],
           actions: [
@@ -439,6 +450,9 @@ test("the official catalog reads catalog.json from the latest release, falls bac
               target: "playlist",
               admin: false,
               background: false,
+              input: null,
+              fields: [],
+              confirm: null,
             },
           ],
         },
@@ -470,22 +484,22 @@ test("the official catalog reads catalog.json from the latest release, falls bac
 
 test("a zip with a path outside its folder is refused before anything is written", async () => {
   const archive = path.join(scratch, "evil.zip");
-  await writeFile(
+  await fs.writeFile(
     archive,
     zip({ "manifest.json": manifest("1.0.0"), "index.js": "", "../escaped.js": "" }),
   );
   const target = path.join(scratch, "plugin");
 
   await assert.rejects(unpackPluginArchive(archive, target), /a path outside its folder/);
-  await assert.rejects(access(path.join(scratch, "escaped.js")));
+  await assert.rejects(fs.access(path.join(scratch, "escaped.js")));
 
   const nested = path.join(scratch, "nested.zip");
-  await writeFile(
+  await fs.writeFile(
     nested,
     zip({ "repo/manifest.json": manifest("1.0.0"), "repo/index.js": "", "repo/../escaped.js": "" }),
   );
   await assert.rejects(unpackPluginArchive(nested, target), /a path outside its folder/);
-  await assert.rejects(access(path.join(scratch, "escaped.js")));
+  await assert.rejects(fs.access(path.join(scratch, "escaped.js")));
 });
 
 test("an agent with a developer key writes and tests a plugin over MCP, and it stays off", async () => {
@@ -522,7 +536,10 @@ test("an agent with a developer key writes and tests a plugin over MCP, and it s
   const written = await call(key, "write_plugin", {
     id: "box",
     manifest: JSON.parse(manifest("1.0.0")),
-    code: `export default { actions: { send: ({ playlist, user }) => { console.log("sending"); return { message: user.username + " sent " + playlist.name }; } } };`,
+    code: `export default {
+      actions: { send: ({ playlist, user }) => { console.log("sending"); return { message: user.username + " sent " + playlist.name }; } },
+      suggest: { send: ({ user, query }) => query === "bad" ? [123] : [user.username + ":" + query] },
+    };`,
   });
   assert.equal(JSON.parse(written.text).loads, true);
 
@@ -537,6 +554,26 @@ test("an agent with a developer key writes and tests a plugin over MCP, and it s
   );
   assert.deepEqual(tested.answer, { message: "agent sent Road trip" });
   assert.ok(tested.logs.some((line: { message: string }) => line.message === "sending"));
+  const suggested = JSON.parse(
+    (
+      await call(key, "test_plugin", {
+        id: "box",
+        path: "suggest.send",
+        input: { query: "glo" },
+      })
+    ).text,
+  );
+  assert.deepEqual(suggested.answer, ["agent:glo"]);
+  const badSuggested = JSON.parse(
+    (
+      await call(key, "test_plugin", {
+        id: "box",
+        path: "suggest.send",
+        input: { query: "bad" },
+      })
+    ).text,
+  );
+  assert.equal(badSuggested.ok, false);
   assert.equal((await listPlugins()).plugins[0]?.enabled, false);
 
   await admin.request("/plugins/box", {

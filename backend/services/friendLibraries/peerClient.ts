@@ -6,6 +6,7 @@ import { db } from "../../config/db-sqlite.ts";
 import type { HubLinksRow } from "../../db/rows.ts";
 import { authorized, hubLinksEnabled, hubRequest, markLinkBroken, refusalOf } from "../hubLink.ts";
 import { logger } from "../logger.ts";
+import { trackAudioTransfer } from "../playbackActivity.ts";
 import { streamSubsonicAudio } from "../subsonicTranscodeService.ts";
 import {
   getConnectedFriendLibrary,
@@ -45,7 +46,7 @@ export const incomingShareSchema = v.object({
   acceptedAt: v.nullable(v.number()),
 });
 
-export const hubFriendLibrariesSchema = v.object({
+const hubFriendLibrariesSchema = v.object({
   outgoing: v.array(outgoingShareSchema),
   incoming: v.array(incomingShareSchema),
   connectActive: v.boolean(),
@@ -332,6 +333,7 @@ export async function streamLibraryAudioPath(
       return true;
     }
 
+    trackAudioTransfer(res);
     await pipeline(Readable.from(upstream.body), res).catch((error: unknown) => {
       if (!controller.signal.aborted && !res.destroyed) {
         logger.info("friends", "Friend audio stream stopped early", {

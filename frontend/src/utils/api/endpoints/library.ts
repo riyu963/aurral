@@ -68,11 +68,7 @@ type ArtistMonitoringInput = NonNullable<
   NonNullable<Parameters<typeof libraryArtistsClient.artists.$post>[0]>["json"]["monitoring"]
 >;
 
-type ActiveDownloadStart = {
-  albumMbid?: string | null;
-  artistMbid?: string | null;
-  track?: { mbid: string | null; artistName?: string | null; trackName?: string | null };
-};
+type ActiveDownloadStart = Parameters<typeof addActiveDownload>[1];
 
 export type LibraryPageResponse = InferResponseType<typeof libraryClient.$get, 200>;
 export type LibraryHomeResponse = InferResponseType<typeof libraryClient.home.$get, 200>;
@@ -81,6 +77,7 @@ export type ArtistsInLibrary = InferResponseType<typeof libraryMiscClient.lookup
 
 export type MonitoringResult = {
   monitored: boolean;
+  albumId?: string;
   cancelledJobIds?: string[];
   cleanupFailed?: boolean;
 };
@@ -101,7 +98,7 @@ const mergeSignals = (
   return callerSignal || querySignal;
 };
 
-const libraryPageParams = (options: LibraryPageOptions = {}) =>
+export const libraryPageParams = (options: LibraryPageOptions = {}) =>
   Object.fromEntries(
     Object.entries({
       kind: options.kind,
@@ -163,6 +160,19 @@ const authenticatedCollections = <
   ...(Array.isArray(library.tracks) && { tracks: withAuthenticatedArtworkList(library.tracks) }),
 });
 
+export async function fetchFavoritePage(
+  query: InferRequestType<typeof libraryClient.favorites.page.$get>["query"],
+  signal: AbortSignal,
+) {
+  const { pages, ...result } = await parseResponse(
+    libraryClient.favorites.page.$get({ query }, { init: { signal } }),
+  );
+  return {
+    ...result,
+    pages: pages.map((page) => ({ ...page, ...authenticatedCollections(page) })),
+  };
+}
+
 const withAuthenticatedLibraryArtwork = (library: LibraryPageResponse): LibraryPageResponse => ({
   ...library,
   ...authenticatedCollections(library),
@@ -191,7 +201,8 @@ export async function fetchLibraryHome(
       return withAuthenticatedLibraryHomeArtwork(preloadedData);
     }
   }
-  const query: { source?: string; limit?: string } = {
+  const query = {
+    compact: "true",
     source: normalizedSource || "all",
     ...(limit !== undefined && { limit: String(limit) }),
   };
@@ -266,17 +277,22 @@ export const invalidateLibraryViews = () => {
   ]);
 };
 
-export const updateLibraryArtistMbid = async (artistId: string | number, mbid: string | null) => {
-  const result = await parseResponse(
-    libraryMatchesClient.artists[":id"].mbid.$put({
-      param: { id: encodeURIComponent(artistId) },
-      json: { mbid },
-    }),
-  );
+const invalidateLibraryAfter = async <T>(request: Promise<T>): Promise<T> => {
+  const result = await request;
   clearLibraryPageCache();
   void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix });
   return result;
 };
+
+export const updateLibraryArtistMbid = (artistId: string | number, mbid: string | null) =>
+  invalidateLibraryAfter(
+    parseResponse(
+      libraryMatchesClient.artists[":id"].mbid.$put({
+        param: { id: encodeURIComponent(artistId) },
+        json: { mbid },
+      }),
+    ),
+  );
 
 export const fetchLibraryArtistMatches = (
   artistId: string | number,
@@ -302,20 +318,15 @@ export const fetchLibraryAlbumMatches = (
     ),
   );
 
-export const updateLibraryAlbumReleaseGroup = async (
-  albumId: string | number,
-  mbid: string | null,
-) => {
-  const result = await parseResponse(
-    libraryMatchesClient.albums[":id"]["release-group"].$put({
-      param: { id: encodeURIComponent(albumId) },
-      json: { mbid },
-    }),
+export const updateLibraryAlbumReleaseGroup = (albumId: string | number, mbid: string | null) =>
+  invalidateLibraryAfter(
+    parseResponse(
+      libraryMatchesClient.albums[":id"]["release-group"].$put({
+        param: { id: encodeURIComponent(albumId) },
+        json: { mbid },
+      }),
+    ),
   );
-  clearLibraryPageCache();
-  void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix });
-  return result;
-};
 
 export const fetchLibraryTrackMatches = (trackId: string | number, { signal }: SignalOptions) =>
   parseResponse(
@@ -325,17 +336,15 @@ export const fetchLibraryTrackMatches = (trackId: string | number, { signal }: S
     ),
   );
 
-export const updateLibraryTrackRecording = async (trackId: string | number, mbid: string) => {
-  const result = await parseResponse(
-    libraryMatchesClient.tracks[":id"].recording.$put({
-      param: { id: encodeURIComponent(trackId) },
-      json: { mbid },
-    }),
+export const updateLibraryTrackRecording = (trackId: string | number, mbid: string) =>
+  invalidateLibraryAfter(
+    parseResponse(
+      libraryMatchesClient.tracks[":id"].recording.$put({
+        param: { id: encodeURIComponent(trackId) },
+        json: { mbid },
+      }),
+    ),
   );
-  clearLibraryPageCache();
-  void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix });
-  return result;
-};
 
 export const getLibraryCustomArtworkUrl = (
   kind: "album" | "track",
@@ -370,17 +379,13 @@ export const libraryFavoritesQueryOptions = queryOptions({
   staleTime: 30_000,
 });
 
-export const libraryArtistPlaysQueryOptions = (artistId: string) =>
+export const trackFavoritesQuery = (userId: number | undefined, ids: string) =>
   queryOptions({
-    queryKey: queryKeys.libraryArtistPlays(artistId),
+    queryKey: [...queryKeys.trackFavorites, userId, ids],
+    enabled: userId != null && userId > 0 && ids.length > 0,
+    staleTime: 30_000,
     queryFn: ({ signal }) =>
-      parseResponse(
-        libraryClient.artists[":artistId"].plays.$get(
-          { param: { artistId } },
-          { init: { signal } },
-        ),
-      ).then(({ plays }) => plays),
-    staleTime: 15_000,
+      parseResponse(libraryClient.favorites.tracks.$get({ query: { ids } }, { init: { signal } })),
   });
 
 const waitForLibraryFavoritesRefresh = async () => {
@@ -421,6 +426,11 @@ const writeLibraryFavorites = <T>(send: () => Promise<T>): Promise<T> => {
   const write = libraryFavoritesWrite.then(async () => {
     try {
       const data = await send();
+      void queryClient.invalidateQueries({ queryKey: queryKeys.trackFavorites });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.catalogFavorites });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.libraryView({ section: "favorites" }),
+      });
       if (generation !== getLibraryFavoritesGeneration()) return data;
       try {
         const refreshed = await fetchLibraryFavorites();
@@ -502,23 +512,42 @@ export type LibraryArtist = Awaited<ReturnType<typeof fetchLibraryArtist>>;
 
 const fetchLibraryArtistLookup = (
   mbid: string | null | undefined,
-  { signal }: SignalOptions = {},
+  { signal, artistName }: SignalOptions & { artistName?: string | null } = {},
 ) =>
   parseResponse(
     libraryMiscClient.lookup[":mbid"].$get(
-      { param: { mbid: encodeURIComponent(String(mbid)) } },
+      {
+        param: { mbid: encodeURIComponent(String(mbid)) },
+        query: artistName?.trim() ? { artistName: artistName.trim() } : {},
+      },
+      { init: { signal } },
+    ),
+  );
+
+export const fetchLibraryArtistAppearances = (
+  artistId: string | number,
+  { signal }: SignalOptions = {},
+) =>
+  parseResponse(
+    libraryClient.artists[":artistId"].appearances.$get(
+      { param: { artistId: encodeURIComponent(String(artistId)) } },
       { init: { signal } },
     ),
   );
 
 export const lookupArtistInLibrary = (
   mbid: string | null | undefined,
-  { signal, bypassCache = false }: SignalOptions & { bypassCache?: boolean } = {},
+  {
+    signal,
+    bypassCache = false,
+    artistName,
+  }: SignalOptions & { bypassCache?: boolean; artistName?: string | null } = {},
 ) => {
-  if (signal && !bypassCache) return fetchLibraryArtistLookup(mbid, { signal });
+  if (signal && !bypassCache) return fetchLibraryArtistLookup(mbid, { signal, artistName });
   return queryClient.fetchQuery({
     queryKey: queryKeys.libraryLookupDetails(mbid),
-    queryFn: ({ signal: querySignal }) => fetchLibraryArtistLookup(mbid, { signal: querySignal }),
+    queryFn: ({ signal: querySignal }) =>
+      fetchLibraryArtistLookup(mbid, { signal: querySignal, artistName }),
     staleTime: bypassCache ? 0 : 15_000,
   });
 };
@@ -539,7 +568,7 @@ const writeLibraryLookupCache = (lookup: ArtistsInLibrary) => {
   });
 };
 
-export const LIBRARY_LOOKUP_BATCH_SIZE = 100;
+const LIBRARY_LOOKUP_BATCH_SIZE = 100;
 
 export const libraryLookupBatchQuery = (mbids: string[] | null | undefined) => {
   const ids = [...new Set((Array.isArray(mbids) ? mbids : []).filter(Boolean))].sort();
@@ -565,19 +594,19 @@ export const libraryLookupBatchQuery = (mbids: string[] | null | undefined) => {
   };
 };
 
-export const lookupArtistsInLibraryBatch = async (
-  mbids: string[] | null | undefined,
-): Promise<ArtistsInLibrary> => {
-  if (!Array.isArray(mbids) || !mbids.some(Boolean)) return {};
-  return queryClient.fetchQuery(libraryLookupBatchQuery(mbids));
-};
-
 const fetchAlbumsInLibrary = (mbids: string[], signal: AbortSignal | undefined) =>
   parseResponse(
     libraryMiscClient.albums.lookup.batch.$post({ json: { mbids } }, { init: { signal } }),
   );
 
 type AlbumsInLibrary = Awaited<ReturnType<typeof fetchAlbumsInLibrary>>;
+
+export const libraryAlbumLookupQuery = (ids: string[]) =>
+  queryOptions({
+    queryKey: queryKeys.libraryAlbumLookup(ids),
+    queryFn: ({ signal }) => fetchAlbumsInLibrary(ids, signal),
+    staleTime: 15_000,
+  });
 
 export const lookupAlbumsInLibraryBatch = (
   mbids: (string | null | undefined)[] | null | undefined,
@@ -588,11 +617,7 @@ export const lookupAlbumsInLibraryBatch = (
   ].sort();
   if (!ids.length) return Promise.resolve<AlbumsInLibrary>({});
   if (bypassCache) return fetchAlbumsInLibrary(ids, signal);
-  return queryClient.fetchQuery({
-    queryKey: queryKeys.libraryAlbumLookup(ids),
-    queryFn: ({ signal: querySignal }) => fetchAlbumsInLibrary(ids, querySignal),
-    staleTime: 15_000,
-  });
+  return queryClient.fetchQuery(libraryAlbumLookupQuery(ids));
 };
 
 export const refreshActiveDownloads = () =>
@@ -679,6 +704,9 @@ export const updateLibraryArtist = (
 const postTrackDownload = (track: Parameters<typeof requestLibraryTrack>[0]) =>
   parseResponse(libraryDownloadsClient.downloads.track.$post({ json: track }));
 
+export const prepareTrackDownload = (track: Parameters<typeof requestLibraryTrack>[0]) =>
+  libraryDownloadsClient.downloads.track.prepare.$post({ json: track }).catch(() => undefined);
+
 export const downloadTrackToLibrary = async (
   track: Parameters<typeof requestLibraryTrack>[0],
 ): Promise<WithAbsentKeys<Awaited<ReturnType<typeof postTrackDownload>>>> => {
@@ -687,6 +715,8 @@ export const downloadTrackToLibrary = async (
     markDownloadStarted({
       track: {
         mbid: track.trackMbid || null,
+        albumMbid: track.albumMbid,
+        albumName: track.albumName,
         artistName: track.artistName,
         trackName: track.trackName,
       },
@@ -803,15 +833,19 @@ export const setAlbumMonitoring = (
 export const setTrackMonitoring = async (
   trackId: string | number,
   monitored: boolean,
+  albumId?: string | number | null,
 ): Promise<MonitoringResult> => {
   const result = await refreshActiveDownloadsAfter(
     parseResponse(
       libraryTracksClient.tracks[":trackId"].$put({
         param: { trackId: encodeURIComponent(trackId) },
-        json: { monitored },
+        json: {
+          monitored,
+          ...(albumId != null && String(albumId).trim() !== "" && { albumId }),
+        },
       }),
     ),
   );
-  if (!("monitored" in result)) throw new Error("Track monitoring did not change");
+  if (!("monitored" in result)) throw new Error("Could not update whether you watch this track");
   return result;
 };

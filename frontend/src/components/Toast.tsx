@@ -8,13 +8,13 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { AlertCircle, CheckCircle, Info, TriangleAlert, X, type IconComponent } from "./icons";
+import { AlertCircle, AlertTriangle, CheckCircle, Info, X, type IconComponent } from "./icons";
 
 const TOAST_ICONS = {
   success: CheckCircle,
   error: AlertCircle,
   info: Info,
-  warning: TriangleAlert,
+  warning: AlertTriangle,
 };
 
 export type ToastType = keyof typeof TOAST_ICONS;
@@ -180,6 +180,7 @@ function Toast({ toast, onDismiss, index }: ToastProps) {
       <button
         type="button"
         className="app-toast__close"
+        onMouseDown={(event) => event.preventDefault()}
         onClick={dismiss}
         aria-label="Dismiss notification"
       >

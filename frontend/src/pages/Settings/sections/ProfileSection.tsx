@@ -22,7 +22,11 @@ import PillToggle from "../../../components/PillToggle";
 import { useHubLink } from "../../../components/PlayerFriends";
 import { friendPath, personPath } from "../../../../../lib/profilePaths.ts";
 import { ApiKeyRow } from "../components/ApiKeyRow";
-import { ConnectedAccountsSection, useMyIdentities } from "../components/ConnectedAccountsSection";
+import {
+  ConnectedAccountsSection,
+  useMyIdentities,
+  useSignInMethods,
+} from "../components/ConnectedAccountsSection";
 import { DevicesGroup } from "../components/DevicesGroup";
 import { HubLinkGroup } from "../components/HubLinkGroup";
 import { SettingsInput } from "../components/SettingsField";
@@ -156,7 +160,7 @@ function passwordCopy(hasLocalPassword: boolean) {
   return {
     note: hasLocalPassword
       ? undefined
-      : "You don't have a local password yet. Set one for an offline fallback when aurral.org is down, for Subsonic apps, and before you unlink.",
+      : "Set a local password to log in offline, use Subsonic apps, or unlink your Aurral account.",
     submitLabel: hasLocalPassword ? "Change password" : "Set password",
   };
 }
@@ -334,18 +338,13 @@ function shareLinksRowStatus(shareLinkCount: number | undefined) {
 }
 
 function SecurityGroup({ userId }: { userId: number }) {
-  const { bootstrap } = useAuth();
-  const identities = useMyIdentities();
+  const { identities, connectedCount, showSignInMethods } = useSignInMethods();
   const sessions = useQuery({
     queryKey: queryKeys.mySessions(userId),
     queryFn: ({ signal }) => parseResponse(authClient.sessions.$get({}, { init: { signal } })),
   });
 
   const hasLocalPassword = identities.data?.hasLocalPassword;
-  const connectedCount = identities.data?.identities.length ?? 0;
-  const showSignInMethods = Boolean(
-    bootstrap?.oidcEnabled || bootstrap?.googleLoginEnabled || connectedCount > 0,
-  );
   const deviceCount = sessions.data?.sessions.length;
 
   return (

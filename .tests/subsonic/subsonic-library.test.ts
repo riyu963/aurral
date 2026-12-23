@@ -2,13 +2,12 @@ import { requireFixture } from "../playlists/fixtures.ts";
 import { testUser } from "../helpers/userFixtures.ts";
 import assert from "node:assert/strict";
 import { test, beforeAll, afterAll, vi } from "vite-plus/test";
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import sharp from "sharp";
+import { writeAudioFixture } from "../helpers/flacFixture.ts";
 
 import {
   cleanupIsolatedState,
@@ -833,25 +832,15 @@ test("playlist entries resolve a featured library track by its performer or albu
   const root = await mkdtemp(path.join(tmpdir(), "aurral-subsonic-featured-"));
   t.onTestFinished(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, "01.flac");
-  await promisify(execFile)("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440:duration=0.1",
-    "-metadata",
-    "album_artist=Featured Owner",
-    "-metadata",
-    "artist=Featured Owner feat. Guest",
-    "-metadata",
-    "album=Featured Album",
-    "-metadata",
-    "title=Featured Song",
-    file,
-  ]);
+  await writeAudioFixture(file, {
+    seconds: 0.1,
+    tags: {
+      album_artist: "Featured Owner",
+      artist: "Featured Owner feat. Guest",
+      album: "Featured Album",
+      title: "Featured Song",
+    },
+  });
   await scanMusicRoot({ rootPath: root, source: "aurral" });
   const libraryTrack = getLibrary({ availableOnly: true }).tracks.find((entry) =>
     entry.files.some((media) => media.path === file),
@@ -894,6 +883,13 @@ test("playlist entries resolve a featured library track by its performer or albu
 
   const storedId = idFor("shared-song", `${playlistId}:${jobIds[0]}`);
   assert.equal(await starMany(user, [storedId]), true);
+  const favorite = (viewer: typeof user) =>
+    subsonic.getTrackFavorites(viewer, [libraryTrack.id])[libraryTrack.id];
+  assert.deepEqual(favorite(user), { id: idFor("song", libraryTrack.identityKey), active: true });
+  assert.equal(favorite(createTestUser("subsonic-other-listener"))?.active, false);
+  const { getTrackUsage } = await import("../../backend/services/library/read.ts");
+  const usage = () => getTrackUsage(String(libraryTrack.id), user.id);
+  assert.equal(usage()?.favoritedByMe, true);
   assert.deepEqual(
     subsonic.getStarredWithLibrary(user).songIds.sort(),
     [idFor("song", libraryTrack.identityKey), storedId].sort(),
@@ -901,6 +897,7 @@ test("playlist entries resolve a featured library track by its performer or albu
 
   const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
   await playlistManager.weeklyReset([playlistId]);
+  assert.equal(usage()?.favoritedByMe, true);
   assert.deepEqual(subsonic.getStarredWithLibrary(user).songIds, [
     idFor("song", libraryTrack.identityKey),
   ]);
@@ -990,13 +987,14 @@ test("keeping a flow track moves its file into the Library, even under another p
     ),
   );
   downloadTracker.setDone(otherJobId, flowPath, "Keep Album");
-  const synced = vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {});
-  const scanned = new Promise<void>((resolve) => {
-    vi.spyOn(playlistManager, "scheduleScanLibrary").mockImplementation(() => {
-      resolve();
-      return 0;
-    });
+  let resolveSynced!: () => void;
+  const syncDone = new Promise<void>((resolve) => {
+    resolveSynced = resolve;
   });
+  const synced = vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {
+    resolveSynced();
+  });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
 
   const { withPlaylistMutationLock } =
     await import("../../backend/services/downloadJobs/downloadLocks.ts");
@@ -1004,7 +1002,7 @@ test("keeping a flow track moves its file into the Library, even under another p
     starMany(user, [idFor("flow-song", `${flow.id}:${flowJobId}`)]),
   );
   assert.equal(kept, true);
-  await scanned;
+  await syncDone;
 
   const libraryPath = path.join(root, "Keep Artist", "Keep Album", "Keep.flac");
   assert.equal(existsSync(flowPath), false);
@@ -1019,6 +1017,7 @@ test("keeping a flow track moves its file into the Library, even under another p
   );
   const syncedIds = synced.mock.calls.flatMap(([ids]) => ids ?? []);
   assert.ok(syncedIds.includes(flow.id) && syncedIds.includes(otherFlow.id));
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
 });
 
 test("keeping a favorited playlist song carries over its album track count and titles", async (t: import("vite-plus/test").TestContext) => {
@@ -1069,25 +1068,15 @@ test("a Subsonic playlist reuses the album owner's Library job for a featured so
   const root = await mkdtemp(path.join(tmpdir(), "aurral-subsonic-featured-job-"));
   t.onTestFinished(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, "01.flac");
-  await promisify(execFile)("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440:duration=0.1",
-    "-metadata",
-    "album_artist=Job Owner",
-    "-metadata",
-    "artist=Job Owner feat. Guest",
-    "-metadata",
-    "album=Job Album",
-    "-metadata",
-    "title=Job Song",
-    file,
-  ]);
+  await writeAudioFixture(file, {
+    seconds: 0.1,
+    tags: {
+      album_artist: "Job Owner",
+      artist: "Job Owner feat. Guest",
+      album: "Job Album",
+      title: "Job Song",
+    },
+  });
   await scanMusicRoot({ rootPath: root, source: "aurral" });
   const libraryTrack = getLibrary({ availableOnly: true }).tracks.find((entry) =>
     entry.files.some((media) => media.path === file),
@@ -1129,29 +1118,17 @@ test("a Subsonic playlist reuses a Library file tagged with release and release 
   const root = await mkdtemp(path.join(tmpdir(), "aurral-subsonic-release-mbid-"));
   t.onTestFinished(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, "01.flac");
-  await promisify(execFile)("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440:duration=0.1",
-    "-metadata",
-    "album_artist=Release Owner",
-    "-metadata",
-    "artist=Release Owner",
-    "-metadata",
-    "album=Release Album",
-    "-metadata",
-    "title=Release Song",
-    "-metadata",
-    "MUSICBRAINZ_ALBUMID=7d0e4c34-5f0c-4c55-8f5e-1a2b3c4d5e6f",
-    "-metadata",
-    "MUSICBRAINZ_RELEASEGROUPID=0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
-    file,
-  ]);
+  await writeAudioFixture(file, {
+    seconds: 0.1,
+    tags: {
+      album_artist: "Release Owner",
+      artist: "Release Owner",
+      album: "Release Album",
+      title: "Release Song",
+      MUSICBRAINZ_ALBUMID: "7d0e4c34-5f0c-4c55-8f5e-1a2b3c4d5e6f",
+      MUSICBRAINZ_RELEASEGROUPID: "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+    },
+  });
   await scanMusicRoot({ rootPath: root, source: "aurral" });
   const libraryTrack = getLibrary({ availableOnly: true }).tracks.find((entry) =>
     entry.files.some((media) => media.path === file),
@@ -1645,7 +1622,7 @@ test("reports known file bitrates in kbps and omits unknown ones", () => {
   assert.equal(Object.hasOwn(requireFixture(songs[3]), "bitRate"), false);
 });
 
-test("splits semicolon genre tags into separate Subsonic genres", () => {
+test("splits and resolves ranked Subsonic genres with album-first precedence", () => {
   const artist = upsertLibraryArtist({
     identityKey: "split-genre:artist",
     name: "Split Genre Artist",
@@ -1666,6 +1643,7 @@ test("splits semicolon genre tags into separate Subsonic genres", () => {
   linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
   upsertLibraryMediaFile({
     trackId: track.id,
+    albumId: album.id,
     source: "lidarr",
     path: "/test/split-genre.flac",
     format: "flac",
@@ -1674,13 +1652,7 @@ test("splits semicolon genre tags into separate Subsonic genres", () => {
 
   const result = getAlbum(idFor("album", "split-genre:album"));
   assert.ok(result != null);
-  const expected = [
-    "Metalcore",
-    "Melodic Metalcore",
-    "Rock",
-    "Alt/Indie",
-    "Folk, World, & Country",
-  ];
+  const expected = ["Metalcore", "Melodic Metalcore", "Rock"];
   assert.equal(result.genre, "Metalcore");
   assert.deepEqual(
     result.genres,
@@ -1697,6 +1669,36 @@ test("splits semicolon genre tags into separate Subsonic genres", () => {
       .sort((left, right) => left.localeCompare(right))
       .map((value) => ({ value, albumCount: 1, songCount: 1 })),
   );
+
+  const fallbackAlbum = upsertLibraryAlbum({
+    identityKey: "split-genre:fallback-album",
+    artistId: artist.id,
+    title: "Fallback Genre Album",
+    albumArtist: artist.name,
+  });
+  const fallbackTrack = upsertLibraryTrack({
+    identityKey: "split-genre:fallback-track",
+    title: "Fallback Genre Song",
+    artistName: artist.name,
+    metadata: { tags: { genre: ["[Dz] Alt/Indie", "www.junk.example"] } },
+  });
+  linkLibraryAlbumTrack({ albumId: fallbackAlbum.id, trackId: fallbackTrack.id, trackNumber: 1 });
+  upsertLibraryMediaFile({
+    trackId: fallbackTrack.id,
+    albumId: fallbackAlbum.id,
+    source: "lidarr",
+    path: "/test/split-genre-fallback.flac",
+    format: "flac",
+    available: true,
+  });
+  const fallbackResult = getAlbum(idFor("album", "split-genre:fallback-album"));
+  assert.ok(fallbackResult != null);
+  assert.equal(fallbackResult.genre, "Alternative Rock");
+  assert.deepEqual(fallbackResult.genres, [{ name: "Alternative Rock" }, { name: "Indie Rock" }]);
+  assert.deepEqual(fallbackResult.song[0]?.genres, [
+    { name: "Alternative Rock" },
+    { name: "Indie Rock" },
+  ]);
 });
 
 test("albums report the disc titles their files agree on", () => {
@@ -2373,6 +2375,12 @@ test("Subsonic songs expose each credited artist separately with resolvable arti
     artistName: "Adi T & SCREW",
     metadata: { credits: ["Adi T", "SCREW"] },
   });
+  const combinedCreditTrack = addPlayableTrack(adiAlbum.id, 13, {
+    identityKey: "multi-artist:track:combined-credit",
+    title: "DAYBREAK",
+    artistName: "Adi T & SCREW",
+    metadata: { credits: ["Adi T; SCREW"] },
+  });
   const partialMbidTrack = addPlayableTrack(adiAlbum.id, 3, {
     identityKey: "multi-artist:track:guest",
     title: "GUEST VERSE",
@@ -2527,10 +2535,12 @@ test("Subsonic songs expose each credited artist separately with resolvable arti
     assert.equal(getArtist(expectedAdiScrew[0]!.id)?.name, "Adi T");
     assert.equal(getArtist(expectedAdiScrew[1]!.id)?.name, "SCREW");
 
-    const creditsSong = getSong(idFor("song", creditsNoMbidTrack.identity_key));
-    assert.ok(creditsSong);
-    assert.equal(creditsSong.artist, "Adi T & SCREW");
-    assert.deepEqual(creditsSong.artists, expectedAdiScrew);
+    for (const track of [creditsNoMbidTrack, combinedCreditTrack]) {
+      const creditsSong = getSong(idFor("song", track.identity_key));
+      assert.ok(creditsSong);
+      assert.equal(creditsSong.artist, "Adi T & SCREW");
+      assert.deepEqual(creditsSong.artists, expectedAdiScrew);
+    }
 
     const guestSong = getSong(idFor("song", partialMbidTrack.identity_key));
     assert.ok(guestSong);
@@ -2757,4 +2767,502 @@ test("Subsonic songs expose each credited artist separately with resolvable arti
       db.prepare("DELETE FROM library_artists WHERE id = ?").run(artist.id);
     }
   }
+});
+
+test("loads each playlist once per viewer when resolving library stars", async (t) => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const { flowPlaylistConfig } =
+    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+  const owner = createTestUser("star-owner", "admin");
+  const other = createTestUser("star-other");
+  const playlistId = "star-playlist";
+  addAlbum({
+    artist: upsertLibraryArtist({ identityKey: "test-artist:artist-a", name: "Artist A" }),
+    title: "Private Album",
+    trackTitle: "Private Song",
+    releaseDate: "2024-01-01",
+  });
+  const tracks = ["Private Song", "New Song"].map((trackName) => {
+    const track = { artistName: "Artist A", trackName };
+    return { ...track, canonicalJobId: requireFixture(downloadTracker.addJob(track, playlistId)) };
+  });
+  flowPlaylistConfig.createStaticPlaylist({
+    id: playlistId,
+    name: "Star playlist",
+    ownerUserId: owner.id,
+    tracks,
+  });
+  const insert = db.prepare(
+    "INSERT INTO subsonic_stars (user_id, entity_kind, entity_key, created_at) VALUES (?, ?, ?, ?)",
+  );
+  for (const viewer of [owner, other]) {
+    tracks.forEach((track, index) => {
+      insert.run(viewer.id, "shared-song", `${playlistId}:${track.canonicalJobId}`, 100 + index);
+    });
+  }
+  const flow = flowPlaylistConfig.createFlow({ name: "Star flow", size: 1, ownerUserId: owner.id });
+  const job = requireFixture(
+    downloadTracker.addJob({ artistName: "Artist B", trackName: "Other Artist Song" }, flow.id),
+  );
+  insert.run(owner.id, "flow-song", `${flow.id}:${job}`, 102);
+
+  const lookup = vi.spyOn(flowPlaylistConfig, "getStaticPlaylistForUser");
+  t.onTestFinished(() => {
+    lookup.mockRestore();
+  });
+  assert.deepEqual(
+    subsonic.getLibraryStars(owner).favorites.song,
+    new Map([
+      ["test-track:Private Song", 100],
+      ["test-track:New Song", 101],
+      ["test-track:Other Artist Song", 102],
+    ]),
+  );
+  assert.equal(lookup.mock.calls.length, 1);
+  lookup.mockClear();
+  assert.deepEqual(subsonic.getTrackFavoriteCounts("test-track:Private Song", owner.id), {
+    favoritedByMe: true,
+    otherFavorites: 0,
+  });
+  assert.equal(lookup.mock.calls.filter(([, id]) => id === playlistId).length, 2);
+});
+
+test("exposes per-user playCount and played across Subsonic song responses without double-counting", async () => {
+  const listenerA = createTestUser("play-listener-a");
+  const listenerB = createTestUser("play-listener-b");
+  const artist = upsertLibraryArtist({
+    identityKey: "play-stats:artist",
+    name: "Play Stats Artist",
+  });
+  const album1 = upsertLibraryAlbum({
+    identityKey: "play-stats:album-1",
+    artistId: artist.id,
+    title: "Play Stats Album 1",
+    albumArtist: artist.name,
+    metadata: { genres: ["Post-Rock"] },
+  });
+  const album2 = upsertLibraryAlbum({
+    identityKey: "play-stats:album-2",
+    artistId: artist.id,
+    title: "Play Stats Album 2",
+    albumArtist: artist.name,
+    metadata: { genres: ["Post-Rock"] },
+  });
+  const track = upsertLibraryTrack({
+    identityKey: "recording:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    mbid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    title: "Shared Recording",
+    artistName: artist.name,
+  });
+  const unplayed = upsertLibraryTrack({
+    identityKey: "play-stats:unplayed",
+    title: "Never Played",
+    artistName: artist.name,
+  });
+  linkLibraryAlbumTrack({ albumId: album1.id, trackId: track.id, trackNumber: 1 });
+  linkLibraryAlbumTrack({ albumId: album2.id, trackId: track.id, trackNumber: 1 });
+  linkLibraryAlbumTrack({ albumId: album1.id, trackId: unplayed.id, trackNumber: 2 });
+  upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: album1.id,
+    source: "aurral",
+    path: "/test/play-stats-1.flac",
+    format: "flac",
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: album2.id,
+    source: "aurral",
+    path: "/test/play-stats-2.flac",
+    format: "flac",
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: unplayed.id,
+    albumId: album1.id,
+    source: "aurral",
+    path: "/test/play-stats-unplayed.flac",
+    format: "flac",
+    available: true,
+  });
+
+  const insertPlay = db.prepare(
+    `INSERT INTO play_events
+      (user_id, track_id, title, artist, album, track_mbid, played_at, source, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const t1 = Date.UTC(2026, 0, 10, 12, 0, 0);
+  const t2 = Date.UTC(2026, 1, 15, 18, 30, 0);
+  const t3 = Date.UTC(2026, 2, 20, 9, 15, 0);
+  insertPlay.run(
+    listenerA.id,
+    idFor("song", track.identity_key),
+    track.title,
+    artist.name,
+    album1.title,
+    track.mbid,
+    t1,
+    "subsonic",
+    t1,
+  );
+  insertPlay.run(
+    listenerA.id,
+    `library-track-${track.id}`,
+    track.title,
+    artist.name,
+    album1.title,
+    null,
+    t2,
+    "native-player",
+    t2,
+  );
+  insertPlay.run(
+    listenerA.id,
+    "listenbrainz:ext-1",
+    "Shared Recording (Remaster)",
+    artist.name,
+    album1.title,
+    track.mbid,
+    t3,
+    "listenbrainz",
+    t3,
+  );
+
+  const primaryId = idFor("song", track.identity_key);
+  const secondCopyId = idFor("album-song", `${album2.id}:${track.identity_key}`);
+  const songA = subsonic.getSong(primaryId, listenerA);
+  assert.equal(songA?.playCount, 3);
+  assert.equal(songA?.played, new Date(t3).toISOString());
+
+  const secondCopyA = subsonic.getSong(secondCopyId, listenerA);
+  assert.equal(secondCopyA?.playCount, 3);
+  assert.equal(secondCopyA?.played, new Date(t3).toISOString());
+
+  const unplayedA = subsonic.getSong(idFor("song", unplayed.identity_key), listenerA);
+  assert.equal(unplayedA?.playCount, undefined);
+  assert.equal(unplayedA?.played, undefined);
+
+  const songB = subsonic.getSong(primaryId, listenerB);
+  assert.equal(songB?.playCount, undefined);
+  assert.equal(songB?.played, undefined);
+
+  const albumSongs = subsonic.getAlbum(idFor("album", album1.identity_key), listenerA)?.song ?? [];
+  assert.equal(albumSongs[0]?.playCount, 3);
+  assert.equal(albumSongs[0]?.played, new Date(t3).toISOString());
+  assert.equal(albumSongs[1]?.playCount, undefined);
+
+  const searched = subsonic.searchLibrary("Shared Recording", { songCount: "5" }, listenerA).song;
+  assert.equal(searched[0]?.playCount, 3);
+  assert.equal(searched[0]?.played, new Date(t3).toISOString());
+
+  const byGenre = subsonic.getSongsByGenre("Post-Rock", { count: "5" }, listenerA);
+  assert.equal(byGenre.find((entry) => entry.id === primaryId)?.playCount, 3);
+});
+
+test("populates ReplayGain from embedded tags with fallback to fresh measured loudness", () => {
+  const artist = upsertLibraryArtist({ identityKey: "rg:artist", name: "RG Artist" });
+  const album = upsertLibraryAlbum({
+    identityKey: "rg:album",
+    artistId: artist.id,
+    title: "RG Album",
+    albumArtist: artist.name,
+  });
+  const taggedTrack = upsertLibraryTrack({
+    identityKey: "rg:tagged",
+    title: "Tagged RG",
+    artistName: artist.name,
+    metadata: {
+      tags: {
+        replayGainTrackGain: { dB: -5.25, ratio: 0.2985 },
+        replayGainAlbumGain: { dB: -6.1, ratio: 0.2455 },
+        replayGainTrackPeak: { dB: -0.2, ratio: 0.955 },
+        replayGainAlbumPeak: { dB: 0, ratio: 1 },
+      },
+    },
+  });
+  const legacyTaggedTrack = upsertLibraryTrack({
+    identityKey: "rg:legacy",
+    title: "Legacy RG",
+    artistName: artist.name,
+    metadata: {
+      tags: {
+        replaygain_track_gain: "-4.50 dB",
+        replaygain_track_peak: "0.912",
+      },
+    },
+  });
+  const measuredTrack = upsertLibraryTrack({
+    identityKey: "rg:measured",
+    title: "Measured Loudness",
+    artistName: artist.name,
+  });
+  const staleTrack = upsertLibraryTrack({
+    identityKey: "rg:stale",
+    title: "Stale Loudness",
+    artistName: artist.name,
+  });
+  const plainTrack = upsertLibraryTrack({
+    identityKey: "rg:plain",
+    title: "Plain Track",
+    artistName: artist.name,
+  });
+
+  for (const [index, entry] of [
+    taggedTrack,
+    legacyTaggedTrack,
+    measuredTrack,
+    staleTrack,
+    plainTrack,
+  ].entries()) {
+    linkLibraryAlbumTrack({ albumId: album.id, trackId: entry.id, trackNumber: index + 1 });
+  }
+  upsertLibraryMediaFile({
+    trackId: taggedTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/rg-tagged.flac",
+    size: 1000,
+    mtimeMs: 2000,
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: legacyTaggedTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/rg-legacy.flac",
+    size: 1000,
+    mtimeMs: 2000,
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: measuredTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/rg-measured.flac",
+    size: 1500,
+    mtimeMs: 3000,
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: staleTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/rg-stale.flac",
+    size: 1600,
+    mtimeMs: 4000,
+    available: true,
+  });
+  upsertLibraryMediaFile({
+    trackId: plainTrack.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/rg-plain.flac",
+    size: 1000,
+    mtimeMs: 2000,
+    available: true,
+  });
+
+  const insertLoudness = db.prepare(
+    "INSERT INTO audio_loudness (path, size, mtime_ms, lufs, measured_at) VALUES (?, ?, ?, ?, ?)",
+  );
+  insertLoudness.run("/test/rg-tagged.flac", 1000, 2000, -10, 1);
+  insertLoudness.run("/test/rg-measured.flac", 1500, 3000, -23.5, 1);
+  insertLoudness.run("/test/rg-stale.flac", 999, 4000, -12, 1);
+
+  const albumResult = subsonic.getAlbum(idFor("album", album.identity_key));
+  assert.ok(albumResult);
+  const byTitle = new Map(albumResult.song.map((entry) => [entry.title, entry.replayGain]));
+  assert.deepEqual(byTitle.get("Tagged RG"), {
+    trackGain: -5.25,
+    albumGain: -6.1,
+    trackPeak: 0.955,
+    albumPeak: 1,
+  });
+  assert.deepEqual(byTitle.get("Legacy RG"), {
+    trackGain: -4.5,
+    trackPeak: 0.912,
+  });
+  assert.deepEqual(byTitle.get("Measured Loudness"), {
+    trackGain: 5.5,
+  });
+  assert.deepEqual(byTitle.get("Stale Loudness"), {});
+  assert.deepEqual(byTitle.get("Plain Track"), {});
+});
+
+test("getAlbumInfo resolves album metadata from album or song ID without external calls", async () => {
+  const { dbOps } = await import("../../backend/db/helpers/index.ts");
+  const { getMetadataBaseUrl } =
+    await import("../../backend/services/providers/metadataProvider.ts");
+  const artist = upsertLibraryArtist({ identityKey: "album-info:artist", name: "Info Artist" });
+  const rgMbid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const releaseMbid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const album = upsertLibraryAlbum({
+    identityKey: `release-group:${rgMbid}`,
+    mbid: releaseMbid,
+    releaseGroupMbid: rgMbid,
+    artistId: artist.id,
+    title: "Info Album",
+    albumArtist: artist.name,
+  });
+  const track = upsertLibraryTrack({
+    identityKey: "album-info:track",
+    title: "Info Track",
+    artistName: artist.name,
+  });
+  linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+  upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/album-info.flac",
+    available: true,
+  });
+  await dbOps.setMetadataResponseAsync(`${getMetadataBaseUrl()}/v1/album/${rgMbid}:{}`, {
+    value: { id: rgMbid, title: "Info Album", overview: "Cached liner notes." },
+    freshUntil: Date.now() + 3_600_000,
+    staleUntil: Date.now() + 7_200_000,
+  });
+
+  const byAlbum = await subsonic.getAlbumInfo(idFor("album", album.identity_key));
+  const bySong = await subsonic.getAlbumInfo(idFor("song", track.identity_key));
+  assert.deepEqual(byAlbum, {
+    coverArt: idFor("album", album.identity_key),
+    notes: "Cached liner notes.",
+    musicBrainzId: releaseMbid,
+    lastFmUrl: "https://www.last.fm/music/Info%20Artist/Info%20Album",
+  });
+  assert.deepEqual(bySong, byAlbum);
+  assert.equal(await subsonic.getAlbumInfo("album:missing"), null);
+});
+
+// A Show in Library flow holding one downloaded and indexed song.
+const starredFlowSong = async (name: string, { libraryAlbum = "" } = {}) => {
+  const { scanConfiguredLibrary } = await import("../../backend/services/libraryIndexService.ts");
+  const { getLibrary } = await import("../../backend/services/libraryQueryService.ts");
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const { flowPlaylistConfig } =
+    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+  const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
+  const user = createTestUser(`subsonic-starred-flow-${name}`, "admin");
+  const flow = flowPlaylistConfig.createFlow({
+    name: `${name} Flow`,
+    size: 1,
+    ownerUserId: user.id,
+  });
+  flowPlaylistConfig.updateFlow(flow.id, { showInLibrary: true });
+  const flowDir = path.join(playlistManager.downloadRoot, "_flows", flow.id);
+  const names = {
+    artistName: `${name} Artist`,
+    albumName: `${name} Album`,
+    trackName: `${name} Song`,
+  };
+  const file = path.join(flowDir, names.artistName, names.albumName, `${names.trackName}.flac`);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeAudioFixture(file, {
+    seconds: 0.1,
+    tags: { artist: names.artistName, album: names.albumName, title: names.trackName },
+  });
+  const jobId = requireFixture(downloadTracker.addJob(names, flow.id));
+  downloadTracker.setDone(jobId, file, names.albumName);
+  const changedPaths = [file];
+  if (libraryAlbum) {
+    const copy = path.join(
+      playlistManager.downloadRoot,
+      names.artistName,
+      libraryAlbum,
+      `${names.trackName}.flac`,
+    );
+    await mkdir(path.dirname(copy), { recursive: true });
+    await writeAudioFixture(copy, {
+      seconds: 0.1,
+      tags: { artist: names.artistName, album: libraryAlbum, title: names.trackName },
+    });
+    changedPaths.push(copy);
+  }
+  await scanConfiguredLibrary({ musicRoot: playlistManager.downloadRoot, changedPaths });
+  const song = requireFixture(
+    getLibrary({ availableOnly: true }).tracks.find((entry) =>
+      entry.files.some((media) => media.path === file),
+    ),
+  );
+  assert.equal(await starMany(user, [idFor("song", song.identityKey)]), true);
+  const libraryJobs = () =>
+    downloadTracker.getByPlaylistType("library").filter((job) => job.trackName === names.trackName);
+  return { flow, flowDir, file, names, downloadTracker, playlistManager, libraryJobs };
+};
+
+test("a starred library song survives the reset of the flow that downloaded it", async () => {
+  const { flow, flowDir, playlistManager, libraryJobs } = await starredFlowSong("Kept");
+
+  await playlistManager.weeklyReset([flow.id]);
+
+  const [kept] = libraryJobs();
+  assert.ok(kept?.finalPath);
+  assert.equal(existsSync(kept.finalPath), true);
+  assert.equal(kept.finalPath.startsWith(flowDir), false);
+});
+
+test("later resets do not add more Library jobs for a kept favorite", async () => {
+  const { flow, names, downloadTracker, playlistManager, libraryJobs } =
+    await starredFlowSong("Repeat");
+  await playlistManager.weeklyReset([flow.id]);
+  const [kept] = libraryJobs();
+  assert.ok(kept?.finalPath);
+
+  for (let reset = 0; reset < 2; reset += 1) {
+    const linked = requireFixture(downloadTracker.addJob(names, flow.id));
+    downloadTracker.setDone(linked, kept.finalPath, names.albumName);
+    await playlistManager.weeklyReset([flow.id]);
+  }
+
+  assert.equal(libraryJobs().length, 1);
+  assert.equal(existsSync(kept.finalPath), true);
+});
+
+test("a favorite survives a reset while another flow is still downloading it", async () => {
+  const { flow, names, downloadTracker, playlistManager, libraryJobs } =
+    await starredFlowSong("Pending");
+  const { flowPlaylistConfig } =
+    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+  const other = flowPlaylistConfig.createFlow({ name: "Other Pending Flow", size: 1 });
+  requireFixture(downloadTracker.addJob(names, other.id));
+
+  await playlistManager.weeklyReset([flow.id]);
+
+  const [kept] = libraryJobs();
+  assert.ok(kept?.finalPath);
+  assert.equal(existsSync(kept.finalPath), true);
+});
+
+test("a favorite that cannot be moved stays and is moved at the next reset", async () => {
+  const { flow, flowDir, file, names, playlistManager, libraryJobs } =
+    await starredFlowSong("Blocked");
+  const blocker = path.join(playlistManager.downloadRoot, names.artistName);
+  await writeFile(blocker, "a file where the artist folder belongs");
+
+  await playlistManager.weeklyReset([flow.id]);
+  assert.equal(existsSync(file), true);
+
+  await rm(blocker);
+  await playlistManager.weeklyReset([flow.id]);
+
+  const [kept] = libraryJobs();
+  assert.ok(kept?.finalPath);
+  assert.equal(existsSync(kept.finalPath), true);
+  assert.equal(kept.finalPath.startsWith(flowDir), false);
+});
+
+test("a Library copy on another album does not cost a favorite its own file", async () => {
+  const { flow, playlistManager, libraryJobs } = await starredFlowSong("Twin", {
+    libraryAlbum: "Twin Greatest Hits",
+  });
+
+  await playlistManager.weeklyReset([flow.id]);
+
+  const [kept] = libraryJobs();
+  assert.ok(kept?.finalPath);
+  assert.equal(existsSync(kept.finalPath), true);
 });

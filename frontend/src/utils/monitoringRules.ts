@@ -37,7 +37,7 @@ export const RELEASE_SKIP_REASONS = {
   complete: "Already in your library",
   covered: "Another release has its songs",
   excluded: "You removed it",
-  unmonitored: "You stopped monitoring it",
+  unmonitored: "You stopped watching it",
   metadata_unavailable: "Its tracklist could not be loaded",
 };
 
@@ -53,14 +53,15 @@ const labelsFor = (
   options: { value: string; label: string }[],
 ) => options.filter((option) => values?.includes(option.value)).map((option) => option.label);
 
-export const joinWords = (words: string[]) =>
+const joinWords = (words: string[]) =>
   words.length <= 1 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
 function describeScope(rules: MonitoringRules) {
+  if (rules.catalog === "all")
+    return rules.newReleases ? "Existing and new releases" : "Existing releases";
   const catalog = {
-    all: "Everything",
     since: `Everything since ${rules.sinceYear}`,
     latest:
       rules.latestCount === 1 ? "The latest release" : `The latest ${rules.latestCount} releases`,

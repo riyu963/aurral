@@ -159,17 +159,17 @@ test("saving an integration setting Aurral can't read is rejected", async () => 
   const { postSettings } = captureSettingsRoutes();
 
   const rejected = await postSettings({
-    integrations: { ticketmaster: { apiKey: "key", searchRadiusMiles: { miles: 50 } } },
+    integrations: { qbittorrent: { priority: { high: true } } },
   });
   assert.equal(rejected.statusCode, 400);
-  assert.match(JSON.stringify(rejected.body), /ticketmaster\.searchRadiusMiles/);
-  assert.equal(dbOps.getSettings().integrations.ticketmaster, undefined);
+  assert.match(JSON.stringify(rejected.body), /qbittorrent\.priority/);
+  assert.equal(dbOps.getSettings().integrations.qbittorrent, undefined);
 
   const endless = await postSettings({
-    integrations: { ticketmaster: { searchRadiusMiles: "1e309" } },
+    integrations: { qbittorrent: { priority: "1e309" } },
   });
   assert.equal(endless.statusCode, 400);
-  assert.equal(dbOps.getSettings().integrations.ticketmaster, undefined);
+  assert.equal(dbOps.getSettings().integrations.qbittorrent, undefined);
 
   const hook = await postSettings({
     integrations: { webhooks: [{ url: "http://hook.test", body: 42 }] },
@@ -178,31 +178,8 @@ test("saving an integration setting Aurral can't read is rejected", async () => 
   assert.match(JSON.stringify(hook.body), /webhooks\.0\.body/);
   assert.equal(dbOps.getSettings().integrations.webhooks, undefined);
 
-  const cleared = await postSettings({ integrations: { ticketmaster: { searchRadiusMiles: "" } } });
+  const cleared = await postSettings({ integrations: { qbittorrent: { priority: "" } } });
   assert.equal(cleared.statusCode, 200);
-});
-
-test("queues a news refresh only when news settings change", async () => {
-  const queuedNewsRefresh = () =>
-    maintenanceTaskQueue.list().find((job) => job.kind === "news-refresh") ?? null;
-  const clearNewsRefresh = () => {
-    for (const job of maintenanceTaskQueue.list()) {
-      if (job.kind === "news-refresh") maintenanceTaskQueue.cancel(job.id);
-    }
-  };
-  const { getSettings, postSettings } = captureSettingsRoutes();
-  const news = (await getSettings()).body.integrations.news;
-  clearNewsRefresh();
-
-  await postSettings({ integrations: { news } });
-  assert.equal(queuedNewsRefresh(), null);
-
-  assert.ok(news != null);
-  await postSettings({
-    integrations: { news: { ...news, groups: { ...news.groups, jazz: false } } },
-  });
-  assert.ok(queuedNewsRefresh());
-  clearNewsRefresh();
 });
 
 test("the Library folder cannot move into or around a read-only folder", async (t: import("vite-plus/test").TestContext) => {

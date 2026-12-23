@@ -1,5 +1,10 @@
 import * as v from "valibot";
-import { buildPlaylistTrackIdentity, dedupePlaylistTracks } from "../playlists/playlistTracks.ts";
+import type { ShelfScope } from "../../../lib/browsePlaylists.ts";
+import {
+  buildPlaylistTrackIdentity,
+  dedupePlaylistTracks,
+  toSourceAddedAt,
+} from "../playlists/playlistTracks.ts";
 import {
   deezerErrorSchema,
   deezerPageSchema,
@@ -7,7 +12,7 @@ import {
   deezerSend,
   deezerTrackSchema,
 } from "../apiClients/deezer.ts";
-import { readMany, readOne } from "../integrationData.ts";
+import { lenient, readMany, readOne, type LooseIntegrationSchema } from "../integrationData.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { mapWithConcurrency } from "../discovery/helpers.ts";
 import createCache from "../apiClients/simpleCache.ts";
@@ -120,7 +125,7 @@ export function validateDeezerPlaylistId(value: unknown) {
 }
 
 export async function deezerRequest<Schema extends v.GenericSchema>(
-  schema: Schema,
+  schema: LooseIntegrationSchema<Schema>,
   path: string,
   params: Record<string, string | number> = {},
 ) {
@@ -161,7 +166,7 @@ export async function deezerRequest<Schema extends v.GenericSchema>(
 }
 
 export async function deezerList<Schema extends v.GenericSchema>(
-  schema: Schema,
+  schema: LooseIntegrationSchema<Schema>,
   path: string,
   params: Record<string, string | number> = {},
 ) {
@@ -204,7 +209,12 @@ const storedPlaylistsSchema: v.GenericSchema<unknown, PlaylistSummary[]> = v.arr
   }),
 );
 
-type DeezerTrack = v.InferOutput<typeof deezerTrackSchema>;
+const deezerPlaylistTrackSchema = v.looseObject({
+  ...deezerTrackSchema.entries,
+  time_add: lenient(v.number()),
+});
+
+type DeezerTrack = v.InferOutput<typeof deezerPlaylistTrackSchema>;
 
 const deezerIdKeys = (row: DeezerTrack) => [
   isrcKey(row.isrc),
@@ -225,6 +235,7 @@ const parseDeezerTrackRow = (row: DeezerTrack, ids: typeof NO_CATALOGUE_IDS) => 
     preview_url: deezerPreviewPath(row.id),
     artworkUrl: row.album?.cover_medium || null,
     deezerAlbumId: row.album?.id ? String(row.album.id) : null,
+    sourceAddedAt: toSourceAddedAt(Number(row.time_add) * 1000),
     ...catalogueTrackIds(ids, deezerIdKeys(row)),
   };
 };
@@ -288,7 +299,7 @@ const normalizeTracks = (rows: DeezerTrack[], ids = NO_CATALOGUE_IDS) => {
 };
 
 const isDeezerPageIncomplete = (
-  page: Awaited<ReturnType<typeof deezerList<typeof deezerTrackSchema>>>,
+  page: Awaited<ReturnType<typeof deezerList<typeof deezerPlaylistTrackSchema>>>,
   continuations: Set<string>,
   index: number,
   total: number | undefined,
@@ -312,7 +323,7 @@ export async function getDeezerPlaylist(value: unknown, { catalogueIds = false }
   let index = 0;
   let total: number | undefined;
   for (;;) {
-    const page = await deezerList(deezerTrackSchema, `/playlist/${id}/tracks`, {
+    const page = await deezerList(deezerPlaylistTrackSchema, `/playlist/${id}/tracks`, {
       index,
       limit: TRACK_PAGE_SIZE,
     });
@@ -427,8 +438,6 @@ async function loadSource(source: PlaylistSource) {
   }
   return refreshSource(source);
 }
-
-export type ShelfScope = "featured" | "all";
 
 export async function getEditorialShelf(scope: ShelfScope = "all") {
   const sources =

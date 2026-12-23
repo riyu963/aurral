@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 import { json, stubFetch, stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
 import type * as Rows from "../../backend/db/rows.ts";
@@ -16,14 +17,6 @@ import {
 } from "../helpers/backendTestHarness.ts";
 import { writeFlacFixture as makeTrack } from "../helpers/flacFixture.ts";
 
-vi.mock("../../backend/services/apiClients/rateLimiter.ts", async (importOriginal) => {
-  const { default: createRateLimiter } =
-    await importOriginal<typeof import("../../backend/services/apiClients/rateLimiter.ts")>();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
 vi.mock("../../backend/services/metadataProviderBudget.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../backend/services/metadataProviderBudget.ts")>()),
   reserveMetadataProviderRequest: () => 0,
@@ -269,6 +262,11 @@ const originalSettings = dbOps.getSettings();
 
 beforeEach(async (t) => {
   stubMissingMusicbrainz(t);
+  const client = await import("../../backend/services/apiClients/listenbrainz.ts");
+  const mapper = vi.spyOn(client, "listenbrainzLookupRecording").mockResolvedValue(null);
+  t.onTestFinished(() => {
+    mapper.mockRestore();
+  });
   providerDown = false;
   await rm(root, { recursive: true, force: true });
   await rm(outside, { recursive: true, force: true });
@@ -506,7 +504,7 @@ test("clean up fills in missing tags, keeps favorites, and leaves unmatched file
   assert.deepEqual(items.map((item) => item.status).sort(), ["done", "unmatched"]);
   const { common } = await parseFile(matched);
   assert.equal(common.mbRecordingId, recording(1));
-  assert.deepEqual(common.genres, ["dream pop", "shoegaze"]);
+  assert.deepEqual(common.genres, ["Dream Pop", "Shoegaze"]);
   assert.deepEqual(await readFile(seed), seedBytes);
   assert.notEqual((await stat(seed)).ino, (await stat(matched)).ino);
   assert.deepEqual(await readFile(unmatched), unmatchedBytes);
@@ -1363,3 +1361,30 @@ function requireValue<T>(value: T | null | undefined): T {
   assert.ok(value != null);
   return value;
 }
+
+test("unmatched tracks on the same album get independent recording lookups", async () => {
+  const { listenbrainzLookupRecording } =
+    await import("../../backend/services/apiClients/listenbrainz.ts");
+  const { planTagFill } = await import("../../backend/services/libraryFiles/tagFill.ts");
+  const cache = new Map();
+  for (const title of ["First track", "Second track"]) {
+    const filePath = await makeTrack(path.join(outside, title + ".flac"), {
+      artist: "Missing Artist",
+      album: "Missing Album",
+      title,
+    });
+    await planTagFill(
+      {
+        filePath,
+        album: { title: "Missing Album", releaseGroupMbid: null, releaseMbid: null, year: null },
+        artist: { name: "Missing Artist", mbid: null },
+        file: { title, trackNumber: null, discNumber: null, durationMs: null },
+      },
+      cache,
+    );
+  }
+  assert.deepEqual(
+    vi.mocked(listenbrainzLookupRecording).mock.calls.map(([input]) => input.recordingName),
+    ["First track", "Second track"],
+  );
+});

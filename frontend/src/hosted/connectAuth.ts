@@ -17,10 +17,7 @@ export function connectAddressFromHash(hash: string): string | null {
   }
 }
 
-export const HUB_ORIGIN = (import.meta.env.VITE_HUB_ORIGIN || "https://aurral.org").replace(
-  /\/+$/,
-  "",
-);
+const HUB_ORIGIN = (import.meta.env.VITE_HUB_ORIGIN || "https://aurral.org").replace(/\/+$/, "");
 
 const SESSION_KEY = "aurral.connect.session";
 const LAST_METHOD_KEY = "aurral.connect.last-method";
@@ -242,8 +239,6 @@ export async function sha256Base64Url(value: string): Promise<string> {
   return toBase64Url(sha256BytesFallback(bytes));
 }
 
-export const connectRedirectUri = () => `${window.location.origin}/connect/callback`;
-
 const stringOrNull = (value: unknown) => (typeof value === "string" ? value : null);
 const trimmedOrNull = (value: unknown) =>
   typeof value === "string" && value.trim() ? value.trim() : null;
@@ -300,7 +295,7 @@ export function readLastAuthMethod(): string | null {
   }
 }
 
-export function writeLastAuthMethod(method: string | null) {
+function writeLastAuthMethod(method: string | null) {
   try {
     if (!method) {
       localStorage.removeItem(LAST_METHOD_KEY);
@@ -410,10 +405,6 @@ async function authorizeUrl(
   url.searchParams.set("state", state);
   if (options?.provider) url.searchParams.set("provider", options.provider);
   return url.toString();
-}
-
-export async function startConnectSignIn(options?: Partial<ConnectReauthTarget>) {
-  window.location.assign(await authorizeUrl("hosted", connectRedirectUri(), options));
 }
 
 export async function signInWithDesktop(
@@ -743,11 +734,21 @@ export async function exchangeServerSession(
   return resolveExchangeResponse(exchangeRes, server.connectUrl);
 }
 
+export type ApproveConnectLinkFailureReason = "unauthorized" | "handle_required" | "failed";
+
+export function approveConnectLinkErrorMessage(reason: ApproveConnectLinkFailureReason) {
+  if (reason === "unauthorized") return "Your Aurral sign-in expired. Try linking again.";
+  if (reason === "handle_required") {
+    return "Pick a handle for your Aurral account before linking this server.";
+  }
+  return "Couldn't finish linking your Aurral account. Try again.";
+}
+
 export async function approveConnectLink(
   clientToken: string,
   code: string,
   hubOrigin?: string | null,
-): Promise<{ ok: true } | { ok: false; reason: "unauthorized" | "handle_required" | "failed" }> {
+): Promise<{ ok: true } | { ok: false; reason: ApproveConnectLinkFailureReason }> {
   const origin = normalizeHubOrigin(hubOrigin);
   const response = await fetch(`${origin}/v1/connect/links/approve`, {
     method: "POST",

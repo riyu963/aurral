@@ -5,7 +5,17 @@ import type Sharp from "sharp";
 import getSharp from "./sharpConfig.ts";
 import { requestMediaWorker, shouldOffloadMedia } from "./mediaWorkerClient.ts";
 
-export const PLAYLIST_COVER_LAYOUTS = ["cover", "mix", "radio", "plain"] as const;
+export const PLAYLIST_COVER_LAYOUTS = [
+  "cover",
+  "mix",
+  "radio",
+  "plain",
+  "poster",
+  "portrait",
+  "duotone",
+  "sleeve",
+  "archive",
+] as const;
 export type PlaylistCoverLayout = (typeof PLAYLIST_COVER_LAYOUTS)[number];
 
 const RADIO_MIX_PREFIXES = ["radio-", "artist-"];
@@ -44,9 +54,11 @@ export function playlistCoverColorFor(seed: string) {
 
 const SIZE = 1000;
 const INSET = 50;
+const SYNC_BADGE_SPACE = 200;
+const LEFT_TITLE_WIDTH = SIZE - INSET - SYNC_BADGE_SPACE;
 const ASSETS = fileURLToPath(new URL("../assets/", import.meta.url));
-const FONT_FILE = path.join(ASSETS, "playlist-fonts/BarlowCondensed-Bold.ttf");
-const FONT_FAMILY = "Barlow Condensed, Bold";
+const FONT_FILE = path.join(ASSETS, "playlist-fonts/Archivo-Black.ttf");
+export const PLAYLIST_COVER_FONT = "Archivo, Black";
 const MARK_PATH =
   fs.readFileSync(path.join(ASSETS, "aurral-mark.svg"), "utf8").match(/ d="([^"]+)"/)?.[1] ?? "";
 
@@ -259,8 +271,8 @@ function createTypesetter(sharp: SharpModule) {
     if (!result) {
       result = sharp({
         text: {
-          text: `<span foreground="${color}" letter_spacing="${Math.round(-0.005 * size * 1024)}">${xml(text)}</span>`,
-          font: `${FONT_FAMILY} ${size}`,
+          text: `<span foreground="${color}" letter_spacing="${Math.round(-0.035 * size * 1024)}">${xml(text)}</span>`,
+          font: `${PLAYLIST_COVER_FONT} ${size}`,
           fontfile: FONT_FILE,
           dpi: 72,
           rgba: true,
@@ -334,14 +346,20 @@ function createTypesetter(sharp: SharpModule) {
       lines[lines.length - 1] = `${tail}…`;
     }
     const cap = await sharp({
-      text: { text: "H", font: `${FONT_FAMILY} ${size}`, fontfile: FONT_FILE, dpi: 72, rgba: true },
+      text: {
+        text: "H",
+        font: `${PLAYLIST_COVER_FONT} ${size}`,
+        fontfile: FONT_FILE,
+        dpi: 72,
+        rgba: true,
+      },
     })
       .trim({ threshold: 1 })
       .png()
       .toBuffer({ resolveWithObject: true });
     return {
       lines: await Promise.all(lines.map((text) => line(text, size, options.color))),
-      lead: Math.round(size * 0.88),
+      lead: Math.round(size * 0.95),
       capTop: -(cap.info.trimOffsetTop ?? 0),
       capLeft: -(cap.info.trimOffsetLeft ?? 0),
       capHeight: cap.info.height,
@@ -410,7 +428,7 @@ async function drawCover(sharp: SharpModule, typeset: Typeset, title: string, im
       : "";
   const block = await typeset(title, {
     size: 168,
-    maxWidth: SIZE - INSET * 2,
+    maxWidth: LEFT_TITLE_WIDTH,
     maxLines: 2,
     color,
   });
@@ -430,7 +448,7 @@ async function drawMix(sharp: SharpModule, typeset: Typeset, title: string, imag
   const colors = await samplePhotoColors(sharp, photo);
   const block = await typeset(title, {
     size: 112,
-    maxWidth: SIZE - INSET * 2,
+    maxWidth: LEFT_TITLE_WIDTH,
     maxLines: 1,
     color: pickTitleColor(colors.hues, [0, 0, 0]),
   });
@@ -467,6 +485,113 @@ async function drawRadio(sharp: SharpModule, typeset: Typeset, title: string, im
     .toBuffer();
 }
 
+async function drawPoster(
+  sharp: SharpModule,
+  typeset: Typeset,
+  title: string,
+  image: Buffer,
+  color: number,
+  round: boolean,
+) {
+  const [hue] = toHsl(fromHex(PLAYLIST_COVER_COLORS[color] ?? PLAYLIST_COVER_COLORS[0]));
+  const fill = toHex(fromHsl(hue, 0.92, 0.72));
+  const block = await typeset(title, {
+    size: 174,
+    maxWidth: LEFT_TITLE_WIDTH,
+    maxLines: 2,
+    color: "#101012",
+  });
+  const top = blockHeight(block) + INSET * 2;
+  const width = round ? SIZE - 110 : SIZE;
+  const height = round ? width : SIZE - top;
+  const photo = await fitPhoto(sharp, image, width, height, !round);
+  const mask = round
+    ? `<circle cx="500" cy="${top + width / 2}" r="${width / 2}"/>`
+    : `<path d="M0 ${top + 36} L${SIZE} ${top - 36} V${SIZE} H0Z"/>`;
+  const art = svg(
+    `<rect width="100%" height="100%" fill="${fill}"/><defs><clipPath id="photo">${mask}</clipPath></defs><image clip-path="url(#photo)" href="data:image/jpeg;base64,${photo.toString("base64")}" x="${(SIZE - width) / 2}" y="${round ? top : top - 36}" width="${width}" height="${round ? height : height + 36}" preserveAspectRatio="xMidYMid slice"/>${mark(round ? "#101012" : "#ffffff")}`,
+  );
+  return sharp(art)
+    .composite(placeLeft(block, INSET, INSET))
+    .webp({ quality: 85 })
+    .toBuffer();
+}
+
+async function drawDuotone(
+  sharp: SharpModule,
+  typeset: Typeset,
+  title: string,
+  image: Buffer,
+  color: number,
+) {
+  const photo = await fitPhoto(sharp, image, SIZE, SIZE, true);
+  const [hue] = toHsl(fromHex(PLAYLIST_COVER_COLORS[color] ?? PLAYLIST_COVER_COLORS[0]));
+  const tint = toHex(fromHsl(hue, 0.72, 0.34));
+  const block = await typeset(title, {
+    size: 164,
+    maxWidth: LEFT_TITLE_WIDTH,
+    maxLines: 2,
+    color: "#ffffff",
+  });
+  const overlay = svg(
+    `<defs><linearGradient id="d" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${tint}" stop-opacity="0.62"/><stop offset="0.55" stop-color="${tint}" stop-opacity="0.38"/><stop offset="1" stop-color="#000000" stop-opacity="0.88"/></linearGradient></defs><rect width="${SIZE}" height="${SIZE}" fill="url(#d)"/>${mark("#ffffff")}`,
+  );
+  const y = SIZE - INSET - blockHeight(block);
+  return sharp(photo)
+    .composite([{ input: overlay }, ...placeLeft(block, INSET, y)])
+    .webp({ quality: 85 })
+    .toBuffer();
+}
+
+async function drawSleeve(
+  sharp: SharpModule,
+  typeset: Typeset,
+  title: string,
+  image: Buffer,
+  color: number,
+) {
+  const [hue] = toHsl(fromHex(PLAYLIST_COVER_COLORS[color] ?? PLAYLIST_COVER_COLORS[0]));
+  const accent = toHex(fromHsl(hue, 0.78, 0.66));
+  const block = await typeset(title, {
+    size: 108,
+    maxWidth: LEFT_TITLE_WIDTH,
+    maxLines: 2,
+    color: "#ffffff",
+  });
+  const top = blockHeight(block) + INSET * 2;
+  const artSize = Math.min(SIZE - INSET * 2, SIZE - top - INSET);
+  const photo = await fitPhoto(sharp, image, artSize, artSize);
+  const artX = Math.round((SIZE - artSize) / 2);
+  const artY = SIZE - INSET - artSize;
+  const art = svg(
+    `<rect width="${SIZE}" height="${SIZE}" fill="#09090b"/><rect x="18" y="18" width="${SIZE - 36}" height="${SIZE - 36}" fill="none" stroke="${accent}" stroke-opacity="0.35" stroke-width="3"/><image href="data:image/jpeg;base64,${photo.toString("base64")}" x="${artX}" y="${artY}" width="${artSize}" height="${artSize}" preserveAspectRatio="xMidYMid slice"/>${mark("#ffffff", 68)}`,
+  );
+  return sharp(art)
+    .composite(placeLeft(block, INSET, INSET))
+    .webp({ quality: 85 })
+    .toBuffer();
+}
+
+async function drawArchive(sharp: SharpModule, typeset: Typeset, title: string, image: Buffer) {
+  const block = await typeset(title, {
+    size: 128,
+    maxWidth: LEFT_TITLE_WIDTH,
+    maxLines: 2,
+    color: "#ffffff",
+  });
+  const top = blockHeight(block) + INSET * 2;
+  const artW = SIZE - INSET * 2;
+  const artH = SIZE - top - INSET;
+  const photo = await fitPhoto(sharp, image, artW, artH, true);
+  const art = svg(
+    `<rect width="${SIZE}" height="${SIZE}" fill="#101012"/><image href="data:image/jpeg;base64,${photo.toString("base64")}" x="${INSET}" y="${top}" width="${artW}" height="${artH}" preserveAspectRatio="xMidYMid slice"/>${mark("#ffffff", 72)}`,
+  );
+  return sharp(art)
+    .composite(placeLeft(block, INSET, INSET))
+    .webp({ quality: 85 })
+    .toBuffer();
+}
+
 async function drawPlain(sharp: SharpModule, typeset: Typeset, title: string, color: number) {
   const fill = fromHex(PLAYLIST_COVER_COLORS[color] ?? PLAYLIST_COVER_COLORS[0]);
   const [hue, saturation, lightness] = toHsl(fill);
@@ -480,6 +605,34 @@ async function drawPlain(sharp: SharpModule, typeset: Typeset, title: string, co
     .composite(placeCentred(block, (SIZE - blockHeight(block)) / 2))
     .webp({ quality: 85 })
     .toBuffer();
+}
+
+function drawArtworkLayout(
+  sharp: SharpModule,
+  typeset: Typeset,
+  text: string,
+  imageBuffer: Buffer,
+  layout: PlaylistCoverLayout,
+  color: number,
+) {
+  switch (layout) {
+    case "duotone":
+      return drawDuotone(sharp, typeset, text, imageBuffer, color);
+    case "sleeve":
+      return drawSleeve(sharp, typeset, text, imageBuffer, color);
+    case "archive":
+      return drawArchive(sharp, typeset, text, imageBuffer);
+    case "poster":
+    case "portrait":
+      return drawPoster(sharp, typeset, text, imageBuffer, color, layout === "portrait");
+    case "mix":
+      return drawMix(sharp, typeset, text, imageBuffer);
+    case "radio":
+      return drawRadio(sharp, typeset, text, imageBuffer);
+    case "cover":
+    case "plain":
+      return drawCover(sharp, typeset, text, imageBuffer);
+  }
 }
 
 export async function renderPlaylistCover({
@@ -503,7 +656,5 @@ export async function renderPlaylistCover({
   const typeset = createTypesetter(sharp);
   const text = title.trim() || "Untitled";
   if (!imageBuffer || layout === "plain") return drawPlain(sharp, typeset, text, color);
-  if (layout === "mix") return drawMix(sharp, typeset, text, imageBuffer);
-  if (layout === "radio") return drawRadio(sharp, typeset, text, imageBuffer);
-  return drawCover(sharp, typeset, text, imageBuffer);
+  return drawArtworkLayout(sharp, typeset, text, imageBuffer, layout, color);
 }

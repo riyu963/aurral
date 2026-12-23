@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import PQueue from "p-queue";
 import type { AudioIntegrity } from "./trackMatching/audioIntegrity.ts";
 
 const FFMPEG_TIMEOUT_MS = 180_000;
@@ -951,10 +952,13 @@ export async function checkAudioIntegrity(filePath: string): Promise<AudioIntegr
   }
 }
 
-// An album grab validates every file in the release once per track it holds, so a result is kept
-// against the file's size and modification time.
+// A file is held in memory while it's checked, and albums validate several files at once.
+const checks = new PQueue({ concurrency: 2 });
+
+// An album grab validates every file in the release once per track it holds, so a check is kept,
+// from the moment it starts, against the file's size and modification time.
 const DOWNLOAD_CACHE_LIMIT = 512;
-const checkedDownloads = new Map<string, AudioIntegrity>();
+const checkedDownloads = new Map<string, Promise<AudioIntegrity>>();
 
 function downloadVerdict(checked: AudioIntegrityResult): AudioIntegrity {
   if (checked.status === "ok") return { status: "clean" };
@@ -971,7 +975,7 @@ export async function checkDownloadedAudio(filePath: string): Promise<AudioInteg
   const key = `${filePath}\u0000${info.size}\u0000${info.mtimeMs}`;
   const cached = checkedDownloads.get(key);
   if (cached) return cached;
-  const verdict = downloadVerdict(await checkAudioIntegrity(filePath));
+  const verdict = checks.add(async () => downloadVerdict(await checkAudioIntegrity(filePath)));
   if (checkedDownloads.size >= DOWNLOAD_CACHE_LIMIT) {
     const oldest = checkedDownloads.keys().next().value;
     if (oldest !== undefined) checkedDownloads.delete(oldest);

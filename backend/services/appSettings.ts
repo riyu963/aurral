@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import * as v from "valibot";
 import { dbOps } from "../db/helpers/index.ts";
 import { readIntegrationSettings } from "../db/helpers/integrationSettings.ts";
@@ -17,7 +16,6 @@ import { isUsenetClientKey, type UsenetClientKey } from "./usenetClientCommon.ts
 import { readOnlyFolderOverlapping } from "./libraryFolders.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { logger } from "./logger.ts";
-import { getNewsSettings, normalizeNewsFeeds, normalizeNewsGroups } from "./apiClients/config.ts";
 import { normalizeQualityProfile } from "./qualityProfileModel.ts";
 import { asAppError } from "../../lib/errors.ts";
 import { downloadClientRegistry } from "./download/downloadClientSettings.ts";
@@ -32,7 +30,6 @@ export const appSettingsPatch = v.object({
   downloadFolderPath: v.optional(v.nullable(v.string())),
   pathMappings: v.optional(v.unknown()),
   security: v.optional(objectValue),
-  inbox: v.optional(objectValue),
   dateTimeFormat: v.optional(v.unknown()),
 });
 
@@ -45,15 +42,13 @@ const INTEGRATION_KEYS = [
   "qbittorrent",
   "ytdlp",
   "deemix",
-  "ticketmaster",
-  "news",
   "metadata",
   "general",
   "google",
 ];
 
 function mergeIntegrations(existing: StoredIntegrations, input: StoredIntegrations) {
-  const merged = { ...existing, ...input };
+  const { ticketmaster: _retired, ...merged } = { ...existing, ...input };
   for (const key of INTEGRATION_KEYS) {
     const patch = asObject(input[key]);
     merged[key] = patch ? { ...asObject(existing[key]), ...patch } : existing[key];
@@ -91,7 +86,6 @@ export function readAppSettings() {
     integrations: {
       ...settings.integrations,
       ...(settings.integrations.slskd && { slskd: publicSlskd }),
-      news: getNewsSettings(),
       ytdlp: {
         ...(settings.integrations.ytdlp || {}),
         stagingPath: resolveYtdlpStagingRoot(settings.integrations.ytdlp?.stagingPath),
@@ -194,6 +188,12 @@ function normalizeSlskdPatch(
   if (!slskd) return null;
   const existingSlskd = currentSettings.integrations.slskd || {};
   const nextSlskd = { ...existingSlskd, ...slskd };
+  if (existingSlskd.mode === "managed") {
+    nextSlskd.mode = existingSlskd.mode;
+    nextSlskd.url = existingSlskd.url;
+    nextSlskd.managedPort = existingSlskd.managedPort;
+    nextSlskd.apiKey = existingSlskd.apiKey;
+  }
   const url = normalizeOptionalExternalUrl(nextSlskd.url, "slskd URL");
   if (!url.ok) return url.error;
   nextSlskd.url = url.url;
@@ -290,7 +290,7 @@ function normalizeYtdlpPatch(
   return null;
 }
 
-function normalizeMetadataNewsAndGooglePatch(
+function normalizeMetadataAndGooglePatch(
   integrations: StoredIntegrations,
   currentSettings: AppSettings,
 ): string | null {
@@ -301,14 +301,6 @@ function normalizeMetadataNewsAndGooglePatch(
     if (!url.ok) return url.error;
     nextMetadata.baseUrl = url.url;
     integrations.metadata = nextMetadata;
-  }
-  const news = asObject(integrations.news);
-  if (news) {
-    const nextNews = { ...(currentSettings.integrations.news || {}), ...news };
-    nextNews.enabled = nextNews.enabled !== false;
-    nextNews.feeds = normalizeNewsFeeds(nextNews.feeds);
-    nextNews.groups = normalizeNewsGroups(nextNews.groups);
-    integrations.news = nextNews;
   }
   const google = asObject(integrations.google);
   if (google?.redirectUri !== undefined) {
@@ -326,7 +318,7 @@ function normalizeIntegrationPatch(
   currentSettings: AppSettings,
 ): string | null {
   const normalizers = [
-    normalizeMetadataNewsAndGooglePatch,
+    normalizeMetadataAndGooglePatch,
     normalizeProwlarrPatch,
     normalizeNzbgetPatch,
     normalizeSlskdPatch,
@@ -339,22 +331,6 @@ function normalizeIntegrationPatch(
     if (error) return error;
   }
   return null;
-}
-
-function buildUpdatedInbox(
-  currentInbox: AppSettings["inbox"],
-  inbox: v.InferOutput<typeof appSettingsPatch>["inbox"],
-) {
-  if (inbox === undefined) return currentInbox;
-  return {
-    ...currentInbox,
-    ...inbox,
-    releases: inbox.releases !== false,
-    shows: inbox.shows !== false,
-    news: inbox.news !== false,
-    recommendedNews: inbox.recommendedNews === true,
-    discoveries: inbox.discoveries !== false,
-  };
 }
 
 function buildUpdatedSecurity(
@@ -396,7 +372,7 @@ function buildUpdatedAppSettings(
   input: v.InferOutput<typeof appSettingsPatch>,
   mergedIntegrations: StoredIntegrations,
 ): AppSettings {
-  const { downloadFolderPath, pathMappings, security, inbox, dateTimeFormat } = input;
+  const { downloadFolderPath, pathMappings, security, dateTimeFormat } = input;
   return {
     ...currentSettings,
     dateTimeFormat:
@@ -413,7 +389,6 @@ function buildUpdatedAppSettings(
         ? normalizePathMappings(pathMappings)
         : currentSettings.pathMappings,
     integrations: mergedIntegrations,
-    inbox: buildUpdatedInbox(currentSettings.inbox, inbox),
     security: buildUpdatedSecurity(currentSettings.security, security),
   };
 }
@@ -454,12 +429,23 @@ function wouldLockOutAdminByDisablingAccounts(
   );
 }
 
+function maybeWarmUpYtdlp(
+  input: v.InferOutput<typeof appSettingsPatch>,
+  updatedSettings: AppSettings,
+) {
+  if (input.integrations?.ytdlp === undefined || !updatedSettings.integrations.ytdlp?.enabled) {
+    return;
+  }
+  void import("./ytdlpPrepare.ts")
+    .then(({ requestFastYtdlpWarmUp }) => requestFastYtdlpWarmUp({ force: true }))
+    .catch(() => undefined);
+}
+
 async function applySavedSettingsSideEffects({
   currentSettings,
   updatedSettings,
   input,
   libraryFolder,
-  newsBefore,
   accountsBefore,
   accountsAfter,
   deferTransportChange,
@@ -468,7 +454,6 @@ async function applySavedSettingsSideEffects({
   updatedSettings: AppSettings;
   input: v.InferOutput<typeof appSettingsPatch>;
   libraryFolder: string;
-  newsBefore: ReturnType<typeof getNewsSettings>;
   accountsBefore: boolean;
   accountsAfter: boolean;
   deferTransportChange: boolean;
@@ -479,6 +464,7 @@ async function applySavedSettingsSideEffects({
     if (!accountsAfter) await synced;
   }
   downloadClientRegistry.updateConfig(updatedSettings.integrations);
+  maybeWarmUpYtdlp(input, updatedSettings);
   const folderChanged = path.resolve(resolveDownloadRoot()) !== libraryFolder;
   if (folderChanged) scheduleLibraryScan();
   if (input.integrations?.slskd !== undefined || folderChanged) {
@@ -505,9 +491,6 @@ async function applySavedSettingsSideEffects({
   ) {
     enqueueSystemTask({ kind: "quality-profile-refresh" }, { priority: -10 });
   }
-  if (!isDeepStrictEqual(newsBefore, getNewsSettings())) {
-    enqueueSystemTask({ kind: "news-refresh" });
-  }
 }
 
 function stripPublicSlskdPassword(settings: AppSettings) {
@@ -531,7 +514,6 @@ export async function saveAppSettings(
   if (validationError) return { error: validationError };
 
   const currentSettings = dbOps.getSettings();
-  const newsBefore = getNewsSettings();
   const localBypassWasEnabled = currentSettings.security.localNetworkBypass?.enabled === true;
   if (input.integrations) {
     const error = normalizeIntegrationPatch(input.integrations, currentSettings);
@@ -562,7 +544,6 @@ export async function saveAppSettings(
     updatedSettings,
     input,
     libraryFolder,
-    newsBefore,
     accountsBefore,
     accountsAfter,
     deferTransportChange,

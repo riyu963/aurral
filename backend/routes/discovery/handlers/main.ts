@@ -1,3 +1,4 @@
+import { UUID_REGEX } from "../../../../lib/uuid.ts";
 import { Hono } from "hono";
 import * as v from "valibot";
 import { normalizeDiscoverLayout } from "../../../../lib/discoverLayout.ts";
@@ -8,7 +9,11 @@ import { validate } from "../../../middleware/validate.ts";
 import { getDiscoveryFeedback } from "../../../services/discovery/index.ts";
 import type { DiscoveryRecommendation } from "../../../services/discovery/recommendationPipeline.ts";
 import { getReleaseRail } from "../../../services/discovery/releaseFeed.ts";
-import { getDiscoveryStatus, getUserDiscovery } from "../../../services/discovery/userDiscovery.ts";
+import {
+  exploreRelatedArtists,
+  getDiscoveryStatus,
+  getUserDiscovery,
+} from "../../../services/discovery/userDiscovery.ts";
 import { buildImageProxyUrl } from "../../../services/imageProxyService.ts";
 import {
   buildLibraryArtworkUrl,
@@ -52,13 +57,40 @@ const toDiscoveryArtist = (artist: DiscoveryRecommendation) => ({
 const pageQuery = v.object({ limit: v.optional(v.string()), offset: v.optional(v.string()) });
 
 export default new Hono<AppEnv>()
+  .get(
+    "/explore",
+    requireAuth,
+    validate(
+      "query",
+      v.object({
+        position: v.optional(v.pipe(v.string(), v.digits(), v.toNumber(), v.safeInteger())),
+        seeds: v.pipe(
+          v.string(),
+          v.transform((value) => value.split(",")),
+          v.array(v.pipe(v.string(), v.regex(UUID_REGEX))),
+          v.maxLength(12),
+        ),
+      }),
+    ),
+    async (c) => {
+      const { seeds, position } = c.req.valid("query");
+      const { consumed, recommendations } = await exploreRelatedArtists(
+        c.var.user.id,
+        seeds,
+        c.req.raw.signal,
+        position,
+      );
+      c.header("Cache-Control", "private, no-store");
+      return c.json({ consumed, recommendations: recommendations.map(toDiscoveryArtist) }, 200);
+    },
+  )
   .get("/status", requireAuth, (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(getDiscoveryStatus(c.var.user.id), 200);
   })
   .get("/home", requireAuth, async (c) => {
     const userId = c.var.user.id;
-    const { body } = getUserDiscovery(userId, 0, 0);
+    const { body } = getUserDiscovery(userId, 0, 0, "feed");
     const recommendations = body.recommendations.map(toDiscoveryArtist);
     const globalTop = body.globalTop.map(toDiscoveryArtist);
     const status = getDiscoveryStatus(userId);
@@ -120,8 +152,9 @@ export default new Hono<AppEnv>()
           c.var.user.id,
           Math.max(1, Math.min(200, parseInt(limit, 10) || 0)),
           Math.max(0, parseInt(offset ?? "", 10) || 0),
+          "feed",
         )
-      : getUserDiscovery(c.var.user.id, 0, 0);
+      : getUserDiscovery(c.var.user.id, 0, 0, "feed");
 
     c.header("Cache-Control", "private, no-cache");
     return c.json(

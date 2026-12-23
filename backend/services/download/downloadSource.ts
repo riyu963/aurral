@@ -66,11 +66,18 @@ export class DownloadFailedError extends DownloadSourceError {}
 // only use up more of what it allows.
 export class SourceBusyError extends Error {
   readonly retryAt: number;
-  constructor(message: string, retryAt: number) {
+  readonly waitLimitMs: number;
+  constructor(message: string, retryAt: number, waitLimitMs = 6 * 60 * 60 * 1000) {
     super(message);
     this.retryAt = retryAt;
+    this.waitLimitMs = waitLimitMs;
   }
 }
+
+export const wholePercent = (done: number, total: number) =>
+  total > 0 && Number.isFinite(done)
+    ? Math.min(100, Math.max(0, Math.floor((100 * done) / total)))
+    : null;
 
 export const NATIVE_SOURCE_IDS = ["deemix", "qbittorrent", "tidarr", "usenet", "ytdlp"] as const;
 
@@ -90,7 +97,8 @@ export const NATIVE_SOURCE_IDS = ["deemix", "qbittorrent", "tidarr", "usenet", "
 // one. A source with `manualInput` asks for a line of text in Manual Search,
 // and `manualSearch` gets what the person typed. A source that lists its
 // downloads in one request has `inFlight`: it names which of the pending ids
-// are still downloading. Aurral keeps a download's poll parked while its id
+// are still downloading, each with its percent downloaded when the source
+// knows it, for Activity. Aurral keeps a download's poll parked while its id
 // is named, and runs `status` for it once the id isn't named, or when the
 // listing fails. A download the source filed itself waits for the Library
 // index with its own poll and no `inFlight` call. A source without
@@ -113,6 +121,7 @@ export type DownloadSource = {
       directory: string;
       signal: AbortSignal;
     }) => Promise<v.InferOutput<typeof trackDownloadResult>>;
+    cover?: (result: TrackResult) => Promise<{ data: Uint8Array; format: string } | null>;
   };
   albums?: {
     search: (
@@ -144,6 +153,6 @@ export type DownloadSource = {
     id: string;
     directory: string;
   }) => Promise<v.InferOutput<typeof statusResult>>;
-  inFlight?: (ids: string[]) => Promise<ReadonlySet<string>>;
+  inFlight?: (ids: string[]) => Promise<ReadonlyMap<string, number | null>>;
   discard?: (id: string) => Promise<void>;
 };

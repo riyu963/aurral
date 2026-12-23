@@ -1,13 +1,13 @@
 import * as v from "valibot";
 import { asAppError } from "../../../lib/errors.ts";
 import { db } from "../../config/db-sqlite.ts";
+import { syncArtistGenreIndex } from "../../config/library-genre-index.ts";
 import type {
   HubLinksRow,
   LibraryAlbumsRow,
   LibraryArtistsRow,
   LibraryTracksRow,
 } from "../../db/rows.ts";
-import { dbOps, userOps } from "../../db/helpers/index.ts";
 import { activeConnectOrigin } from "../connect/connectClient.ts";
 import { friendLists, handleOf } from "../hubFriends.ts";
 import { hubLinksEnabled } from "../hubLink.ts";
@@ -100,16 +100,6 @@ const peerManifestSchema = v.object({
   ),
 });
 
-const OFFER_NOTICE_PREFIX = "library-share:";
-
-const forgetOfferNotice = db.prepare<[string]>(
-  "DELETE FROM inbox_items WHERE kind = 'friend' AND source_key = ?",
-);
-const forgetStaleOfferNotices = db.prepare<[string]>(
-  `DELETE FROM inbox_items
-   WHERE kind = 'friend' AND source_key LIKE 'library-share:%'
-     AND source_key NOT IN (SELECT value FROM json_each(?))`,
-);
 const existingFriendPathsStmt = db
   .prepare<[string], string>(
     "SELECT path FROM library_media_files WHERE source = 'friend' AND friend_library_id = ?",
@@ -216,14 +206,17 @@ function reconcileLocalGrants(
   const remoteIds = new Set(outgoing.map((item) => item.id));
   let changed = false;
 
+  const existingById = new Map<string, ReturnType<typeof listLocalFriendGrants>[number]>();
   for (const local of listLocalFriendGrants()) {
     if (!remoteIds.has(local.grant_id)) {
       deleteLocalFriendGrant(local.grant_id);
       changed = true;
+    } else {
+      existingById.set(local.grant_id, local);
     }
   }
   for (const item of outgoing) {
-    const existing = listLocalFriendGrants().find((row) => row.grant_id === item.id);
+    const existing = existingById.get(item.id);
     const accepted = item.acceptedAt !== null;
     if (!existing || Boolean(existing.accepted) !== accepted || existing.handle !== item.handle) {
       upsertLocalFriendGrant({
@@ -240,45 +233,59 @@ function reconcileLocalGrants(
   if (changed) void syncShareListener();
 }
 
-function syncPendingOfferInboxNotices(
-  incoming: { id: string; handle: string; acceptedAt: number | null; createdAt: number }[],
-) {
-  const pending = incoming.filter((item) => item.acceptedAt === null);
-  const keys = pending.map((item) => `${OFFER_NOTICE_PREFIX}${item.id}`);
-  const admins = userOps
-    .getAllUsers()
-    .filter((user) => user.role === "admin" && user.status === "active");
-
-  db.transaction(() => {
-    forgetStaleOfferNotices.run(JSON.stringify(keys));
-    for (const admin of admins) {
-      for (const offer of pending) {
-        dbOps.upsertInboxItem({
-          userId: admin.id,
-          kind: "friend",
-          sourceKey: `${OFFER_NOTICE_PREFIX}${offer.id}`,
-          title: `@${offer.handle}`,
-          subtitle: "Shared their library with you",
-          href: "?settings=library",
-          metadata: {
-            handle: offer.handle,
-            grantId: offer.id,
-            libraryShare: true,
-            at: offer.createdAt,
-          },
-        });
-      }
-    }
-  })();
-}
-
 function disconnectLocalFriendLibrary(grantId: string) {
   clearPeerTokenCache(grantId);
   purgeFriendLibraryMedia(grantId);
   deleteConnectedFriendLibrary(grantId);
-  forgetOfferNotice.run(`${OFFER_NOTICE_PREFIX}${grantId}`);
   refreshFriendLibraryIndexes();
   notifyFriendLibrariesUpdated();
+}
+
+const mapConnectedFriend = (row: ReturnType<typeof listConnectedFriendLibraries>[number]) => ({
+  id: row.id,
+  handle: row.handle,
+  instanceId: row.instance_id,
+  serverName: row.server_name,
+  colorSlot: row.color_slot,
+  status: row.status,
+  trackCount: row.track_count,
+  lastSyncedAt: row.last_synced_at,
+  lastError: row.last_error,
+});
+
+function buildUnlinkedFriendOverview({
+  hubAvailable,
+  connectUrl,
+  cloudflaredInstalled,
+  connected,
+}: {
+  hubAvailable: boolean;
+  connectUrl: string | null;
+  cloudflaredInstalled: boolean;
+  connected: ReturnType<typeof listConnectedFriendLibraries>;
+}) {
+  return {
+    linked: false,
+    hubAvailable,
+    canHostTunnel: Boolean(connectUrl) || cloudflaredInstalled,
+    usingConnect: Boolean(connectUrl),
+    connectShareLimit: 5,
+    connected: connected.map(mapConnectedFriend),
+    pendingIncoming: [] as {
+      id: string;
+      handle: string;
+      instanceId: string;
+      serverName: string | null;
+      createdAt: number;
+    }[],
+    outgoing: listLocalFriendGrants().map((row) => ({
+      id: row.grant_id,
+      handle: row.handle,
+      accepted: row.accepted === 1,
+      createdAt: row.created_at,
+    })),
+    eligibleFriends: [] as { handle: string }[],
+  };
 }
 
 export async function getFriendLibrariesOverview(_userId?: number) {
@@ -289,38 +296,12 @@ export async function getFriendLibrariesOverview(_userId?: number) {
   const connectUrl = activeConnectOrigin();
 
   if (!available || !link) {
-    return {
-      linked: false,
+    return buildUnlinkedFriendOverview({
       hubAvailable: available,
-      canHostTunnel: Boolean(connectUrl) || cloudflaredInstalled,
-      usingConnect: Boolean(connectUrl),
-      connectShareLimit: 5,
-      connected: connectedLocal.map((row) => ({
-        id: row.id,
-        handle: row.handle,
-        instanceId: row.instance_id,
-        serverName: row.server_name,
-        colorSlot: row.color_slot,
-        status: row.status,
-        trackCount: row.track_count,
-        lastSyncedAt: row.last_synced_at,
-        lastError: row.last_error,
-      })),
-      pendingIncoming: [] as {
-        id: string;
-        handle: string;
-        instanceId: string;
-        serverName: string | null;
-        createdAt: number;
-      }[],
-      outgoing: listLocalFriendGrants().map((row) => ({
-        id: row.grant_id,
-        handle: row.handle,
-        accepted: row.accepted === 1,
-        createdAt: row.created_at,
-      })),
-      eligibleFriends: [] as { handle: string }[],
-    };
+      connectUrl,
+      cloudflaredInstalled,
+      connected: connectedLocal,
+    });
   }
 
   const [hubData, friendsData] = await Promise.all([
@@ -329,42 +310,15 @@ export async function getFriendLibrariesOverview(_userId?: number) {
   ]);
 
   if (!isSameActiveHubLink(link)) {
-    return {
-      linked: false,
+    return buildUnlinkedFriendOverview({
       hubAvailable: hubLinksEnabled(),
-      canHostTunnel: Boolean(connectUrl) || cloudflaredInstalled,
-      usingConnect: Boolean(connectUrl),
-      connectShareLimit: 5,
-      connected: listConnectedFriendLibraries().map((row) => ({
-        id: row.id,
-        handle: row.handle,
-        instanceId: row.instance_id,
-        serverName: row.server_name,
-        colorSlot: row.color_slot,
-        status: row.status,
-        trackCount: row.track_count,
-        lastSyncedAt: row.last_synced_at,
-        lastError: row.last_error,
-      })),
-      pendingIncoming: [] as {
-        id: string;
-        handle: string;
-        instanceId: string;
-        serverName: string | null;
-        createdAt: number;
-      }[],
-      outgoing: listLocalFriendGrants().map((row) => ({
-        id: row.grant_id,
-        handle: row.handle,
-        accepted: row.accepted === 1,
-        createdAt: row.created_at,
-      })),
-      eligibleFriends: [] as { handle: string }[],
-    };
+      connectUrl,
+      cloudflaredInstalled,
+      connected: listConnectedFriendLibraries(),
+    });
   }
 
   reconcileLocalGrants(hubData.outgoing);
-  syncPendingOfferInboxNotices(hubData.incoming);
 
   const incomingById = new Map(hubData.incoming.map((item) => [item.id, item]));
   for (const row of connectedLocal) {
@@ -385,17 +339,7 @@ export async function getFriendLibrariesOverview(_userId?: number) {
     canHostTunnel: Boolean(connectUrl) || cloudflaredInstalled,
     usingConnect: hubData.connectActive || Boolean(connectUrl),
     connectShareLimit: hubData.connectShareLimit,
-    connected: freshConnected.map((row) => ({
-      id: row.id,
-      handle: row.handle,
-      instanceId: row.instance_id,
-      serverName: row.server_name,
-      colorSlot: row.color_slot,
-      status: row.status,
-      trackCount: row.track_count,
-      lastSyncedAt: row.last_synced_at,
-      lastError: row.last_error,
-    })),
+    connected: freshConnected.map(mapConnectedFriend),
     pendingIncoming: hubData.incoming
       .filter((item) => item.acceptedAt === null || !connectedIds.has(item.id))
       .map((item) => ({
@@ -458,7 +402,6 @@ export async function acceptFriendLibraryOffer(_userId: number, grantId: string)
     serverName: parsed.output.serverName,
     tunnelUrl: parsed.output.tunnelUrl,
   });
-  forgetOfferNotice.run(`${OFFER_NOTICE_PREFIX}${grantId}`);
   void syncConnectedFriendLibrary(parsed.output.id, link.user_id);
   return getConnectedFriendLibrary(parsed.output.id);
 }
@@ -474,8 +417,6 @@ export async function removeFriendLibraryShare(_userId: number, grantId: string)
   deleteLocalFriendGrant(grantId);
   if (getConnectedFriendLibrary(grantId)) {
     disconnectLocalFriendLibrary(grantId);
-  } else {
-    forgetOfferNotice.run(`${OFFER_NOTICE_PREFIX}${grantId}`);
   }
   await syncShareListener();
 }
@@ -596,7 +537,10 @@ function upsertPeerArtist(
       timestamp,
       timestamp,
     );
-    if (inserted) return inserted;
+    if (inserted) {
+      syncArtistGenreIndex(db, inserted);
+      return inserted;
+    }
   }
   return upsertLibraryArtist({
     identityKey,
@@ -674,13 +618,17 @@ function resolvePeerTrackIdentity(
   return { identityKey, existingTrack };
 }
 
+const trackMonitoredAnywhereStmt = db.prepare<[number]>(
+  "SELECT 1 FROM library_album_tracks WHERE track_id = ? AND monitored = 1 LIMIT 1",
+);
+
 function isTrackProtectedFromPeer(
   existingTrack: LibraryTracksRow | null | undefined,
   grantId: string,
 ) {
   if (!existingTrack) return false;
   return (
-    existingTrack.monitored === 1 ||
+    Boolean(trackMonitoredAnywhereStmt.get(existingTrack.id)) ||
     Boolean(trackProtectedFromPeerStmt.get(existingTrack.id, grantId))
   );
 }
@@ -732,6 +680,7 @@ function upsertPeerTrack({
     trackId: upsertedTrack.id,
     discNumber,
     trackNumber,
+    monitored: false,
     keepPosition: localAlbumEntry.protected,
   });
   const mediaPath = buildFriendMediaPath(grantId, track.albumId, track.id);
@@ -1019,7 +968,6 @@ export async function syncAllFriendLibraries() {
     const hubData = await fetchHubFriendLibraries(link);
     if (!isSameActiveHubLink(link)) return;
     reconcileLocalGrants(hubData.outgoing);
-    syncPendingOfferInboxNotices(hubData.incoming);
 
     const incomingById = new Map(hubData.incoming.map((item) => [item.id, item]));
     for (const connected of listConnectedFriendLibraries()) {

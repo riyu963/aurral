@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { resolve } from "node:path";
-import { test } from "vite-plus/test";
+import { test, vi } from "vite-plus/test";
 import { migrate, migrations } from "../../backend/config/migrations.ts";
 import { decryptIntegrations, encryptWithKey } from "../../backend/config/encryption.ts";
 import { db as libraryDb } from "../../backend/config/db-sqlite.ts";
@@ -408,7 +409,7 @@ test("upgrading drops settings that became fixed and keeps each user's discovery
   }
 });
 
-test("upgrading drops settings nothing reads and keeps a turned-off Inbox off", () => {
+test("upgrading drops obsolete settings and refresh jobs while keeping other integrations", () => {
   const db = new Database(":memory:");
   db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   migrate(db, migrations.slice(0, 10));
@@ -419,6 +420,7 @@ test("upgrading drops settings nothing reads and keeps a turned-off Inbox off", 
   insert.run(
     "integrations",
     JSON.stringify({
+      news: { enabled: true, feeds: [] },
       musicbrainz: { email: "old@example.com" },
       soulseek: { username: "old", password: "old" },
       lastfm: { apiKey: "key", discoveryPeriod: "none" },
@@ -427,24 +429,35 @@ test("upgrading drops settings nothing reads and keeps a turned-off Inbox off", 
     }),
   );
   insert.run("inbox", JSON.stringify({ enabled: false, releases: true, news: true }));
+  insert.run("inboxRefresh:12", "{}");
+  insert.run("news:refreshState", "{}");
+  db.exec(`
+    INSERT INTO jobs(queue,kind,payload,state,run_at,max_attempts,created_at)
+      VALUES ('system-task-maintenance','news-refresh','{}','pending',0,1,0),
+             ('system-task-inbox','inbox-refresh','{}','running',0,1,0);
+    INSERT INTO job_schedules(name,queue,kind,payload,interval_ms,next_run_at,priority,max_attempts)
+      VALUES ('inbox-refresh','system-task-inbox','inbox-refresh','{}',10,0,0,1),
+             ('charts','system-task-maintenance','trending-charts-refresh','{}',10,0,0,1);
+  `);
 
   migrate(db);
 
   const setting = (key: string) =>
     db.prepare<[string], string>("SELECT value FROM settings WHERE key = ?").pluck().get(key);
-  for (const key of ["quality", "releaseTypes", "queueCleaner"]) {
+  assert.deepEqual(db.prepare("SELECT kind FROM jobs").all(), []);
+  assert.deepEqual(db.prepare("SELECT name FROM job_schedules").pluck().all(), ["charts"]);
+  for (const key of [
+    "quality",
+    "releaseTypes",
+    "queueCleaner",
+    "inbox",
+    "inboxRefresh:12",
+    "news:refreshState",
+  ]) {
     assert.equal(setting(key), undefined);
   }
   assert.deepEqual(JSON.parse(setting("integrations") ?? ""), {
-    ticketmaster: { apiKey: "key" },
     metadata: { baseUrl: "https://meta.example" },
-  });
-  assert.deepEqual(JSON.parse(setting("inbox") ?? ""), {
-    releases: false,
-    news: false,
-    shows: false,
-    recommendedNews: false,
-    discoveries: false,
   });
 });
 
@@ -768,6 +781,48 @@ test("upgrading keeps the track lists stored for an album's release and files", 
   );
 });
 
+test("upgrading marks every album once, and a changed file marks its album again", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 61));
+  db.exec(`
+    INSERT INTO library_artists (id, identity_key, name, created_at, updated_at)
+      VALUES (1, 'artist', 'Artist', 0, 0);
+    INSERT INTO library_albums (id, identity_key, artist_id, title, created_at, updated_at)
+      VALUES (1, 'one', 1, 'One', 0, 0), (2, 'two', 1, 'Two', 0, 0);
+    INSERT INTO library_tracks (id, identity_key, title, created_at, updated_at)
+      VALUES (1, 'song-one', 'Song One', 0, 0), (2, 'song-two', 'Song Two', 0, 0);
+    INSERT INTO library_album_tracks (album_id, track_id, created_at) VALUES (1, 1, 0), (2, 2, 0);
+    INSERT INTO library_media_files (id, track_id, album_id, source, path, mtime_ms, created_at, updated_at)
+      VALUES (1, 1, 1, 'aurral', '/1.flac', 1, 0, 0), (2, 2, 2, 'aurral', '/2.flac', 1, 0, 0);
+  `);
+  const marks = () =>
+    db
+      .prepare<[], { album_id: number; version: number }>(
+        "SELECT album_id, version FROM library_albums_changed ORDER BY album_id",
+      )
+      .all();
+
+  migrate(db);
+  assert.deepEqual(
+    marks().map((mark) => mark.album_id),
+    [1, 2],
+  );
+
+  db.exec("DELETE FROM library_albums_changed");
+  db.exec("UPDATE library_media_files SET mtime_ms = 1, updated_at = 9 WHERE id = 1");
+  assert.deepEqual(marks(), []);
+  db.exec("UPDATE library_media_files SET mtime_ms = 2 WHERE id = 1");
+  const [first, ...others] = marks();
+  assert.equal(first?.album_id, 1);
+  assert.deepEqual(others, []);
+  db.exec("UPDATE library_media_files SET mtime_ms = 3 WHERE id = 1");
+  const [second] = marks();
+  assert.equal(second?.album_id, 1);
+  assert.equal(Number(second?.version) > Number(first?.version), true);
+  db.close();
+});
+
 test("upgrading keeps only the first of several NUL-separated album artist values", () => {
   const db = new Database(":memory:");
   db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
@@ -935,6 +990,20 @@ test("upgrading finishes album deletes that left an album behind for sharing son
     db.prepare("SELECT value FROM settings WHERE key = 'librarySearchIndexVersion'").get(),
     undefined,
   );
+});
+
+test("upgrading adds the index that lists a queue's active jobs", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 60));
+  db.exec("DROP INDEX IF EXISTS jobs_active_by_queue");
+
+  migrate(db);
+
+  const indexes = db
+    .prepare<[], { name: string }>("SELECT name FROM pragma_index_list('jobs')")
+    .all();
+  assert.ok(indexes.some((index) => index.name === "jobs_active_by_queue"));
 });
 
 test("upgrading keeps old downloads findable by their playlist and their file", () => {
@@ -1147,13 +1216,13 @@ test("upgrading moves download attempts, cancellations, and rejected sources out
   assert.deepEqual(
     db
       .prepare(
-        "SELECT target_key, source, candidate_key FROM rejected_download_sources ORDER BY source",
+        "SELECT target_key, source, candidate_key, explicit FROM rejected_download_sources ORDER BY source",
       )
       .raw()
       .all(),
     [
-      ["recording:rec-1", "slskd", "peer\0bad.flac"],
-      ["album:alb-1", "usenet", "album:guid-1"],
+      ["recording:rec-1", "slskd", "peer\0bad.flac", 0],
+      ["album:alb-1", "usenet", "album:guid-1", 0],
     ],
   );
 });
@@ -1193,4 +1262,396 @@ test("upgrading drops covers stored in Library tags and keeps everything else", 
     '{"tags":{"title":"Song"},"trackList":{"release":"r","recordings":["a"]}}',
   ]);
   assert.deepEqual(stored("library_tracks"), ['{"tags":{"title":"Song"}}', ...kept]);
+});
+
+test("only welcome picks become favorites once and removing them survives restart", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 58));
+  db.exec("INSERT INTO users (id, username, password_hash) VALUES (1,'listener','')");
+  const pick = {
+    artistId: "00000000-0000-4000-8000-000000000001",
+    artistName: "First",
+    action: "more_like_this",
+    sourceContext: "onboarding",
+  };
+  const other = {
+    ...pick,
+    artistName: "Second",
+    artistId: "00000000-0000-4000-8000-000000000002",
+    sourceContext: "discover",
+  };
+  db.prepare("INSERT INTO settings(key,value) VALUES('discoveryFeedback:1',?)").run(
+    JSON.stringify([pick, other]),
+  );
+  migrate(db);
+  assert.deepEqual(db.prepare("SELECT entity_key FROM subsonic_stars").all(), [
+    { entity_key: "mbid:" + pick.artistId },
+  ]);
+  assert.equal(
+    db.prepare("SELECT value FROM settings WHERE key='discoveryFeedback:1'").pluck().get(),
+    JSON.stringify([other]),
+  );
+  db.exec("DELETE FROM subsonic_stars");
+  migrate(db);
+  assert.deepEqual(db.prepare("SELECT * FROM subsonic_stars").all(), []);
+  db.close();
+});
+
+test("upgrading follows completed Library moves without guessing at other copies", () => {
+  const db = new Database(":memory:");
+  db.pragma("foreign_keys = ON");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 58));
+  db.exec(`
+    INSERT INTO library_tracks (id, identity_key, title, created_at, updated_at)
+      VALUES (1, 'song', 'Song', 1, 1), (2, 'other', 'Song', 1, 1);
+    INSERT INTO library_file_operations (id, kind, status, options_json, created_at, updated_at)
+      VALUES (1, 'ingest', 'complete', '{"mode":"move"}', 10, 20),
+             (2, 'ingest', 'complete', '{"mode":"move"}', 30, 40),
+             (3, 'ingest', 'complete', '{"mode":"copy"}', 30, 40),
+             (4, 'ingest', 'complete', 'invalid', 30, 40);
+    INSERT INTO library_file_operation_items
+      (operation_id, position, source_path, target_path, status, details_json, updated_at)
+      VALUES (1, 0, '/old', '/middle', 'done', NULL, 15),
+             (2, 0, '/middle', '/current', 'done', NULL, 35),
+             (2, 1, '/identical', '/current', 'duplicate', '{"action":"remove-duplicate"}', 35),
+             (2, 2, '/kept', '/current', 'duplicate', '{"removable":true}', 35),
+             (2, 3, '/failed', '/current', 'failed', NULL, 35),
+             (2, 4, '/different', '/current', 'done', NULL, 35),
+             (2, 5, '/offline', '/missing', 'done', NULL, 35),
+             (2, 6, '/reused', '/current', 'done', NULL, 35),
+             (2, 7, '/ambiguous', '/current', 'done', NULL, 35),
+             (1, 1, '/ambiguous', '/other', 'done', NULL, 15),
+             (2, 8, '/new-job', '/current', 'done', NULL, 35),
+             (2, 9, '/broken', '/current', 'duplicate', 'invalid', 35),
+             (3, 0, '/copy', '/current', 'done', NULL, 35),
+             (4, 0, '/invalid', '/current', 'done', NULL, 35);
+    INSERT INTO library_media_files (track_id, source, path, available, created_at, updated_at)
+      SELECT CASE WHEN source_path = '/different' THEN 2 ELSE 1 END,
+             'aurral', source_path, source_path = '/reused', 1,
+             CASE WHEN source_path = '/reused' THEN 50 ELSE 1 END
+      FROM library_file_operation_items GROUP BY source_path;
+    INSERT INTO library_media_files (track_id, source, path, available, created_at, updated_at)
+      VALUES (1, 'aurral', '/current', 1, 40, 40), (1, 'aurral', '/other', 1, 1, 1),
+             (1, 'aurral', '/missing', 0, 1, 1), (1, 'readonly', '/old', 1, 1, 1);
+    INSERT INTO download_jobs (id, artist_name, track_name, owner_id, owner_type, status, final_path, created_at)
+      SELECT path, 'Artist', 'Song', 'library', 'library', 'done', path, 1
+      FROM library_media_files WHERE source = 'aurral';
+    UPDATE download_jobs SET completed_at = 60 WHERE id = '/new-job';
+    INSERT INTO playlists (id, name, imported_at, created_at, updated_at)
+      VALUES ('p', 'Imported', 1, 1, 1);
+    INSERT INTO playlist_tracks (membership_id, playlist_id, position, canonical_job_id, artist_name, track_name)
+      VALUES ('member', 'p', 0, '/old', 'Artist', 'Song');
+  `);
+  migrate(db);
+  assert.equal(
+    db
+      .prepare(`SELECT final_path FROM playlist_tracks JOIN download_jobs ON id = canonical_job_id
+    WHERE membership_id = 'member'`)
+      .pluck()
+      .get(),
+    "/current",
+  );
+  assert.deepEqual(
+    db
+      .prepare("SELECT id FROM download_jobs WHERE final_path = '/current' ORDER BY id")
+      .pluck()
+      .all(),
+    ["/current", "/identical", "/middle", "/old"],
+  );
+  assert.deepEqual(db.prepare("SELECT path FROM library_media_files ORDER BY path").pluck().all(), [
+    "/ambiguous",
+    "/broken",
+    "/copy",
+    "/current",
+    "/different",
+    "/failed",
+    "/invalid",
+    "/kept",
+    "/missing",
+    "/new-job",
+    "/offline",
+    "/old",
+    "/other",
+    "/reused",
+  ]);
+  db.close();
+});
+
+test("separate Flow, editing and sharing permissions preserve legacy users and custom defaults", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 69));
+  const insert = db.prepare(
+    "INSERT INTO users(username,password_hash,permissions) VALUES (?, 'hash', ?)",
+  );
+  const old = { accessPlaylists: true, addAlbum: false, addArtist: true, deleteTrack: true };
+  insert.run("member", JSON.stringify(old));
+  insert.run("legacy", null);
+  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES ('security',?)").run(
+    JSON.stringify({ defaultPermissions: old, aurralAccounts: false }),
+  );
+  migrate(db);
+  const expected = {
+    ...old,
+    accessFlows: true,
+    editAlbumMetadata: false,
+    editArtistMetadata: true,
+    shareFiles: true,
+  };
+  const users = db
+    .prepare<[], { permissions: string }>("SELECT permissions FROM users ORDER BY id")
+    .all();
+  assert.deepEqual(
+    users.map((row) => JSON.parse(row.permissions)),
+    [
+      expected,
+      {
+        accessPlaylists: false,
+        accessFlows: false,
+        editAlbumMetadata: true,
+        editArtistMetadata: true,
+        shareFiles: true,
+      },
+    ],
+  );
+  const row = db
+    .prepare<[], { value: string }>("SELECT value FROM settings WHERE key='security'")
+    .get();
+  assert.ok(row);
+  assert.deepEqual(JSON.parse(row.value), { defaultPermissions: expected, aurralAccounts: false });
+  db.close();
+});
+
+test("upgrading keeps radio profiles and only queues files still awaiting analysis", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  const next = migrations.findIndex((step) => step.name === "storeAudioProfiles");
+  migrate(db, migrations.slice(0, next));
+  db.exec(`
+    INSERT INTO library_tracks (id, identity_key, title, created_at, updated_at)
+      VALUES (1, 'song', 'Song', 0, 0);
+    INSERT INTO library_media_files (id, track_id, source, path, created_at, updated_at)
+      VALUES (1, 1, 'readonly', '/1.flac', 0, 0), (2, 1, 'readonly', '/2.flac', 0, 0),
+        (3, 1, 'readonly', '/3.flac', 0, 0);
+    UPDATE shuffle_songs SET bpm=0 WHERE file_id=2;
+  `);
+  const beats = Buffer.alloc(39 * 48, 200);
+  for (let i = 0; i < beats.length; i += 39) beats[i + 6] = 176;
+  db.prepare("UPDATE shuffle_songs SET bpm=118, sample=1234, beats=? WHERE file_id=1").run(beats);
+  db.exec(`
+    INSERT INTO sound_profiles(file_id,features) VALUES (1,zeroblob(384));
+    INSERT INTO sound_groups(id,title,members) VALUES ('mix','Saved','[1]');
+    UPDATE sound_index SET changes=0,indexed=1;
+  `);
+  migrate(db);
+  assert.equal(db.prepare("SELECT sample FROM audio_profiles WHERE file_id=1").pluck().get(), 1234);
+  assert.equal(db.prepare("SELECT members FROM sound_groups WHERE id='mix'").pluck().get(), "[1]");
+  assert.equal(db.prepare("SELECT changes FROM sound_index").pluck().get(), 0);
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+  const profiles = db
+    .prepare<[], { bpm: number | null; features: Buffer | null }>(
+      "SELECT bpm, features FROM audio_profiles ORDER BY file_id",
+    )
+    .all();
+  assert.deepEqual(
+    profiles.map((p) => p.bpm),
+    [118, 0, null],
+  );
+  assert.equal(profiles[0]?.features?.length, 192);
+  assert.equal(profiles[0]?.features?.readFloatLE(0), -24);
+  assert.equal(profiles[0]?.features?.readFloatLE(24 * 4), 0);
+  db.close();
+});
+
+test("smart rules can use existing cached metadata without refreshing it", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 72));
+  const put = db.prepare(
+    "INSERT INTO metadata_response_cache(cache_key,response,fresh_until,stale_until) VALUES (?,?,0,?)",
+  );
+  const response = gzipSync(JSON.stringify({ id: "artist", listeners: 123 }));
+  put.run("test/v1/artist/artist:{}", response, Date.now() + 60000);
+  put.run("test/v1/artist/expired:{}", response, 1);
+  put.run("test/v1/artist/corrupt:{}", Buffer.from("bad"), Date.now() + 60000);
+  migrate(db);
+  assert.deepEqual(
+    db
+      .prepare(
+        "SELECT json_extract(fields_json,'$.listeners') FROM metadata_response_cache WHERE fields_json IS NOT NULL",
+      )
+      .pluck()
+      .all(),
+    [123],
+  );
+  db.close();
+});
+
+test("upgrading leaves existing playlist tracks without a date added", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(
+    db,
+    migrations.slice(
+      0,
+      migrations.findIndex((step) => step.name === "recordPlaylistTrackAddedAt"),
+    ),
+  );
+  db.exec(`
+    INSERT INTO playlists (id, name, imported_at, created_at, updated_at)
+      VALUES ('mix', 'Mix', 10, 10, 20);
+    INSERT INTO playlist_tracks (membership_id, playlist_id, position, artist_name, track_name)
+      VALUES ('old', 'mix', 0, 'Artist', 'Song');
+  `);
+
+  migrate(db);
+
+  assert.deepEqual(db.prepare("SELECT membership_id, added_at FROM playlist_tracks").all(), [
+    { membership_id: "old", added_at: null },
+  ]);
+});
+
+test("upgraded accounts get two weeks before the first supporter prompt", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(
+    db,
+    migrations.slice(
+      0,
+      migrations.findIndex((step) => step.name === "scheduleSupporterPrompt"),
+    ),
+  );
+  db.exec("INSERT INTO users (username, password_hash) VALUES ('listener', 'hash')");
+  const now = vi.spyOn(Date, "now").mockReturnValue(1000);
+  try {
+    migrate(db);
+    assert.equal(
+      db.prepare("SELECT supporter_prompt_at FROM users").pluck().get(),
+      1000 + 14 * 86400000,
+    );
+  } finally {
+    now.mockRestore();
+    db.close();
+  }
+});
+
+test("upgrading a database without key scopes keeps existing keys limited to plugins", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(db, migrations.slice(0, 83));
+  db.exec(`
+    ALTER TABLE plugin_dev_keys DROP COLUMN scope;
+    INSERT INTO plugin_dev_keys (key_hash, hint, created_at, expires_at)
+      VALUES ('existing', 'hint', 1, 2);
+  `);
+
+  migrate(db);
+
+  assert.deepEqual(db.prepare("SELECT key_hash, scope FROM plugin_dev_keys").all(), [
+    { key_hash: "existing", scope: "plugins" },
+  ]);
+  db.close();
+});
+
+test("upgrading clears bogus edition ownership and unwatches unrequested missing tracks on unwatched albums", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  migrate(
+    db,
+    migrations.slice(
+      0,
+      migrations.findIndex((step) => step.name === "unwatchUnrequestedAlbumMissingTracks"),
+    ),
+  );
+  db.exec(`
+    INSERT INTO library_artists (id, identity_key, name, created_at, updated_at)
+      VALUES (1, 'mbid:artist-1', 'Artist', 1, 1);
+    INSERT INTO library_albums (id, identity_key, release_group_mbid, artist_id, title, metadata_json, created_at, updated_at)
+      VALUES
+        (1, 'release-group:partial', 'partial', 1, 'Partial Edition',
+          '{"monitored":false,"requestedRelease":"pseudo-1","edition":"standard","trackListComplete":true}', 1, 1),
+        (2, 'release-group:owned', 'owned', 1, 'Requested Album',
+          '{"librarySource":"aurral","monitored":true,"trackListComplete":true}', 1, 1),
+        (3, 'release-group:unwatched-owned', 'unwatched-owned', 1, 'Unwatched Owned',
+          '{"librarySource":"aurral","monitored":false,"trackListComplete":true}', 1, 1);
+    INSERT INTO library_management (entity_kind, entity_id, monitor_mode, created_at, updated_at)
+      VALUES
+        ('album', 1, NULL, 1, 1),
+        ('album', 2, 'monitored', 1, 1),
+        ('album', 3, 'unmonitored', 1, 1);
+    INSERT INTO library_tracks (id, identity_key, mbid, title, monitored, created_at, updated_at)
+      VALUES
+        (1, 'recording:rec-owned', 'rec-owned', 'Owned Song', 1, 1, 1),
+        (2, 'recording:rec-unwanted', 'rec-unwanted', 'Unwanted Missing', 1, 1, 1),
+        (3, 'recording:rec-requested', 'rec-requested', 'Requested Missing', 1, 1, 1),
+        (4, 'recording:rec-album-missing', 'rec-album-missing', 'Album Missing', 1, 1, 1),
+        (5, 'recording:rec-manual-req', 'rec-manual-req', 'Requested On Unwatched', 1, 1, 1),
+        (6, 'recording:rec-unwanted-bonus', 'rec-unwanted-bonus', 'Unwanted Bonus', 1, 1, 1),
+        (7, 'recording:rec-unavailable-file', 'rec-unavailable-file', 'Unavailable Media', 1, 1, 1);
+    INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, monitored, created_at)
+      VALUES
+        (1, 1, 1, 1, 1, 1),
+        (1, 2, 1, 2, 1, 1),
+        (1, 3, 1, 3, 1, 1),
+        (2, 4, 1, 1, 1, 1),
+        (3, 5, 1, 1, 1, 1),
+        (3, 6, 1, 2, 1, 1),
+        (3, 7, 1, 3, 1, 1);
+    INSERT INTO library_media_files (id, track_id, album_id, source, path, available, created_at, updated_at)
+      VALUES
+        (1, 1, 1, 'aurral', '/music/01.flac', 1, 1, 1),
+        (2, 7, 3, 'aurral', '/music/03-gone.flac', 0, 1, 1);
+    INSERT INTO download_jobs (id, artist_name, track_name, album_mbid, track_mbid, owner_id, owner_type, status, cause, request_kind, request_group_id, created_at)
+      VALUES
+        ('job-auto-pending', 'Artist', 'Unwanted Missing', 'partial', 'rec-unwanted', 'library', 'library', 'pending', 'missing', 'album', 'grp-auto', 1),
+        ('job-unlinked-edition', 'Artist', 'Removed Edition Track', 'partial', 'rec-removed-edition', 'library', 'library', 'pending', 'missing', 'album', 'grp-auto', 1),
+        ('job-user-request', 'Artist', 'Requested Missing', 'partial', 'rec-requested', 'library', 'library', 'failed', 'request', 'track', 'grp-single', 1),
+        ('job-watched-missing', 'Artist', 'Album Missing', 'owned', 'rec-album-missing', 'library', 'library', 'pending', 'missing', 'album', 'grp-owned', 1),
+        ('job-unwatched-req', 'Artist', 'Requested On Unwatched', 'unwatched-owned', 'rec-manual-req', 'library', 'library', 'pending', 'request', 'track', 'grp-req', 1),
+        ('job-unwatched-bonus', 'Artist', 'Unwanted Bonus', 'unwatched-owned', 'rec-unwanted-bonus', 'library', 'library', 'pending', 'missing', 'album', 'grp-bonus', 1);
+  `);
+
+  migrate(db);
+
+  const partialMeta = JSON.parse(
+    String(db.prepare("SELECT metadata_json FROM library_albums WHERE id = 1").pluck().get()),
+  ) as Record<string, unknown>;
+  assert.equal("trackListComplete" in partialMeta, false);
+  assert.equal(partialMeta.requestedRelease, "pseudo-1");
+  assert.equal(partialMeta.edition, "standard");
+
+  for (const id of [2, 3]) {
+    const ownedMeta = JSON.parse(
+      String(db.prepare("SELECT metadata_json FROM library_albums WHERE id = ?").pluck().get(id)),
+    ) as Record<string, unknown>;
+    assert.equal(ownedMeta.trackListComplete, true);
+  }
+
+  assert.deepEqual(
+    db
+      .prepare(
+        "SELECT album_id, track_id, monitored FROM library_album_tracks ORDER BY album_id, track_id",
+      )
+      .all(),
+    [
+      { album_id: 1, track_id: 1, monitored: 1 },
+      { album_id: 1, track_id: 2, monitored: 0 },
+      { album_id: 1, track_id: 3, monitored: 1 },
+      { album_id: 2, track_id: 4, monitored: 1 },
+      { album_id: 3, track_id: 5, monitored: 1 },
+      { album_id: 3, track_id: 6, monitored: 0 },
+      { album_id: 3, track_id: 7, monitored: 0 },
+    ],
+  );
+  assert.deepEqual(
+    db.prepare("SELECT id, status, request_group_id FROM download_jobs ORDER BY id").all(),
+    [
+      { id: "job-unwatched-req", status: "pending", request_group_id: "grp-req" },
+      { id: "job-user-request", status: "failed", request_group_id: null },
+      { id: "job-watched-missing", status: "pending", request_group_id: "grp-owned" },
+    ],
+  );
+  db.close();
 });

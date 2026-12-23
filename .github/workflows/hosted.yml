@@ -22,7 +22,7 @@ permissions:
 jobs:
   deploy:
     name: Publish ${{ inputs.channel }} to music.aurral.org
-    if: github.repository == 'lklynet/aurral' && github.ref == 'refs/heads/release/3.4.1'
+    if: github.repository == 'lklynet/aurral' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
+      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
         with:
           node-version-file: .nvmrc
           cache: true
@@ -48,13 +48,14 @@ jobs:
         env:
           VITE_APP_VERSION: ${{ inputs.version }}
           VITE_RELEASE_CHANNEL: ${{ inputs.channel }}
+          VITE_SUPPORTER_CHECKOUT_URL: ${{ vars.VITE_SUPPORTER_CHECKOUT_URL }}
         run: pnpm --filter aurral-frontend run build:hosted
 
       - name: Reject stale retries
         if: github.run_attempt > 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/release%2F3.4.1" --jq .sha)" = "$GITHUB_SHA"
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
 
       - name: Publish and deploy
         env:

@@ -6,18 +6,24 @@
     ".": {
       "entry": [
         "scripts/*.{ts,mts}",
+        "vitest.oracle.config.ts",
+        ".tests/**/*.oracle.ts",
         "eden/catalogue/record.ts",
-        "eden/metadata/server.ts",
+        "eden/core.ts",
         "eden/standins/*.ts",
         "eden/plugins/**/*.js",
-        "web/share-page.js",
-        "web/lounge-page.js",
+        "web/*.js",
         "web/functions/l/[[path]].js",
         ".tests/track-matching/native-evaluation.mts"
       ]
     },
     "backend": {
-      "entry": ["services/backgroundWorkerProcess.ts", "services/plugins/pluginRunner.ts"]
+      "entry": [
+        "services/backgroundWorkerProcess.ts",
+        "services/plugins/pluginRunner.ts",
+        "services/audioProfiles/profileAnalyzer.ts",
+        "services/databaseCompactor.ts"
+      ]
     },
     "frontend": {
       "entry": ["src/hosted/entry.ts", "public/*.js"]

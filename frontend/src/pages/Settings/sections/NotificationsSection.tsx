@@ -6,15 +6,13 @@ import { DotLoader } from "../../../components/DotLoader";
 import { Trash2 } from "../../../components/icons";
 import { downloadClientSettingsClient } from "../../../utils/api/clients/downloadClientSettings.ts";
 import { SettingsInput, SettingsTextarea } from "../components/SettingsField";
-import { useServerSettings } from "../SettingsProviders";
+import { useServerSettings, useSettingsForm } from "../SettingsProviders";
 import { SettingsLink, useSettingsRoute } from "../../../navigation/settingsRoute";
 import type { SettingsState } from "../utils";
 import {
   NOTIFICATION_EVENTS,
   type NotificationEvent,
 } from "../../../../../lib/notificationEvents.ts";
-import { configuredStatus, providerStatus } from "../utils/serviceStatus";
-import { NewsDetail } from "./discovery/NewsDetail";
 import {
   SettingsActions,
   SettingsGroup,
@@ -41,14 +39,6 @@ const EVENT_LABELS: Record<NotificationEvent, string> = {
   notifyArtistAdded: "Artist added",
   notifyTrackAdded: "Track added",
 };
-
-const INBOX_ITEMS = [
-  ["releases", "Upcoming releases"],
-  ["shows", "Upcoming shows"],
-  ["news", "Library artist news"],
-  ["recommendedNews", "Recommended artist news"],
-  ["discoveries", "Discoveries"],
-] as const;
 
 function webhookName(url: string) {
   try {
@@ -217,7 +207,8 @@ function getInitialWebhook(webhooks: Webhook[], index: number | null) {
 }
 
 function WebhookDetail({ index }: { index: number | null }) {
-  const { settings, updateSettings } = useServerSettings();
+  const { settings } = useServerSettings();
+  const form = useSettingsForm();
   const route = useSettingsRoute();
   const { webhooks } = settings.integrations;
   const initial = getInitialWebhook(webhooks, index);
@@ -235,7 +226,7 @@ function WebhookDetail({ index }: { index: number | null }) {
   );
 
   const save = (next: Webhook[]) =>
-    updateSettings({ ...settings, integrations: { ...settings.integrations, webhooks: next } });
+    form.save({ ...settings, integrations: { ...settings.integrations, webhooks: next } });
 
   const editHeader = (
     headerIndex: number,
@@ -261,23 +252,21 @@ function WebhookDetail({ index }: { index: number | null }) {
         ? [...webhooks, webhook]
         : webhooks.map((entry, i) => (i === index ? webhook : entry)),
     );
-    route.back();
   };
 
   const remove = () => {
     if (index === null) return;
     save(webhooks.filter((_entry, i) => i !== index));
-    route.back();
   };
 
   const isNew = index === null;
   const actionStatus = missingUrl
     ? ({ tone: "error", message: "Enter a URL." } as const)
-    : test.status;
+    : (form.error ?? test.status);
 
   return (
     <SettingsPage title={isNew ? "Add webhook" : "Webhook"} back="Notifications">
-      <form onSubmit={submit}>
+      <form onSubmit={submit} inert={form.saving}>
         <SettingsGroup>
           <SettingsRow label="URL" htmlFor="webhook-url">
             <SettingsInput
@@ -344,118 +333,16 @@ function WebhookDetail({ index }: { index: number | null }) {
   );
 }
 
-function InboxGroup() {
-  const { settings, updateSettings } = useServerSettings();
-  const { inbox } = settings;
-  const update = (patch: Partial<SettingsState["inbox"]>) =>
-    updateSettings({ ...settings, inbox: { ...inbox, ...patch } });
-
-  return (
-    <SettingsGroup title="Inbox">
-      {INBOX_ITEMS.map(([key, label]) => (
-        <SettingsRow key={key} label={label} htmlFor={`inbox-${key}`}>
-          <PillToggle
-            id={`inbox-${key}`}
-            checked={inbox[key] === true}
-            aria-label={label}
-            onChange={(event) => update({ [key]: event.target.checked })}
-          />
-        </SettingsRow>
-      ))}
-    </SettingsGroup>
-  );
-}
-
-const clamp = (raw: string, min: number, max: number, fallback: number) => {
-  const value = Number(raw);
-  return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value))) : fallback;
-};
-
-function TicketmasterDetail() {
-  const { settings, updateSettings } = useServerSettings();
-  const ticketmaster = settings.integrations.ticketmaster;
-  const update = (patch: Partial<Integrations["ticketmaster"]>) =>
-    updateSettings({
-      ...settings,
-      integrations: {
-        ...settings.integrations,
-        ticketmaster: { ...ticketmaster, ...patch },
-      },
-    });
-
-  return (
-    <SettingsPage title="Ticketmaster" back="Notifications">
-      <SettingsGroup
-        title="API"
-        note={
-          <>
-            Finds shows near you.{" "}
-            <a
-              href="https://developer-acct.ticketmaster.com/user/login"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="settings-link"
-            >
-              Get a consumer key
-            </a>
-          </>
-        }
-      >
-        <SettingsRow label="Consumer key" htmlFor="ticketmaster-api-key">
-          <SettingsInput
-            id="ticketmaster-api-key"
-            type="password"
-            autoComplete="off"
-            value={ticketmaster.apiKey || ""}
-            onChange={(event) => update({ apiKey: event.target.value })}
-          />
-        </SettingsRow>
-        <SettingsRow label="Search radius" htmlFor="ticketmaster-radius" help="Miles, 5 to 250.">
-          <SettingsInput
-            id="ticketmaster-radius"
-            type="number"
-            min={5}
-            max={250}
-            step={5}
-            value={ticketmaster.searchRadiusMiles}
-            onChange={(event) =>
-              update({ searchRadiusMiles: clamp(event.target.value, 5, 250, 250) })
-            }
-          />
-        </SettingsRow>
-      </SettingsGroup>
-    </SettingsPage>
-  );
-}
-
 export function NotificationsSection() {
-  const { settings, health } = useServerSettings();
+  const { settings } = useServerSettings();
   const item = useSettingsItem();
   const { webhooks } = settings.integrations;
   const webhookItem = resolveWebhookItem(webhooks, item);
 
-  if (item === "ticketmaster") return <TicketmasterDetail />;
-  if (item === "news") return <NewsDetail />;
   if (webhookItem) return <WebhookDetail key={item} index={webhookItem.index} />;
 
   return (
     <SettingsPage title="Notifications">
-      <InboxGroup />
-      <SettingsGroup
-        title="Sources"
-        note="Feeds upcoming shows and artist news into Discover and your inbox."
-      >
-        <SettingsServiceRow
-          to="notifications/ticketmaster"
-          name="Ticketmaster"
-          status={configuredStatus(Boolean(health?.ticketmasterConfigured))}
-        />
-        <SettingsServiceRow
-          to="notifications/news"
-          name="News"
-          status={providerStatus(settings.integrations.news.enabled, true)}
-        />
-      </SettingsGroup>
       <SettingsGroup
         title="Webhooks"
         actions={

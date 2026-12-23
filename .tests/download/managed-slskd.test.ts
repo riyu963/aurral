@@ -1,3 +1,4 @@
+import "../helpers/nodeExecutables.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -246,10 +247,12 @@ test("managed slskd is disabled outside Aurral Desktop and never erases manual s
     /only available in Aurral Desktop/,
   );
   await assert.rejects(() => deps.uninstallManagedSlskd(), /only available in Aurral Desktop/);
+  await assert.rejects(() => deps.rotateManagedSlskdApiKey(), /only available in Aurral Desktop/);
   await assert.rejects(() => deps.switchManagedSlskdToManual(), /only available in Aurral Desktop/);
 
   process.env.AURRAL_DESKTOP = "1";
   await assert.rejects(() => deps.uninstallManagedSlskd(), /not configured in managed mode/);
+  await assert.rejects(() => deps.rotateManagedSlskdApiKey(), /not configured in managed mode/);
   await assert.rejects(() => deps.switchManagedSlskdToManual(), /not configured in managed mode/);
   assert.equal(deps.dbOps.getSettings().integrations?.slskd?.url, "http://127.0.0.1:5030");
   assert.equal(deps.dbOps.getSettings().integrations?.slskd?.apiKey, "manual-key");
@@ -557,6 +560,40 @@ test("managed slskd setup, scan retry on busy/fault/idle-not-ready, startup forc
   assert.equal(fs.existsSync(path.join(isolatedState.dataDir, "slskd")), false);
 });
 
+test("managed slskd rotates the active key, ignores stale settings and stays off when disabled", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "aurral-slskd-key-"));
+  tempDirs.push(dir);
+  process.env.AURRAL_DESKTOP = "1";
+  process.env.AURRAL_MANAGED_SLSKD_BIN = (await createFakeSlskd(dir)).scriptPath;
+  await deps.setupManagedSlskd({ username: "listener", password: "secret" });
+  const connection = () => deps.readAppSettings().integrations.slskd;
+  const original = connection();
+  assert.ok(original?.apiKey);
+  const status = await deps.rotateManagedSlskdApiKey();
+  assert.equal(status.connected, true);
+  const rotated = connection();
+  assert.ok(rotated?.apiKey && rotated.url);
+  assert.notEqual(rotated.apiKey, original.apiKey);
+  const probe = (apiKey: string) =>
+    fetch(`${rotated.url}/api/v0/application`, { headers: { "X-API-Key": apiKey } });
+  assert.equal((await probe(original.apiKey)).status, 401);
+  assert.equal((await probe(rotated.apiKey)).status, 200);
+
+  await deps.saveAppSettings({ integrations: { slskd: { ...original, enabled: false } } });
+  await deps.syncManagedSlskd();
+  assert.equal(connection()?.apiKey, rotated.apiKey);
+  const disabled = await deps.rotateManagedSlskdApiKey();
+  assert.equal(disabled.status, "stopped");
+  assert.equal(disabled.enabled, false);
+  const pending = connection()?.apiKey;
+  assert.ok(pending && pending !== rotated.apiKey);
+  await deps.saveAppSettings({ integrations: { slskd: { enabled: true } } });
+  await deps.syncManagedSlskd();
+  assert.equal(connection()?.apiKey, pending);
+  assert.equal((await deps.getManagedSlskdStatus()).connected, true);
+  await deps.uninstallManagedSlskd();
+});
+
 test("managed slskd checks GitHub for updates and upgrades cleanly without dropping running process on checksum failure", async () => {
   process.env.AURRAL_DESKTOP = "1";
   delete process.env.AURRAL_MANAGED_SLSKD_BIN;
@@ -658,7 +695,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
 
     servedZip = brokenZip.buffer;
     servedDigest = `sha256:${brokenZip.digest}`;
-    await assert.rejects(() => deps.updateManagedSlskd(), /boom/i);
+    await assert.rejects(() => deps.updateManagedSlskd(), {
+      message: process.platform === "win32" ? /^slskd exited right after starting\./ : /boom/i,
+    });
     const rolledBack = await deps.getManagedSlskdStatus();
     assert.equal(rolledBack.status, "running");
     assert.equal(rolledBack.version, "0.26.2");

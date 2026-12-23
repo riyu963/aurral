@@ -17,6 +17,7 @@ import { requireFixture } from "../playlists/fixtures.ts";
 const [
   isolatedState,
   { prowlarrClient },
+  { http },
   { downloadTracker },
   { albumOf, processSourcePipelinePayload, resolveTrack },
   { usenetSource, tidarrSource },
@@ -32,6 +33,7 @@ const [
 ] = await setupIsolatedBackend(
   "usenet-integration",
   () => import("../../backend/services/prowlarrClient.ts"),
+  () => import("../../lib/http.ts"),
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
   () => import("../../backend/services/download/sourcePipeline.ts"),
   () => import("../../backend/services/usenetSource.ts"),
@@ -193,6 +195,48 @@ function useProwlarr(url: string) {
     integrations: { prowlarr: { enabled: true, url, apiKey: "prowlarr-key" } },
   });
 }
+
+test("Prowlarr searches wait longer than other Prowlarr calls", async (t) => {
+  t.onTestFinished(() => {
+    vi.restoreAllMocks();
+  });
+  const timeouts = new Map<string, number | undefined>();
+  const originalRequest = http.request.bind(http);
+  vi.spyOn(http, "request").mockImplementation((url, options) => {
+    timeouts.set(new URL(url).pathname, options?.timeoutMs);
+    return originalRequest(url, options);
+  });
+  const server = await createMockHttpServer((req, res) => {
+    const url = new URL(req.url || "/", "http://mock");
+    if (url.pathname === "/api/v1/system/status") {
+      return sendJson(res, 200, { appName: "Prowlarr", version: "2.0.0" });
+    }
+    if (url.pathname === "/api/v1/indexer") {
+      return sendJson(res, 200, [
+        {
+          id: 1,
+          name: "Torrents",
+          enable: true,
+          protocol: "torrent",
+          supportsSearch: true,
+          capabilities: { categories: [{ id: 3000 }] },
+        },
+      ]);
+    }
+    if (url.pathname === "/api/v1/search") return sendJson(res, 200, []);
+    sendJson(res, 404, {});
+  });
+  try {
+    useProwlarr(server.url);
+    await prowlarrClient.testConnection({ force: true });
+    await prowlarrClient.search("Artist Album", { protocol: "torrent" });
+    assert.equal(timeouts.get("/api/v1/system/status"), 45000);
+    assert.equal(timeouts.get("/api/v1/indexer"), 45000);
+    assert.equal(timeouts.get("/api/v1/search"), 120_000);
+  } finally {
+    await server.close();
+  }
+});
 
 test("Prowlarr search skips a release Aurral can't read and keeps the rest", async () => {
   const server = await createMockHttpServer((req, res) => {
@@ -407,7 +451,7 @@ test("Usenet sends Prowlarr a music search where supported, then cleaned text", 
     );
     assert.deepEqual(guids(candidates), ["normal-isnt"]);
     await usenetSource.albums.manualSearch(albumOf(null, puscifer), resolveTrack({}, puscifer));
-    assert.equal(requests.at(-1)?.query, "Puscifer Self Evident Normal Isnt");
+    assert.equal(requests.at(-1)?.query, "Puscifer Normal Isnt");
 
     requests.length = 0;
     const hanumanId = createTrackedJob(
@@ -475,7 +519,10 @@ test("NZBGet client uses JSON-RPC append signature and exposes completed paths",
       }
       if (payload.method === "append") result = 42;
       if (payload.method === "listgroups") {
-        result = [{ NZBID: 42, Status: "DOWNLOADING" }];
+        result = [
+          { NZBID: 42, Status: "DOWNLOADING", FileSizeMB: 400, RemainingSizeMB: 300 },
+          { NZBID: 43, Status: "QUEUED" },
+        ];
       }
       if (payload.method === "history") {
         result = [{ NZBID: 42, Status: "SUCCESS/ALL", FinalDir: "/done" }];
@@ -517,7 +564,19 @@ test("NZBGet client uses JSON-RPC append signature and exposes completed paths",
     assert.equal(appendCall.params[3], 0);
     assert.equal(appendCall.params[8], "FORCE");
 
-    assert.deepEqual(await nzbgetClient.getQueueItem(42), { NZBID: 42, Status: "DOWNLOADING" });
+    assert.deepEqual(await nzbgetClient.getQueueItem(42), {
+      NZBID: 42,
+      Status: "DOWNLOADING",
+      FileSizeMB: 400,
+      RemainingSizeMB: 300,
+    });
+    assert.deepEqual(
+      await nzbgetClient.queued(),
+      new Map([
+        ["42", 25],
+        ["43", null],
+      ]),
+    );
     assert.deepEqual(await nzbgetClient.getHistoryItem(42), {
       NZBID: 42,
       Status: "SUCCESS/ALL",
@@ -605,6 +664,28 @@ test("SABnzbd client reads the completed download folder", async () => {
     interDir: "",
     mainDir: "",
   });
+});
+
+test("SABnzbd client lists its queue with each download's percent done", async () => {
+  const client = new SabnzbdClient();
+  client.api = async () => ({
+    queue: {
+      slots: [
+        { nzo_id: "SABnzbd_nzo_1", percentage: "42" },
+        { nzo_id: "SABnzbd_nzo_2", percentage: 7 },
+        { nzo_id: "SABnzbd_nzo_3" },
+      ],
+    },
+  });
+
+  assert.deepEqual(
+    await client.queued(),
+    new Map([
+      ["SABnzbd_nzo_1", 42],
+      ["SABnzbd_nzo_2", 7],
+      ["SABnzbd_nzo_3", null],
+    ]),
+  );
 });
 
 test("SABnzbd client removes queued and historical jobs", async () => {
@@ -1728,9 +1809,21 @@ test("a broken NZB and a Newznab error do not use up a track's downloads", async
 });
 
 test("Usenet and Tidarr name the downloads their client's queue lists, listing each client once", async () => {
-  const sabnzbd = vi.spyOn(sabnzbdClient, "queuedIds").mockResolvedValue(["SABnzbd_nzo_1", "7"]);
-  const nzbget = vi.spyOn(nzbgetClient, "queuedIds").mockResolvedValue(["7", "9"]);
-  const tidarr = vi.spyOn(getDownloadClient("tidarr"), "queuedIds").mockResolvedValue(["album-2"]);
+  const sabnzbd = vi.spyOn(sabnzbdClient, "queued").mockResolvedValue(
+    new Map([
+      ["SABnzbd_nzo_1", 42],
+      ["7", 0],
+    ]),
+  );
+  const nzbget = vi.spyOn(nzbgetClient, "queued").mockResolvedValue(
+    new Map([
+      ["7", 10],
+      ["9", null],
+    ]),
+  );
+  const tidarr = vi
+    .spyOn(getDownloadClient("tidarr"), "queued")
+    .mockResolvedValue(new Map([["album-2", 80]]));
   const ids = [
     "sabnzbd:SABnzbd_nzo_1",
     "sabnzbd:SABnzbd_nzo_2",
@@ -1742,14 +1835,17 @@ test("Usenet and Tidarr name the downloads their client's queue lists, listing e
     "SABnzbd_nzo_1",
   ];
 
-  assert.deepEqual([...(await usenetSource.inFlight(ids))].sort(), [
-    "nzbget:7",
-    "nzbget:9",
-    "sabnzbd:SABnzbd_nzo_1",
-  ]);
+  assert.deepEqual(
+    await usenetSource.inFlight(ids),
+    new Map([
+      ["sabnzbd:SABnzbd_nzo_1", 42],
+      ["nzbget:7", 10],
+      ["nzbget:9", null],
+    ]),
+  );
   assert.deepEqual(
     await tidarrSource.inFlight(["tidarr:album-2", "tidarr:album-3"]),
-    new Set(["tidarr:album-2"]),
+    new Map([["tidarr:album-2", 80]]),
   );
   assert.equal(sabnzbd.mock.calls.length, 1);
   assert.equal(nzbget.mock.calls.length, 1);
@@ -1757,13 +1853,62 @@ test("Usenet and Tidarr name the downloads their client's queue lists, listing e
 });
 
 test("a Usenet client that can't be listed names none of its downloads and leaves the others", async () => {
-  vi.spyOn(sabnzbdClient, "queuedIds").mockRejectedValue(new Error("SABnzbd is down"));
-  vi.spyOn(nzbgetClient, "queuedIds").mockResolvedValue(["7"]);
+  vi.spyOn(sabnzbdClient, "queued").mockRejectedValue(new Error("SABnzbd is down"));
+  vi.spyOn(nzbgetClient, "queued").mockResolvedValue(new Map([["7", null]]));
   const warned = vi.spyOn(logger, "warn");
 
   assert.deepEqual(
     await usenetSource.inFlight(["sabnzbd:SABnzbd_nzo_1", "nzbget:7", "nzbget:8"]),
-    new Set(["nzbget:7"]),
+    new Map([["nzbget:7", null]]),
   );
   assert.deepEqual(warned.mock.calls, []);
+});
+
+const LIGHTHOUSE = {
+  artistName: "Erika Beispiel",
+  trackName: "Nordwind",
+  albumName: "Der Leuchtturm",
+};
+
+function manualSearchOf(
+  source: typeof usenetSource,
+  fields: Record<string, unknown>,
+  track: { artistName?: string } = {},
+) {
+  const job = trackedJob(downloadTracker, createTrackedJob(downloadTracker, fields, "manual"));
+  return (input?: string) =>
+    source.albums.manualSearch(albumOf(null, job), { ...resolveTrack({}, job), ...track }, input);
+}
+
+test("manual Usenet search sends typed text as is, and artist and album without it", async () => {
+  vi.spyOn(prowlarrClient, "getEnabledUsenetIndexers").mockResolvedValue([musicIndexer]);
+  const search = vi.spyOn(prowlarrClient, "search").mockResolvedValue([]);
+  const queries = () => search.mock.calls.map(([query, options]) => [query, options]);
+
+  await manualSearchOf(usenetSource, LIGHTHOUSE)();
+  await manualSearchOf(usenetSource, LIGHTHOUSE)("VA Der Leuchtturm (Live) Übersee");
+  await manualSearchOf(usenetSource, { ...LIGHTHOUSE, albumName: null })();
+  await assert.rejects(manualSearchOf(usenetSource, LIGHTHOUSE, { artistName: "" })(), {
+    message: "Type a search text for this track",
+  });
+
+  assert.deepEqual(queries(), [
+    ["Erika Beispiel Der Leuchtturm", { limit: 100 }],
+    ["VA Der Leuchtturm (Live) Übersee", { limit: 100 }],
+    ["Erika Beispiel Nordwind", { limit: 100 }],
+  ]);
+  search.mockRestore();
+});
+
+test("manual Tidarr search sends typed text as is, and artist and album without it", async () => {
+  const search = vi.spyOn(getDownloadClient("tidarr"), "search").mockResolvedValue([]);
+
+  await manualSearchOf(tidarrSource, LIGHTHOUSE)();
+  await manualSearchOf(tidarrSource, LIGHTHOUSE)("Der Leuchtturm");
+
+  assert.deepEqual(
+    search.mock.calls.map(([query]) => query),
+    ["Erika Beispiel Der Leuchtturm", "Der Leuchtturm"],
+  );
+  search.mockRestore();
 });

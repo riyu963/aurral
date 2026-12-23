@@ -97,17 +97,6 @@ export const integrationSettingsSchema = v.looseObject({
     priority: count,
     albumPriority: count,
   }),
-  ticketmaster: service({
-    apiKey: text,
-    searchRadiusMiles: count,
-  }),
-  news: service({
-    enabled: flag,
-    feeds: lenient(
-      listOf(v.looseObject({ id: text, name: text, url: v.string(), group: text, enabled: flag })),
-    ),
-    groups: lenient(recordOf(v.boolean())),
-  }),
   metadata: service({ baseUrl: text }),
   general: service({ apiKey: text }),
   google: service({ enabled: flag, clientId: text, clientSecret: text, redirectUri: text }),

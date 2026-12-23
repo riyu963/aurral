@@ -95,6 +95,7 @@ type ThemeDocument = {
   themeId: string;
   appearance: string;
   matchArtwork: boolean;
+  goldRecord: boolean;
   themes: Theme[];
 };
 type StoredThemeDocument = {
@@ -102,6 +103,7 @@ type StoredThemeDocument = {
   themeId?: unknown;
   appearance?: unknown;
   matchArtwork?: unknown;
+  goldRecord?: unknown;
   themes?: unknown;
 };
 
@@ -116,8 +118,8 @@ const STATUS_DEFAULTS = {
 export const AURRAL_THEME = {
   id: DEFAULT_THEME_ID,
   name: "Aurral",
-  light: { background: "#ffffff", text: "#171717", accent: "#525252" },
-  dark: { background: "#000000", text: "#ffffff", accent: "#b3b3b3" },
+  light: { background: "#ffffff", text: "#171717", accent: "#171717" },
+  dark: { background: "#000000", text: "#ffffff", accent: "#ffffff" },
 } satisfies Theme;
 
 export const BUILT_IN_THEMES: [Theme, ...Theme[]] = [AURRAL_THEME, ...THEME_PRESETS];
@@ -328,6 +330,7 @@ export function createDefaultThemeDocument(): ThemeDocument {
     themeId: DEFAULT_THEME_ID,
     appearance: "system",
     matchArtwork: true,
+    goldRecord: true,
     themes: [],
   };
 }
@@ -338,6 +341,7 @@ export function normalizeThemeDocument(value: unknown): ThemeDocument {
   if (typeof value.appearance === "string" && THEME_APPEARANCES.includes(value.appearance))
     document.appearance = value.appearance;
   document.matchArtwork = value.matchArtwork === true;
+  document.goldRecord = value.goldRecord !== false;
   const seen = new Set<string>(BUILT_IN_THEME_IDS);
   for (const item of unknownList(value.themes)) {
     if (document.themes.length >= MAX_CUSTOM_THEMES) break;
@@ -371,7 +375,7 @@ function extractLegacySeed(colors: Record<string, unknown>) {
   return { mode, seed };
 }
 
-export function convertLegacyTheme(value: unknown): StoredTheme {
+function convertLegacyTheme(value: unknown): StoredTheme {
   if (!isRecord(value) || !isRecord(value.colors))
     throw new Error("This theme file is unreadable.");
   const variants = isRecord(value.variants) ? Object.values(value.variants) : [];
@@ -481,12 +485,12 @@ export function subscribeToTheme(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-export function getAllThemes(document = getThemeDocument()): Theme[] {
-  return [...BUILT_IN_THEMES, ...document.themes];
-}
-
 export function findTheme(themeId: string, document = getThemeDocument()) {
-  return getAllThemes(document).find((theme) => theme.id === themeId) || null;
+  return (
+    BUILT_IN_THEMES.find((theme) => theme.id === themeId) ??
+    document.themes.find((theme) => theme.id === themeId) ??
+    null
+  );
 }
 
 export function isCustomTheme(theme: Theme | null) {
@@ -519,6 +523,10 @@ export function setThemeAppearance(appearance: string) {
 
 export function setImmersiveMode(enabled: unknown) {
   update({ matchArtwork: Boolean(enabled) });
+}
+
+export function setGoldRecord(goldRecord: boolean) {
+  update({ goldRecord });
 }
 
 export function saveCustomTheme(value: StoredTheme, { select = true }: { select?: boolean } = {}) {

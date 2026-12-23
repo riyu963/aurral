@@ -1,15 +1,18 @@
 // Fork: limits on the hourly automatic missing-track search. At most 75 albums in any 24 hours, each
 // hourly run taking its share (4), so a backlog drains steadily instead of all in the first run.
 // Releases more than three months old are searched once a month instead of once a day.
+// Songs requested on their own have the same limits separately, but are always retried daily.
 // Retry and manual searches aren't limited.
 
 import { db } from "../config/db-sqlite.ts";
+import type { SettingsRow } from "../db/rows.ts";
 import { utcDay } from "../../lib/releaseDate.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_MS = 30 * DAY_MS;
 const OLD_RELEASE_MONTHS = 3;
 export const MISSING_SEARCH_DAILY_LIMIT = 75;
+export const SONG_RETRY_DAILY_LIMIT = 75;
 const RUNS_PER_DAY = 24;
 
 /** What one hourly run may take: its share of the day, and never past the rolling 24-hour limit. */
@@ -43,4 +46,29 @@ const searchedSince = db.prepare<[number], { count: number }>(`
 /** How many albums this run of the missing-track search may search. */
 export function missingSearchBudget(now = Date.now()) {
   return runAllowance(MISSING_SEARCH_DAILY_LIMIT, searchedSince.get(now - DAY_MS)?.count ?? 0);
+}
+
+// A retried job keeps no time of its retry, so the last day's retry times are kept in one setting.
+const SONG_RETRIES_KEY = "missing-search:song-retries";
+const readSetting = db.prepare<[string], Pick<SettingsRow, "value">>(
+  "SELECT value FROM settings WHERE key = ?",
+);
+const writeSetting = db.prepare<[string, string]>(
+  "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+);
+
+function recentSongRetries(now: number) {
+  const stored: unknown = JSON.parse(readSetting.get(SONG_RETRIES_KEY)?.value ?? "[]");
+  if (!Array.isArray(stored)) return [];
+  return stored.filter((at): at is number => typeof at === "number" && at > now - DAY_MS);
+}
+
+/** How many failed single songs this run may retry. */
+export const songRetryBudget = (now = Date.now()) =>
+  runAllowance(SONG_RETRY_DAILY_LIMIT, recentSongRetries(now).length);
+
+export function recordSongRetries(count: number, now = Date.now()) {
+  if (count === 0) return;
+  const retries = [...recentSongRetries(now), ...Array.from({ length: count }, () => now)];
+  writeSetting.run(SONG_RETRIES_KEY, JSON.stringify(retries));
 }

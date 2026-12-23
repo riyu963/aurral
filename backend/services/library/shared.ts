@@ -2,7 +2,7 @@ import PQueue from "p-queue";
 import { db } from "../../config/db-sqlite.ts";
 import type { LibraryTracksRow } from "../../db/rows.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
-import { albumIsMonitored } from "../albumOwnership.ts";
+import { albumIsMonitored, albumIsOwned } from "../albumOwnership.ts";
 import type { JobCause } from "../downloadJobs/downloadTracker.ts";
 import type { LibraryMetadata } from "../libraryMetadata.ts";
 import type {
@@ -23,7 +23,7 @@ export type LibraryArtistRecord = ReturnType<
   typeof getLibraryForAlbumReferences
 >["artists"][number];
 
-export type AlbumMetadata = LibraryMetadata & {
+type AlbumMetadata = LibraryMetadata & {
   id?: string | number | null;
   foreignAlbumId?: string | null;
   path?: string | null;
@@ -77,7 +77,7 @@ export type MonitoredAcquireGuard = {
 };
 export type CodedError = Error & { statusCode?: number; code?: string };
 export type MonitoringRequest = Parameters<typeof nextArtistMonitoring>[1];
-export type MonitoringRequestError =
+type MonitoringRequestError =
   | Extract<ReturnType<typeof normalizeMonitorRules>, { error: string }>["error"]
   | "monitoring.monitored must be true or false";
 export type MonitoringRequestResult =
@@ -161,24 +161,51 @@ export async function serializeMonitoringUpdate<T>(
   }
 }
 
+const ownedAlbumStmt = db.prepare(
+  `SELECT 1 FROM library_albums AS album WHERE album.id = ? AND ${albumIsOwned("album")}`,
+);
+export const isOwnedAlbum = (albumId: unknown) => Boolean(ownedAlbumStmt.get(Number(albumId)));
+
 const monitoredAlbumStmt = db.prepare(
   `SELECT 1 FROM library_albums AS album WHERE album.id = ? AND ${albumIsMonitored("album")}`,
 );
 export const isMonitoredAlbum = (albumId: unknown) =>
   Boolean(monitoredAlbumStmt.get(Number(albumId)));
 
+const monitoredTrackOnAlbumStmt = db.prepare(
+  `SELECT 1 FROM library_album_tracks AS link
+   WHERE link.album_id = ? AND link.track_id = ? AND ${monitoredTrackCondition("link")}
+   LIMIT 1`,
+);
 const monitoredTrackStmt = db.prepare(
-  `SELECT 1 FROM library_tracks AS track WHERE track.id = ? AND ${monitoredTrackCondition("track")}`,
+  `SELECT 1 FROM library_album_tracks AS link
+   WHERE link.track_id = ? AND ${monitoredTrackCondition("link")}
+   LIMIT 1`,
 );
-export const isMonitoredTrack = (trackId: unknown) =>
-  Boolean(monitoredTrackStmt.get(Number(trackId)));
+export const isMonitoredTrack = (trackId: unknown, albumId: unknown = null) =>
+  albumId != null
+    ? Boolean(monitoredTrackOnAlbumStmt.get(Number(albumId), Number(trackId)))
+    : Boolean(monitoredTrackStmt.get(Number(trackId)));
 
-export const setTrackMonitoredStmt = db.prepare(
-  "UPDATE library_tracks SET monitored = ? WHERE id = ?",
+export const setTrackMonitoredOnAlbumStmt = db.prepare(
+  "UPDATE library_album_tracks SET monitored = ? WHERE album_id = ? AND track_id = ?",
 );
-export const setAlbumTracksMonitoredStmt = db.prepare(`
-  UPDATE library_tracks SET monitored = ?
-  WHERE id IN (SELECT track_id FROM library_album_tracks WHERE album_id = ?)
+export const setTrackMonitoredStmt = db.prepare(
+  "UPDATE library_album_tracks SET monitored = ? WHERE track_id = ?",
+);
+export const setAlbumTracksMonitoredStmt = db.prepare(
+  "UPDATE library_album_tracks SET monitored = ? WHERE album_id = ?",
+);
+export const setMissingAlbumTrackMonitoredStmt = db.prepare(`
+  UPDATE library_album_tracks
+  SET monitored = 1
+  WHERE album_id = ? AND track_id = ?
+    AND NOT EXISTS (
+      SELECT 1 FROM library_media_files AS media
+      WHERE media.track_id = library_album_tracks.track_id
+        AND (media.album_id = library_album_tracks.album_id OR media.album_id IS NULL)
+        AND media.available = 1
+    )
 `);
 export const trackIdByMbidStmt = db.prepare<[string], Pick<LibraryTracksRow, "id">>(
   "SELECT id FROM library_tracks WHERE mbid = ? ORDER BY id LIMIT 1",
@@ -209,7 +236,7 @@ export const recordingElsewhereStmt = db.prepare(`
   JOIN library_albums AS album ON album.id = link.album_id
   WHERE track.mbid = ?
     AND COALESCE(album.release_group_mbid, album.mbid, '') != ?
-    AND (track.monitored = 1 OR EXISTS (
+    AND (link.monitored = 1 OR EXISTS (
       SELECT 1 FROM library_media_files AS media
       WHERE media.track_id = track.id AND media.available = 1
     ))

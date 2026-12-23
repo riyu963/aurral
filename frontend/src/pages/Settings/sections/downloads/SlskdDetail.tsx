@@ -1,16 +1,16 @@
 import { useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { ConfirmModal } from "../../../../components/ConfirmModal";
 import { DotLoader } from "../../../../components/DotLoader";
 import PillToggle from "../../../../components/PillToggle";
+import { useAuth } from "../../../../contexts/AuthContext";
 import { queryKeys } from "../../../../queryClient.ts";
 import {
   downloadClientSettingsClient,
   managedSlskdInstallClient,
 } from "../../../../utils/api/clients/downloadClientSettings.ts";
-import { readApiError } from "../../../../utils/api/errors.ts";
-import { useSettingsRoute } from "../../../../navigation/settingsRoute";
+import { getApiErrorMessage, readApiError } from "../../../../utils/api/errors.ts";
 import { useServerSettings } from "../../SettingsProviders";
 import {
   SettingsActions,
@@ -20,6 +20,8 @@ import {
   SettingsPage,
   SettingsRow,
 } from "../../SettingsLayout";
+import { AddressRow } from "../../components/AddressRow";
+import { ApiKeyControls } from "../../components/ApiKeyRow";
 import { SettingsInput } from "../../components/SettingsField";
 import {
   DownloadClientDetail,
@@ -42,11 +44,10 @@ function isManagedSlskdTransitioning(data: ManagedSlskdStatus) {
 
 function resolveManagedSlskdPollInterval(
   data: ManagedSlskdStatus | undefined,
-  poll: boolean,
-  desiredEnabled: boolean | undefined,
+  desiredEnabled: boolean,
 ) {
-  if (!poll || !data?.supported) return false;
-  if (desiredEnabled !== undefined && data.mode === "managed" && data.enabled !== desiredEnabled) {
+  if (!data?.supported) return false;
+  if (data.mode === "managed" && data.enabled !== desiredEnabled) {
     return 1000;
   }
   if (isManagedSlskdTransitioning(data)) return 3000;
@@ -54,75 +55,12 @@ function resolveManagedSlskdPollInterval(
   return false;
 }
 
-export function useManagedSlskd({
-  poll = false,
-  desiredEnabled,
-}: {
-  poll?: boolean;
-  desiredEnabled?: boolean;
-} = {}) {
+function useManagedSlskd(desiredEnabled: boolean) {
   return useQuery({
     queryKey: queryKeys.managedSlskd,
     queryFn: () => parseResponse(downloadClientSettingsClient.slskd.managed.$get()),
-    refetchInterval: (query) =>
-      resolveManagedSlskdPollInterval(query.state.data, poll, desiredEnabled),
+    refetchInterval: (query) => resolveManagedSlskdPollInterval(query.state.data, desiredEnabled),
   });
-}
-
-export function ManagedSlskdPrompt({
-  onlyYtdlp,
-  slskdEnabled,
-}: {
-  onlyYtdlp: boolean;
-  slskdEnabled: boolean;
-}) {
-  const { data: managed } = useManagedSlskd();
-  const queryClient = useQueryClient();
-  const route = useSettingsRoute();
-  const [dismissing, setDismissing] = useState(false);
-
-  if (!managed?.supported || managed.promptDismissed || slskdEnabled || !onlyYtdlp) {
-    return null;
-  }
-
-  const dismiss = async () => {
-    setDismissing(true);
-    try {
-      await parseResponse(downloadClientSettingsClient.slskd.managed["dismiss-prompt"].$post());
-      queryClient.setQueryData<ManagedSlskdStatus>(queryKeys.managedSlskd, (current) =>
-        current ? { ...current, promptDismissed: true } : current,
-      );
-    } finally {
-      setDismissing(false);
-    }
-  };
-
-  return (
-    <SettingsGroup>
-      <SettingsRow
-        label="Want lossless downloads?"
-        help="Aurral can install and run slskd on this computer using your Soulseek account."
-      >
-        <div className="downloads-slskd-prompt-actions">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            disabled={dismissing}
-            onClick={dismiss}
-          >
-            Dismiss
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => route.open("downloads/slskd")}
-          >
-            Set up slskd
-          </button>
-        </div>
-      </SettingsRow>
-    </SettingsGroup>
-  );
 }
 
 function statusDisplay(managed: ManagedSlskdStatus) {
@@ -479,6 +417,65 @@ function ManagedSlskdStatusGroup({
   );
 }
 
+function ManagedSlskdConnection() {
+  const { settings, fetchSettings, showSuccess } = useServerSettings();
+  const { url, apiKey } = settings.integrations.slskd;
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const rotation = useMutation({
+    mutationFn: () => parseResponse(managedSlskdInstallClient["api-key"].rotate.$post()),
+    onSuccess: async (status) => {
+      queryClient.setQueryData(queryKeys.managedSlskd, status);
+      await fetchSettings();
+      setConfirming(false);
+      showSuccess("slskd API key rotated.");
+    },
+  });
+
+  return (
+    <>
+      <AddressRow
+        label="Server URL"
+        help={<span className="downloads-slskd-connection">This computer only</span>}
+        address={url}
+        copyLabel="Copy server URL"
+        stack={false}
+      />
+      <SettingsRow
+        label="API key"
+        help={
+          <button
+            className="btn btn-ghost-danger btn-xs downloads-slskd-connection"
+            type="button"
+            onClick={() => setConfirming(true)}
+          >
+            Rotate key…
+          </button>
+        }
+      >
+        <ApiKeyControls key={rotation.submittedAt} apiKey={apiKey} maskLength={12} />
+        <ConfirmModal
+          open={confirming}
+          title="Rotate slskd API key?"
+          body="The old key will stop working. Aurral will restart slskd if it’s running. You’ll need to paste the new key into any plugins or apps that use it."
+          confirmLabel="Rotate key"
+          busyLabel="Rotating…"
+          busy={rotation.isPending}
+          error={
+            rotation.error &&
+            getApiErrorMessage(rotation.error, "Could not rotate the slskd API key.")
+          }
+          onCancel={() => {
+            setConfirming(false);
+            rotation.reset();
+          }}
+          onConfirm={() => rotation.mutate()}
+        />
+      </SettingsRow>
+    </>
+  );
+}
+
 function ManagedSlskdAdvancedGroup({
   config,
   defaultPriority,
@@ -494,6 +491,7 @@ function ManagedSlskdAdvancedGroup({
   onUpdateSlskd: (patch: Record<string, unknown>) => void;
   onSwitchManual: () => void;
 }) {
+  const { hasFeature } = useAuth();
   return (
     <SettingsAdvancedGroup>
       <SettingsRow label="Soulseek login" help="Change the account managed slskd signs in with.">
@@ -501,6 +499,7 @@ function ManagedSlskdAdvancedGroup({
           Update login
         </button>
       </SettingsRow>
+      {hasFeature("managedSlskdApiKey") ? <ManagedSlskdConnection /> : null}
       <SettingsRow label="Track priority" htmlFor="managed-slskd-priority">
         <SettingsInput
           id="managed-slskd-priority"
@@ -692,7 +691,7 @@ export function SlskdDetail({ definition }: { definition: DownloadClientDefiniti
   const queryClient = useQueryClient();
   const config = clientConfig(settings, definition);
   const enabled = isClientEnabled(definition, config);
-  const { data: managed, isPending } = useManagedSlskd({ poll: true, desiredEnabled: enabled });
+  const { data: managed, isPending } = useManagedSlskd(enabled);
   const [manualOverride, setManualOverride] = useState<boolean | null>(null);
   const [editingAccount, setEditingAccount] = useState(false);
   const [username, setUsername] = useState("");

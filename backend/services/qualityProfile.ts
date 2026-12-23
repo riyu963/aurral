@@ -63,7 +63,7 @@ export function isAurralOwnedPath(
   );
 }
 
-function getJobQuality(
+export function getJobQuality(
   job: QualityJob,
   profile: QualityProfile,
   readOnlyRoots: string[],
@@ -159,7 +159,7 @@ export function validateParsedQuality(
   }
   const upgradeReason = upgradeRejectionReason(
     options.upgradeForJobId,
-    options.manualReplacementSearch === true,
+    options.manualReplacementSearch === true || options.manualSelection === true,
     quality,
     profile,
   );

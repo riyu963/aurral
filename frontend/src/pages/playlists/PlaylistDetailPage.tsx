@@ -1,37 +1,38 @@
 import { usePlaylistArtwork } from "../../hooks/usePlaylistArtwork.ts";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import {
+  Check,
   Clock,
   LogOut,
   Pencil,
   RefreshCw,
   Share,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Unlink,
   Users,
 } from "../../components/icons";
 import { useShareAction } from "../../hooks/useShareAction.ts";
-import { DotLoader } from "../../components/DotLoader";
+import { PlaylistHeader } from "./components/PlaylistHeader";
+import { CatalogFavoriteButton } from "../../components/CatalogFavoriteButton";
+import { playlistPlaybackSource } from "../../utils/audioQueue";
+import { browsePlaylistSource } from "../../../../lib/browsePlaylists.ts";
+import { withSyncedPreviews } from "../../utils/trackAvailability";
 import {
   SkeletonCollectionHeader,
   SkeletonCollectionTracks,
   SkeletonStatus,
 } from "../../components/Skeletons";
-import {
-  CollectionHeader,
-  CollectionPage,
-  CollectionPlayButtons,
-} from "../../components/CollectionHeader";
-import { groupMenuItems, LibraryItemMenu } from "../../components/LibraryItemMenu";
+import { CollectionPage } from "../../components/CollectionHeader";
+import { groupMenuItems, type LibraryMenuItem } from "../../components/LibraryItemMenu";
 import { usePlaylistPluginActions } from "../../hooks/usePluginActions.ts";
-import TooltipButton from "../../components/TooltipButton";
 import { useAuth } from "../../contexts/AuthContext";
 import { useToast } from "../../contexts/ToastContext";
 import { useDocumentTitle } from "../../hooks/useDocumentTitle";
-import { queryClient, queryKeys } from "../../queryClient.ts";
+import type { PlaylistEdits } from "./PlaylistEditModal.tsx";
 import { pluginImportListsQueryOptions } from "../../utils/playlistQueryOptions.ts";
 import { parseResponse, type InferRequestType } from "hono/client";
 import { staticPlaylistsClient } from "../../utils/api/clients/staticPlaylists.ts";
@@ -40,37 +41,42 @@ import { PlaylistArtworkThumb } from "../../components/PlaylistArtworkThumb.tsx"
 import { getStaticPlaylistTrackCount } from "../../utils/playlistStats";
 import { PlaylistTracks } from "./PlaylistTracks.tsx";
 import { PlaylistRecommendedSection } from "./PlaylistRecommendedSection.tsx";
+import PluginContextualSections from "../../components/PluginContextualSections.tsx";
 
 const ConfirmModal = lazy(() =>
   import("../../components/ConfirmModal.tsx").then((m) => ({ default: m.ConfirmModal })),
 );
+const SmartPlaylistEditor = lazy(() => import("./smart/SmartPlaylistEditor"));
 const PlaylistEditModal = lazy(() =>
   import("./PlaylistEditModal.tsx").then((m) => ({ default: m.PlaylistEditModal })),
 );
 const PlaylistMembersModal = lazy(() =>
   import("./PlaylistMembersModal.tsx").then((m) => ({ default: m.PlaylistMembersModal })),
 );
-import { joinMeta, PlaylistTrackCount } from "./components/PlaylistTrackCount.tsx";
+import { joinMeta } from "./components/PlaylistTrackCount.tsx";
 import { usePlaylistTrackPlayback } from "./components/playlistTrackComponents.tsx";
 import {
   SYNC_INTERVAL_OPTIONS,
-  formatTrackTotal,
   getImportedProviderLabel,
   choiceMenuItem,
   optionMenuItem,
   usePlaylistTracks,
 } from "./playlistPageUtils";
-import { countAvailableTracks } from "../../utils/trackAvailability.ts";
 import { usePlaylistStatus } from "./usePlaylistStatus";
 import { usePublicPlaylist } from "./usePublicPlaylist.tsx";
 import { useHiddenPlaylistTracks } from "../../contexts/PlaylistBulkActions.ts";
-import type { PlaylistStats, PlaylistStatus, StaticPlaylist } from "../../utils/playlistStats.ts";
-import { apiFetchWithin, asApiError } from "../../utils/api/core.ts";
+import type { PlaylistStats, StaticPlaylist } from "../../utils/playlistStats.ts";
+import {
+  apiFetchWithin,
+  asApiError,
+  resolveAuthenticatedApiAssetUrl,
+} from "../../utils/api/core.ts";
 import { getApiErrorText } from "../../utils/api/errors.ts";
 import { routeStateOf } from "../../navigation/routeState.ts";
 import { isNativeImportProvider } from "../../../../lib/importProviders.ts";
 
 interface PlaylistDetailProps {
+  playlistTracks: ReturnType<typeof usePlaylistTracks>;
   playlist: StaticPlaylist;
   stats: PlaylistStats;
   staticPlaylists: StaticPlaylist[];
@@ -80,19 +86,6 @@ interface PlaylistDetailProps {
 const sharedPlaylist = staticPlaylistsClient["static-playlists"][":playlistId"];
 const nameList = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
 const syncFetch = apiFetchWithin(5 * 60 * 1000);
-
-function updateCachedPlaylist(playlistId: string, changes: Partial<StaticPlaylist>) {
-  queryClient.setQueryData<PlaylistStatus>(queryKeys.playlistStatus, (current) =>
-    current
-      ? {
-          ...current,
-          staticPlaylists: current.staticPlaylists.map((playlist) =>
-            playlist.id === playlistId ? { ...playlist, ...changes } : playlist,
-          ),
-        }
-      : current,
-  );
-}
 
 function PlaylistMissingState({
   waiting,
@@ -141,9 +134,7 @@ export default function PlaylistDetailPage() {
   const { status, loading, error, fetchStatus, getPlaylistStats, staticPlaylists } =
     usePlaylistStatus();
   const playlist = staticPlaylists.find((entry) => entry.id === playlistId) || null;
-  usePlaylistTracks(playlistId, {
-    pollAvailability: playlist?.showTrackAvailability === true,
-  });
+  const playlistTracks = usePlaylistTracks(playlistId, { watchDownloads: true });
   useDocumentTitle(playlist?.name || "Playlist");
 
   if (!playlist) {
@@ -165,6 +156,7 @@ export default function PlaylistDetailPage() {
   return (
     <PlaylistDetail
       key={playlist.id}
+      playlistTracks={playlistTracks}
       playlist={playlist}
       stats={getPlaylistStats(playlist.id)}
       staticPlaylists={staticPlaylists}
@@ -178,6 +170,7 @@ function resolveImportSourceSummary(
   isSynced: boolean,
   providerLabel: string,
 ) {
+  if (importSource?.provider === "smart") return "Smart playlist";
   if (isSynced) return `Synced from ${providerLabel || "another service"}`;
   if (importSource?.provider === "aurral-community" && importSource.lastSyncError) {
     return "No longer public";
@@ -231,21 +224,21 @@ function resolveImportMeta(
 }
 
 function buildManageMenuItems(params: {
+  smartOrganize: LibraryMenuItem | null;
   playlist: StaticPlaylist;
   publicMenuItem: ReturnType<typeof usePublicPlaylist>["menuItem"];
   isSynced: boolean;
   canSync: boolean;
   syncInterval: number;
   keepRemovedTracks: boolean;
-  showTrackAvailability: boolean;
   pluginActions: ReturnType<typeof usePlaylistPluginActions>;
   onEdit: () => void;
   onOpenMembers: () => void;
+  syncNow: LibraryMenuItem;
   onUpdateSyncInterval: (hours: number) => void;
   onUpdateKeepRemoved: (keep: boolean) => void;
+  onRestoreHistory: () => void;
   onOpenDetach: () => void;
-  onUpdateRecordHistory: (enabled: boolean) => void;
-  onUpdateTrackAvailability: (enabled: boolean) => void;
   onOpenDelete: () => void;
 }) {
   const scheduleOptions = SYNC_INTERVAL_OPTIONS.filter((option) => option.value > 0);
@@ -274,18 +267,6 @@ function buildManageMenuItems(params: {
             onSelect: () => params.onUpdateKeepRemoved(!params.keepRemovedTracks),
           })
         : null,
-      optionMenuItem({
-        id: "scrobble",
-        label: "Scrobble tracks",
-        checked: params.playlist.recordHistory !== false,
-        onSelect: () => params.onUpdateRecordHistory(params.playlist.recordHistory === false),
-      }),
-      optionMenuItem({
-        id: "availability",
-        label: "Show track availability",
-        checked: params.showTrackAvailability,
-        onSelect: () => params.onUpdateTrackAvailability(!params.showTrackAvailability),
-      }),
     ],
     [
       params.isSynced
@@ -301,25 +282,37 @@ function buildManageMenuItems(params: {
 
   return groupMenuItems(
     [
+      params.smartOrganize,
       params.publicMenuItem,
+      params.playlist.recordHistory === false && {
+        id: "restore-history",
+        label: "Include in listening history",
+        icon: Clock,
+        onSelect: params.onRestoreHistory,
+      },
       { id: "edit", label: "Edit details", icon: Pencil, onSelect: params.onEdit },
       !params.isSynced
         ? {
             id: "collaborators",
-            label: "Collaborators",
+            label: params.playlist.members?.length
+              ? "Manage collaborators"
+              : "Invite collaborators",
             icon: Users,
             onSelect: params.onOpenMembers,
           }
         : null,
     ],
     [
+      params.canSync && params.syncNow,
       autoSyncItem,
-      {
-        id: "manage",
-        label: "Manage",
-        icon: SlidersHorizontal,
-        submenuItems: manageItems,
-      },
+      params.isSynced
+        ? {
+            id: "manage",
+            label: "Manage",
+            icon: SlidersHorizontal,
+            submenuItems: manageItems,
+          }
+        : null,
       ...params.pluginActions,
       {
         id: "delete",
@@ -378,7 +371,7 @@ function PlaylistDetailModals({
   deleting,
   publicModal,
   onCloseEdit,
-  onRename,
+  onSaveDetails,
   onChanged,
   onOpenLeaveFromMembers,
   onCloseMembers,
@@ -408,7 +401,7 @@ function PlaylistDetailModals({
   deleting: boolean;
   publicModal: ReturnType<typeof usePublicPlaylist>["modal"];
   onCloseEdit: () => void;
-  onRename: (name: string) => Promise<void>;
+  onSaveDetails: (changes: PlaylistEdits) => Promise<void>;
   onChanged: () => Promise<unknown>;
   onOpenLeaveFromMembers: () => void;
   onCloseMembers: () => void;
@@ -429,7 +422,7 @@ function PlaylistDetailModals({
             entry={playlist}
             title="Edit playlist"
             onClose={onCloseEdit}
-            onRename={onRename}
+            onSaveDetails={onSaveDetails}
           />
         </Suspense>
       ) : null}
@@ -482,7 +475,7 @@ function PlaylistDetailModals({
             body={
               deleteTracks
                 ? "Removes this playlist and deletes tracks downloaded for it. Tracks already in your Library, starred, or in other playlists stay."
-                : "Its tracks stay in your Library."
+                : "Your music will stay in your Library."
             }
             confirmLabel="Delete playlist"
             busyLabel="Deleting…"
@@ -500,13 +493,7 @@ function PlaylistDetailModals({
                     disabled={deleting}
                     className="artist-checkbox"
                   />
-                  <div>
-                    <span className="artist-card-title">Also delete downloaded tracks</span>
-                    <p className="artist-modal__subcopy">
-                      Removes files downloaded for this playlist that aren&apos;t starred or in
-                      other playlists.
-                    </p>
-                  </div>
+                  <span>Also delete tracks downloaded for this playlist</span>
                 </label>
               </div>
             ) : null}
@@ -521,7 +508,6 @@ function buildPlaylistMetaNode(params: {
   playlist: StaticPlaylist;
   owner: string | null;
   isPublic: boolean;
-  trackLabel: ReturnType<typeof formatTrackTotal> | ReturnType<typeof PlaylistTrackCount>;
   sourceSummary: string | null;
   onOpenMembers: () => void;
 }) {
@@ -543,69 +529,31 @@ function buildPlaylistMetaNode(params: {
     params.owner
   );
   return joinMeta([
-    ownerNode,
+    params.sourceSummary && (
+      <>
+        {params.playlist.importSource?.syncEnabled && <Check aria-hidden="true" />}
+        {params.sourceSummary}
+      </>
+    ),
+    (!params.sourceSummary || memberNames || params.isPublic) && ownerNode,
     params.isPublic ? "Public" : null,
-    params.trackLabel,
-    params.sourceSummary,
   ]);
 }
 
-function PlaylistSyncCorner({
-  canSync,
-  canManage,
-  syncing,
-  onSync,
-}: {
-  canSync: boolean;
-  canManage: boolean;
-  syncing: boolean;
-  onSync: () => void;
-}) {
-  if (!canSync || !canManage) return null;
-  return (
-    <TooltipButton
-      className="native-library-icon-button"
-      label={syncing ? "Syncing…" : "Sync now"}
-      onClick={() => !syncing && onSync()}
-      aria-disabled={syncing}
-    >
-      {syncing ? <DotLoader size="sm" label={null} /> : <RefreshCw aria-hidden="true" />}
-    </TooltipButton>
-  );
-}
-
-function resolveTrackLabel(params: {
-  showTrackAvailability: boolean;
-  loading: boolean;
-  error: string;
-  tracks: ReturnType<typeof usePlaylistTracks>["tracks"];
-  totalTracks: number;
-}) {
-  if (params.showTrackAvailability && !params.loading && !params.error) {
-    return (
-      <PlaylistTrackCount
-        available={countAvailableTracks(params.tracks)}
-        total={params.totalTracks}
-      />
-    );
-  }
-  return formatTrackTotal(params.totalTracks);
-}
-
 function buildDetailActionMenuItems(params: {
+  smartOrganize: LibraryMenuItem | null;
   canManage: boolean;
   playlist: StaticPlaylist;
   publicMenuItem: ReturnType<typeof usePublicPlaylist>["menuItem"];
   importMeta: ReturnType<typeof resolveImportMeta>;
-  showTrackAvailability: boolean;
   pluginActions: ReturnType<typeof usePlaylistPluginActions>;
   onEdit: () => void;
   onOpenMembers: () => void;
+  syncNow: LibraryMenuItem;
   onUpdateSyncInterval: (hours: number) => void;
   onUpdateKeepRemoved: (keep: boolean) => void;
+  onRestoreHistory: () => void;
   onOpenDetach: () => void;
-  onUpdateRecordHistory: (enabled: boolean) => void;
-  onUpdateTrackAvailability: (enabled: boolean) => void;
   onOpenDelete: () => void;
   onOpenLeave: () => void;
 }) {
@@ -621,21 +569,21 @@ function buildDetailActionMenuItems(params: {
     ]);
   }
   return buildManageMenuItems({
+    smartOrganize: params.smartOrganize,
     playlist: params.playlist,
     publicMenuItem: params.publicMenuItem,
     isSynced: params.importMeta.isSynced,
     canSync: params.importMeta.canSync,
     syncInterval: params.importMeta.syncInterval,
     keepRemovedTracks: params.importMeta.importSource?.keepRemovedTracks !== false,
-    showTrackAvailability: params.showTrackAvailability,
     pluginActions: params.pluginActions,
     onEdit: params.onEdit,
     onOpenMembers: params.onOpenMembers,
+    syncNow: params.syncNow,
     onUpdateSyncInterval: params.onUpdateSyncInterval,
     onUpdateKeepRemoved: params.onUpdateKeepRemoved,
+    onRestoreHistory: params.onRestoreHistory,
     onOpenDetach: params.onOpenDetach,
-    onUpdateRecordHistory: params.onUpdateRecordHistory,
-    onUpdateTrackAvailability: params.onUpdateTrackAvailability,
     onOpenDelete: params.onOpenDelete,
   });
 }
@@ -647,38 +595,91 @@ function canUserManagePlaylist(
   return user?.role === "admin" || ownerUserId === user?.id;
 }
 
-function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: PlaylistDetailProps) {
+function useSmartOrganize(
+  playlist: StaticPlaylist,
+  refresh: () => Promise<unknown>,
+  fetchStatus: () => Promise<unknown>,
+) {
+  const { hasFeature } = useAuth();
+  const { showSuccess, showError } = useToast();
+  const [busy, setBusy] = useState(false);
+  const lastEdit = useRef(playlist.updatedAt);
+  useEffect(() => {
+    if (playlist.smartOrganize && !busy && lastEdit.current !== playlist.updatedAt) void refresh();
+    lastEdit.current = playlist.updatedAt;
+  }, [busy, playlist.smartOrganize, playlist.updatedAt, refresh]);
+  if (
+    !hasFeature("smartOrganize") ||
+    playlist.smartOrganize == null ||
+    playlist.importSource?.syncEnabled
+  )
+    return null;
+  const order = sharedPlaylist["track-order"].$put;
+  type Change = Exclude<InferRequestType<typeof order>["json"], { jobIds: string[] }>;
+  const save = async (json: Change) => {
+    setBusy(true);
+    try {
+      const result = await parseResponse(
+        order({ param: { playlistId: encodeURIComponent(playlist.id) }, json }),
+      );
+      await Promise.all([refresh(), fetchStatus()]);
+      const undo = "undo" in result ? result.undo : undefined;
+      if (undo) {
+        showSuccess({
+          message: "Smart organize is on",
+          action: { label: "Undo", onClick: () => save({ smartOrganize: false, undo }) },
+          duration: 8000,
+        });
+      } else if (json.smartOrganize) {
+        showSuccess("Smart organize is on");
+      } else {
+        showSuccess(json.undo ? "Previous order restored" : "Smart organize is off");
+      }
+    } catch (err) {
+      showError(getApiErrorMessage(err, "Could not update Smart organize"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return {
+    id: "smart-organize",
+    label: "Smart organize",
+    icon: Sparkles,
+    checked: playlist.smartOrganize,
+    disabled: busy,
+    onSelect: () => save({ smartOrganize: !playlist.smartOrganize }),
+  } satisfies LibraryMenuItem;
+}
+
+function PlaylistDetail({
+  playlist,
+  playlistTracks,
+  stats,
+  staticPlaylists,
+  fetchStatus,
+}: PlaylistDetailProps) {
   const navigate = useNavigate();
-  const { user, hasPermission } = useAuth();
+  const { user, hasPermission, hasFeature } = useAuth();
+  const [editingRules, setEditingRules] = useState(false);
+  const smart = isSmartPlaylist(playlist);
   const { showSuccess, showError } = useToast();
   const { artworkUrlFor } = usePlaylistArtwork();
   const share = useShareAction();
   const pluginActions = usePlaylistPluginActions(playlist.id);
-  const showTrackAvailability = playlist.showTrackAvailability === true;
-  const {
-    tracks: savedTracks,
-    loading,
-    error,
-    refresh,
-  } = usePlaylistTracks(playlist.id, {
-    pollAvailability: showTrackAvailability,
-  });
+  const { tracks: savedTracks, loading, error, refresh } = playlistTracks;
+  const smartOrganize = useSmartOrganize(playlist, refresh, fetchStatus);
   const hiddenTrackIds = useHiddenPlaylistTracks().get(playlist.id);
-  const tracks = useMemo(
-    () =>
-      hiddenTrackIds ? savedTracks.filter((track) => !hiddenTrackIds.has(track.id)) : savedTracks,
-    [hiddenTrackIds, savedTracks],
-  );
-  const recordHistory = playlist.recordHistory !== false;
-  const playback = usePlaylistTrackPlayback({
-    tracks,
-    playbackSource: {
-      type: "playlist",
-      id: playlist.id,
-      label: playlist.name || "Playlist",
-      recordHistory,
-    },
-  });
+  const source = browsePlaylistSource(playlist.importSource);
+  const tracks = useMemo(() => {
+    const visible = hiddenTrackIds
+      ? savedTracks.filter((track) => !hiddenTrackIds.has(track.id))
+      : savedTracks;
+    return playlist.importSource
+      ? withSyncedPreviews(visible, resolveAuthenticatedApiAssetUrl)
+      : visible;
+  }, [hiddenTrackIds, savedTracks, playlist.importSource]);
+  const playbackSource = playlistPlaybackSource(playlist, source);
+  const playback = usePlaylistTrackPlayback({ tracks, playbackSource });
   const [editOpen, setEditOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteTracks, setDeleteTracks] = useState(false);
@@ -692,7 +693,7 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
   const canManage = canUserManagePlaylist(user, playlist.ownerUserId);
   const canDeleteTracks = hasPermission("deleteTrack") || hasPermission("deleteAlbum");
 
-  const fromPlugin = playlist.importSource?.provider.startsWith("plugin:") === true;
+  const fromPlugin = isPluginPlaylist(playlist);
   const pluginImportLists = useQuery(pluginImportListsQueryOptions(fromPlugin));
   const importMeta = resolveImportMeta(playlist, pluginImportLists.data?.importLists);
   const totalTracks = Math.max(
@@ -700,24 +701,14 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
     getStaticPlaylistTrackCount(playlist, stats, savedTracks.length) -
       (savedTracks.length - tracks.length),
   );
-  const trackLabel = resolveTrackLabel({
-    showTrackAvailability,
-    loading,
-    error,
-    tracks,
-    totalTracks,
-  });
   const owner = playlist.ownerUsername || user?.username || null;
   const publicPlaylist = usePublicPlaylist(playlist, () => setEditOpen(true));
   const currentUserId = user?.id ?? null;
 
-  const updatePlaylist = (json: InferRequestType<typeof sharedPlaylist.$put>["json"]) =>
-    parseResponse(
+  const updatePlaylist = async (json: InferRequestType<typeof sharedPlaylist.$put>["json"]) => {
+    await parseResponse(
       sharedPlaylist.$put({ param: { playlistId: encodeURIComponent(playlist.id) }, json }),
     );
-
-  const handleRename = async (name: string) => {
-    await updatePlaylist({ name });
     await fetchStatus();
   };
 
@@ -772,7 +763,9 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
           { fetch: syncFetch },
         ),
       );
-      if (!("tracksQueued" in result)) {
+      if (smart) {
+        showSuccess("Smart playlist refreshed");
+      } else if (!("tracksQueued" in result)) {
         showSuccess("Playlist is already up to date");
       } else {
         const queued = result.tracksQueued;
@@ -808,7 +801,6 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
     setDetaching(true);
     try {
       await updatePlaylist({ importSource: null });
-      await fetchStatus();
       showSuccess("Stopped syncing. You can now edit this playlist.");
       setConfirmDetach(false);
     } catch (err) {
@@ -820,77 +812,47 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
 
   const updateSyncInterval = (hours: number) =>
     saveSetting(
-      async () => {
-        await updatePlaylist({
-          importSource: { syncIntervalHours: hours, syncEnabled: true },
-        });
-        await fetchStatus();
-      },
+      () => updatePlaylist({ importSource: { syncIntervalHours: hours, syncEnabled: true } }),
       "Sync schedule updated",
       "Failed to update sync schedule",
     );
 
   const updateKeepRemoved = (keepRemovedTracks: boolean) =>
     saveSetting(
-      async () => {
-        await updatePlaylist({ importSource: { keepRemovedTracks } });
-        await fetchStatus();
-      },
+      () => updatePlaylist({ importSource: { keepRemovedTracks } }),
       keepRemovedTracks
         ? "Tracks removed on sync will stay in the library"
         : "Tracks removed on sync will be deleted when unshared",
       "Failed to update removed-track setting",
     );
 
-  const updateRecordHistory = (enabled: boolean) =>
-    saveSetting(
-      async () => {
-        const result = await parseResponse(
-          sharedPlaylist["record-history"].$put({
-            param: { playlistId: encodeURIComponent(playlist.id) },
-            json: { enabled },
-          }),
-        );
-        updateCachedPlaylist(playlist.id, { recordHistory: result.recordHistory });
-        await fetchStatus();
-      },
-      enabled ? "Scrobbling turned on" : "Scrobbling turned off",
-      "Failed to update scrobbling setting",
-    );
-
-  const updateTrackAvailability = (enabled: boolean) =>
-    saveSetting(
-      async () => {
-        const result = await parseResponse(
-          sharedPlaylist["track-availability"].$put({
-            param: { playlistId: encodeURIComponent(playlist.id) },
-            json: { enabled },
-          }),
-        );
-        await queryClient.cancelQueries({ queryKey: queryKeys.playlistStatus });
-        updateCachedPlaylist(playlist.id, { showTrackAvailability: result.showTrackAvailability });
-        if (enabled) await refresh();
-      },
-      enabled ? "Showing track availability" : "Hiding track availability",
-      "Failed to update track availability",
-    );
-
   const menuItems = buildDetailActionMenuItems({
+    smartOrganize,
     canManage,
     playlist,
     publicMenuItem: publicPlaylist.menuItem,
     importMeta,
-    showTrackAvailability,
     pluginActions,
     onEdit: () => setEditOpen(true),
     onOpenMembers: () => setMembersOpen(true),
+    syncNow: {
+      id: "sync-now",
+      label: syncing ? "Syncing…" : "Sync now",
+      icon: RefreshCw,
+      disabled: syncing,
+      onSelect: handleSync,
+    },
     onUpdateSyncInterval: (hours) => void updateSyncInterval(hours),
     onUpdateKeepRemoved: (keep) => void updateKeepRemoved(keep),
+    onRestoreHistory: () =>
+      saveSetting(
+        () => updatePlaylist({ recordHistory: true }),
+        "Listening history enabled",
+        "Failed to enable listening history",
+      ),
     onOpenDetach: () => setConfirmDetach(true),
-    onUpdateRecordHistory: (enabled) => void updateRecordHistory(enabled),
-    onUpdateTrackAvailability: (enabled) => void updateTrackAvailability(enabled),
     onOpenDelete: () => {
-      setDeleteTracks(importMeta.isSynced && canDeleteTracks && totalTracks > 0);
+      setDeleteTracks(false);
       setConfirmDelete(true);
     },
     onOpenLeave: () => setConfirmLeave(true),
@@ -900,7 +862,7 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
 
   return (
     <CollectionPage tintSrc={artworkUrl} className="playlist-page">
-      <CollectionHeader
+      <PlaylistHeader
         cover={
           <PlaylistDetailCover
             playlist={playlist}
@@ -909,67 +871,57 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
             onEdit={() => setEditOpen(true)}
           />
         }
-        corner={
-          <PlaylistSyncCorner
-            canSync={importMeta.canSync}
-            canManage={canManage}
-            syncing={syncing}
-            onSync={() => void handleSync()}
-          />
-        }
         title={playlist.name}
-        meta={buildPlaylistMetaNode({
+        description={playlist.description}
+        source={buildPlaylistMetaNode({
           playlist,
           owner,
           isPublic: publicPlaylist.isPublic,
-          trackLabel,
           sourceSummary: importMeta.sourceSummary,
           onOpenMembers: () => setMembersOpen(true),
         })}
-        actions={
-          <>
-            <CollectionPlayButtons
-              label={playlist.name}
-              disabled={playback.disabled}
-              isPlaying={playback.isListPlaying}
-              isShuffleEnabled={playback.isShuffleEnabled}
-              onPlay={playback.handlePlayAll}
-              onShuffle={playback.handleShufflePlay}
-            />
-            <LibraryItemMenu
-              label={playlist.name}
-              contextMenu={false}
-              items={[
-                ...playback.queueMenuItems,
-                {
-                  id: "share",
-                  label: "Share playlist",
-                  icon: Share,
-                  separatorBefore: true,
-                  onSelect: () =>
-                    share(
-                      { kind: "playlist", playlistId: playlist.id, title: playlist.name },
-                      playlist.name,
-                    ),
-                },
-                ...menuItems,
-              ]}
-            />
-          </>
-        }
-      />
+        trackTotal={totalTracks}
+        playback={playback}
+        items={[
+          {
+            id: "share",
+            label: "Share",
+            icon: Share,
+            onSelect: () =>
+              share(
+                { kind: "playlist", playlistId: playlist.id, title: playlist.name },
+                playlist.name,
+              ),
+          },
+          ...smartActions(
+            playlist,
+            currentUserId,
+            hasFeature("smartPlaylists"),
+            () => setEditingRules(true),
+            syncing,
+            handleSync,
+          ),
+          ...menuItems,
+        ]}
+      >
+        {source && (
+          <CatalogFavoriteButton
+            item={{ kind: "playlist", ...source, name: playlist.name, trackCount: totalTracks }}
+          />
+        )}
+      </PlaylistHeader>
       <PlaylistTracks
         entry={playlist}
         kind="shared"
+        playlistCounts={playback.counts}
         tracks={tracks}
         loading={loading}
         error={error}
         refresh={refresh}
         staticPlaylists={staticPlaylists}
         fetchStatus={fetchStatus}
-        emptyMessage="No tracks yet."
-        showTrackAvailability={showTrackAvailability}
-        recordHistory={recordHistory}
+        emptyMessage={emptyPlaylistText(playlist)}
+        playbackSource={playbackSource}
       />
       {!importMeta.isSynced ? (
         <PlaylistRecommendedSection
@@ -980,12 +932,25 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
           }}
         />
       ) : null}
+      <PluginContextualSections placement="playlist" target={{ playlistId: playlist.id }} />
+      {editingRules && (
+        <Suspense fallback={null}>
+          <SmartPlaylistEditor
+            playlist={playlist}
+            onClose={() => setEditingRules(false)}
+            onSaved={() => {
+              void fetchStatus();
+              void refresh();
+            }}
+          />
+        </Suspense>
+      )}
       <PlaylistDetailModals
         playlist={playlist}
         userId={currentUserId}
         owner={owner}
         canManage={canManage}
-        canDeleteTracks={canDeleteTracks}
+        canDeleteTracks={allowFileRemoval(playlist, canDeleteTracks)}
         totalTracks={totalTracks}
         editOpen={editOpen}
         membersOpen={membersOpen}
@@ -999,7 +964,7 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
         deleting={deleting}
         publicModal={publicPlaylist.modal}
         onCloseEdit={() => setEditOpen(false)}
-        onRename={handleRename}
+        onSaveDetails={updatePlaylist}
         onChanged={fetchStatus}
         onOpenLeaveFromMembers={() => {
           setMembersOpen(false);
@@ -1019,4 +984,32 @@ function PlaylistDetail({ playlist, stats, staticPlaylists, fetchStatus }: Playl
       />
     </CollectionPage>
   );
+}
+
+const isSmartPlaylist = (playlist: StaticPlaylist) => playlist.importSource?.provider === "smart";
+const isPluginPlaylist = (playlist: StaticPlaylist) =>
+  playlist.importSource?.provider.startsWith("plugin:") === true;
+const emptyPlaylistText = (playlist: StaticPlaylist) =>
+  isSmartPlaylist(playlist) ? "No tracks match your rules yet." : "No tracks yet.";
+const allowFileRemoval = (playlist: StaticPlaylist, allowed: boolean) =>
+  !isSmartPlaylist(playlist) && allowed;
+function smartActions(
+  playlist: StaticPlaylist,
+  userId: number | null,
+  enabled: boolean,
+  edit: () => void,
+  syncing: boolean,
+  sync: () => void,
+): LibraryMenuItem[] {
+  if (!enabled || !isSmartPlaylist(playlist) || playlist.ownerUserId !== userId) return [];
+  return [
+    { id: "rules", label: "Edit rules", icon: SlidersHorizontal, onSelect: edit },
+    {
+      id: "refresh",
+      label: syncing ? "Refreshing…" : "Refresh now",
+      icon: RefreshCw,
+      disabled: syncing,
+      onSelect: sync,
+    },
+  ];
 }

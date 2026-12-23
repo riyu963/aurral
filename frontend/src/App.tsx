@@ -5,6 +5,7 @@ import {
   Navigate,
   Outlet,
   Route,
+  useLocation,
   useOutletContext,
 } from "react-router";
 import { RouterProvider } from "react-router/dom";
@@ -31,16 +32,24 @@ import { queryClient, queryKeys } from "./queryClient";
 import { DiscoverRecentProvider } from "./contexts/DiscoverRecentProvider";
 import { AudioQueueProvider } from "./contexts/AudioQueueProvider";
 import { LoungeProvider } from "./contexts/LoungeContext";
+import { DownloadPlaybackProvider } from "./contexts/DownloadPlayback";
 import { ShareProvider } from "./contexts/ShareContext";
-import { AlertTriangle, XCircle } from "./components/icons";
+import { XCircle } from "./components/icons";
+import StatusWarning from "./components/StatusWarning";
 import { DotLoader } from "./components/DotLoader";
 import { useDiscoveryStatus } from "./hooks/useDiscoveryStatus";
 import { useWebSocketChannel } from "./hooks/useWebSocket";
 import { refetchActiveDownloads } from "./hooks/useActiveDownloads.ts";
 import { handleScanMessage } from "./utils/libraryScanRefresh.ts";
-import { usePluginActionResults } from "./hooks/usePluginActions.ts";
-import { buildActivityPath, DEFAULT_ACTIVITY_VIEW } from "./navigation/activityNavConfig";
+import {
+  PluginLinksContext,
+  type PluginLinks,
+  usePluginActionPrompt,
+  usePluginActionResults,
+  usePluginPlaylistPreview,
+} from "./hooks/usePluginActions.ts";
 import { routeModules, type TrackedModule } from "./navigation/routeModules.ts";
+import { LegacyRecommendationsRedirect } from "./navigation/discoverRoute";
 import { LegacyAlbumRedirect } from "./navigation/albumRoute.tsx";
 import { getBootstrapPollIntervalMs } from "./utils/requestScheduling.ts";
 import { useLanternPreview, useWrappedSeason } from "./hooks/useWrapped.ts";
@@ -59,34 +68,46 @@ function eagerLazy<Props extends object>(
   return EagerRoute;
 }
 
-function ActivityRootRedirect() {
-  return <Navigate to={buildActivityPath(DEFAULT_ACTIVITY_VIEW)} replace />;
-}
-
+const ActivityPage = eagerLazy(routeModules.activity);
 const Login = lazy(() => import("./pages/Login"));
 const SsoComplete = lazy(() => import("./pages/SsoComplete"));
 const Onboarding = lazy(() => import("./pages/Onboarding"));
 const Welcome = lazy(() => import("./pages/Welcome"));
 const SearchResultsPage = eagerLazy(routeModules.search);
 const DiscoverPage = eagerLazy(routeModules.discover);
+const SongBridgePage = eagerLazy(routeModules.songBridge);
 const ShowsPage = eagerLazy(routeModules.shows);
+const FavoritesPage = eagerLazy(routeModules.favorites);
+function LegacyFavoritesRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate replace to={{ pathname: "/favorites", search, hash }} />;
+}
+function LegacyAlbumArtistsRedirect() {
+  const { search, hash } = useLocation();
+  const params = new URLSearchParams(search);
+  params.set("albumArtists", "1");
+  return (
+    <Navigate replace to={{ pathname: "/library/artists", search: params.toString(), hash }} />
+  );
+}
 const LibraryPage = eagerLazy(routeModules.library);
 const WrappedPage = eagerLazy(routeModules.wrapped);
 const FriendPage = eagerLazy(routeModules.friend);
 const PersonPage = eagerLazy(routeModules.person);
 const WrappedAnnouncement = lazy(() => import("./components/WrappedAnnouncement.tsx"));
+const PluginActionPrompt = lazy(() => import("./components/PluginActionPrompt.tsx"));
 const LidarrConversionReport = lazy(() => import("./components/LidarrConversionReport.tsx"));
 const ReloadPrompt = lazy(() => import("./components/ReloadPrompt"));
 const ThemeSync = lazy(() => import("./components/ThemeSync"));
 const UpdateIndicator = lazy(() => import("./components/UpdateIndicator"));
 const SpotifyReconnectNotice = lazy(() => import("./components/SpotifyReconnectNotice"));
-const ServerVersionBanner = lazy(() => import("./components/ServerVersionBanner"));
+const ServerVersionNotice = lazy(() => import("./components/ServerVersionNotice"));
 const StarPrompt = lazy(() => import("./components/StarPrompt"));
 const ArtistDetailsPage = eagerLazy(routeModules.artist);
 const ArtistReleaseListPage = eagerLazy(routeModules.artistReleases);
 const AlbumPage = eagerLazy(routeModules.album);
 const LabelPage = eagerLazy(routeModules.label);
-const ActivityPage = eagerLazy(routeModules.activity);
+
 const PlaylistsPage = eagerLazy(routeModules.playlists);
 const PlaylistDetailPage = eagerLazy(routeModules.playlist);
 const FlowsPage = eagerLazy(routeModules.flows);
@@ -94,14 +115,13 @@ const FlowDetailPage = eagerLazy(routeModules.flow);
 const PlaylistRedirect = eagerLazy(routeModules.playlistRedirect);
 const DiscoverPlaylistsPage = eagerLazy(routeModules.discoverPlaylists);
 const DiscoverPlaylistCategoryPage = eagerLazy(routeModules.discoverPlaylistCategory);
-const RecommendedPage = eagerLazy(routeModules.recommended);
 const TrendingPage = eagerLazy(routeModules.trending);
 const TrendingGenrePage = eagerLazy(routeModules.trendingGenre);
 const BrowsePlaylistDetailPage = eagerLazy(routeModules.browsePlaylist);
-const NewsPage = eagerLazy(routeModules.news);
 const ReleasesPage = eagerLazy(routeModules.releases);
 const ResolveLinkPage = eagerLazy(routeModules.resolveLink);
 const ShareImportPage = eagerLazy(routeModules.shareImport);
+const PluginPage = eagerLazy(routeModules.pluginPage);
 
 const PageLoader = () => (
   <div className="skeleton-status" role="status" aria-label="Loading page">
@@ -143,9 +163,15 @@ const ProtectedRoute = ({ children }: { children: ReactNode }) => {
   return children;
 };
 
-const PermissionRoute = ({ children, permission }: { children: ReactNode; permission: string }) => {
+const PermissionRoute = ({
+  children,
+  permission,
+}: {
+  children: ReactNode;
+  permission: import("../../lib/permissions.ts").Permission;
+}) => {
   const { hasPermission } = useAuth();
-  if (permission && !hasPermission(permission)) {
+  if (!hasPermission(permission)) {
     return <Navigate to="/" replace />;
   }
   return children;
@@ -155,14 +181,12 @@ type HealthIssue = "degraded" | "backend";
 
 type AppOutletContext = {
   healthIssue: HealthIssue | null;
-  isHealthy: boolean | null;
-  rootFolderConfigured: boolean;
+  health: BootstrapPayload | null;
 };
 
 function AppContent() {
-  const [isHealthy, setIsHealthy] = useState<boolean | null>(null);
   const [healthIssue, setHealthIssue] = useState<HealthIssue | null>(null);
-  const [rootFolderConfigured, setRootFolderConfigured] = useState(false);
+  const [health, setHealth] = useState<BootstrapPayload | null>(null);
   const healthCheckInFlightRef = useRef(false);
   const { isAuthenticated, bootstrap, refreshAuth, user } = useAuth();
   const { showSuccess, showError } = useToast();
@@ -185,15 +209,25 @@ function AppContent() {
   const wasLibrarySocketConnectedRef = useRef(librarySocketConnected);
   useEffect(() => {
     if (!wasLibrarySocketConnectedRef.current && librarySocketConnected) {
-      refetchActiveDownloads();
+      refetchActiveDownloads(true);
     }
     wasLibrarySocketConnectedRef.current = librarySocketConnected;
   }, [librarySocketConnected]);
   useWebSocketChannel(
     "discovery",
     (message) => {
-      if (message.type !== "discovery_update" || message.phase !== "completed") return;
-      void queryClient.invalidateQueries({ queryKey: queryKeys.madeForYou(user?.id) });
+      if (message.type !== "discovery_update") return;
+      if (message.phase === "playlists_completed") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.madeForYou(user?.id) });
+      } else if (message.phase === "personalized" || message.phase === "completed") {
+        for (const queryKey of [
+          queryKeys.discovery(user?.id),
+          queryKeys.playlistShelf(user?.id),
+          queryKeys.communityPlaylists(user?.id),
+        ]) {
+          void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+        }
+      }
     },
     { enabled: isAuthenticated },
   );
@@ -210,8 +244,7 @@ function AppContent() {
   }, [discoveryStatus, showError, showSuccess]);
 
   const applyBootstrapHealth = (payload: BootstrapPayload) => {
-    setIsHealthy(payload.status === "ok");
-    setRootFolderConfigured(payload.rootFolderConfigured || false);
+    setHealth(payload);
     setHealthIssue(null);
   };
 
@@ -235,10 +268,8 @@ function AppContent() {
           await parseResponse(
             healthClient.live.$get({}, { init: { signal: AbortSignal.timeout(5000) } }),
           );
-          setIsHealthy(true);
           setHealthIssue("degraded");
         } catch {
-          setIsHealthy(false);
           setHealthIssue("backend");
         }
         refreshAuth();
@@ -271,12 +302,12 @@ function AppContent() {
 
   return (
     <AurralAccountProvider>
-      <Outlet context={{ healthIssue, isHealthy, rootFolderConfigured }} />
+      <Outlet context={{ healthIssue, health }} />
     </AurralAccountProvider>
   );
 }
 
-function ProtectedLayoutBanners({
+function ProtectedLayoutNotices({
   afterPaint,
   wrappedSeason,
   lidarrConversion,
@@ -285,11 +316,12 @@ function ProtectedLayoutBanners({
   wrappedSeason: boolean;
   lidarrConversion: boolean;
 }) {
+  const { healthIssue, health } = useOutletContext<AppOutletContext>();
   return (
     <>
       {afterPaint ? (
         <Suspense fallback={null}>
-          {HOSTED ? <ServerVersionBanner /> : null}
+          {HOSTED && health ? <ServerVersionNotice bootstrap={health} /> : null}
           <SpotifyReconnectNotice />
           <StarPrompt />
           {wrappedSeason ? <WrappedAnnouncement /> : null}
@@ -300,67 +332,85 @@ function ProtectedLayoutBanners({
           <LidarrConversionReport />
         </Suspense>
       )}
+      {healthIssue === "degraded" && (
+        <StatusWarning title="Aurral is responding slowly" message="Try again in a minute." />
+      )}
+      {healthIssue === "backend" && (
+        <div className="app-status-banner app-status-banner--error">
+          <XCircle className="app-status-banner__icon app-status-banner__icon--error" />
+          <p className="app-status-banner__text app-status-banner__text--error">
+            Cannot reach Aurral. Check the server connection.
+          </p>
+        </div>
+      )}
+      {healthIssue !== "backend" && health?.status === "ok" && !health.rootFolderConfigured && (
+        <StatusWarning
+          title="No Library folder selected"
+          message="Choose a Library folder in Settings → Library."
+        />
+      )}
     </>
   );
 }
 
+const PluginLinksDialog = lazy(() => import("./components/PluginLinksDialog"));
+const PluginPlaylistPreviewDialog = lazy(
+  () => import("./components/PluginPlaylistPreviewDialog.tsx"),
+);
+
 function ProtectedLayout() {
+  const [links, setLinks] = useState<PluginLinks | null>(null);
   useLanternPreview();
   usePluginActionResults();
+  const pluginPrompt = usePluginActionPrompt();
+  const pluginPlaylistPreview = usePluginPlaylistPreview();
   const afterPaint = useAfterPaint();
   const wrappedSeason = useWrappedSeason();
-  const { healthIssue, isHealthy, rootFolderConfigured } = useOutletContext<AppOutletContext>();
   const { user, bootstrap } = useAuth();
 
   return (
-    <DiscoverRecentProvider>
-      <PlaylistBulkActionsProvider>
-        <Layout
-          headerActions={
-            afterPaint ? (
+    <PluginLinksContext value={setLinks}>
+      <DiscoverRecentProvider>
+        <PlaylistBulkActionsProvider>
+          <Layout
+            headerActions={
+              afterPaint ? (
+                <Suspense fallback={null}>
+                  <UpdateIndicator visible={!user || user.role === "admin"} />
+                </Suspense>
+              ) : null
+            }
+          >
+            <ProtectedLayoutNotices
+              afterPaint={afterPaint}
+              wrappedSeason={Boolean(wrappedSeason)}
+              lidarrConversion={Boolean(bootstrap?.lidarrConversion)}
+            />
+            <Suspense fallback={<PageLoader />}>
+              <Outlet />
+            </Suspense>
+            {pluginPrompt.prompt ? (
               <Suspense fallback={null}>
-                <UpdateIndicator visible={!user || user.role === "admin"} />
+                <PluginActionPrompt {...pluginPrompt.prompt} onClose={pluginPrompt.close} />
               </Suspense>
-            ) : null
-          }
-        >
-          <ProtectedLayoutBanners
-            afterPaint={afterPaint}
-            wrappedSeason={Boolean(wrappedSeason)}
-            lidarrConversion={Boolean(bootstrap?.lidarrConversion)}
-          />
-          {healthIssue === "degraded" && (
-            <div className="app-status-banner app-status-banner--warning">
-              <AlertTriangle className="app-status-banner__icon app-status-banner__icon--warning" />
-              <p className="app-status-banner__text app-status-banner__text--warning">
-                Aurral is responding slowly. Try again in a minute.
-              </p>
-            </div>
-          )}
-
-          {healthIssue === "backend" && isHealthy === false && (
-            <div className="app-status-banner app-status-banner--error">
-              <XCircle className="app-status-banner__icon app-status-banner__icon--error" />
-              <p className="app-status-banner__text app-status-banner__text--error">
-                Cannot reach Aurral. Check the server connection.
-              </p>
-            </div>
-          )}
-
-          {isHealthy && !rootFolderConfigured && (
-            <div className="app-status-banner app-status-banner--warning">
-              <AlertTriangle className="app-status-banner__icon app-status-banner__icon--warning" />
-              <p className="app-status-banner__text app-status-banner__text--warning">
-                Choose a Library folder in Settings → Library.
-              </p>
-            </div>
-          )}
-          <Suspense fallback={<PageLoader />}>
-            <Outlet />
-          </Suspense>
-        </Layout>
-      </PlaylistBulkActionsProvider>
-    </DiscoverRecentProvider>
+            ) : null}
+            {pluginPlaylistPreview.preview ? (
+              <Suspense fallback={null}>
+                <PluginPlaylistPreviewDialog
+                  preview={pluginPlaylistPreview.preview}
+                  onClose={pluginPlaylistPreview.close}
+                />
+              </Suspense>
+            ) : null}
+          </Layout>
+        </PlaylistBulkActionsProvider>
+      </DiscoverRecentProvider>
+      {links && (
+        <Suspense fallback={null}>
+          <PluginLinksDialog result={links} onClose={() => setLinks(null)} />
+        </Suspense>
+      )}
+    </PluginLinksContext>
   );
 }
 
@@ -394,6 +444,7 @@ const appRoutes = createRoutesFromElements(
       />
       <Route element={<ProtectedLayout />}>
         <Route path="/" element={<DiscoverPage />} />
+        <Route path="/discover/bridge" element={<SongBridgePage />} />
         <Route path="/shows" element={<Navigate to="/shows/all" replace />} />
         <Route path="/shows/:filter" element={<ShowsPage />} />
         <Route path="/search" element={<SearchResultsPage />} />
@@ -401,11 +452,12 @@ const appRoutes = createRoutesFromElements(
           path="/discover/playlists/:provider/:playlistId"
           element={<BrowsePlaylistDetailPage />}
         />
+        <Route path="/discover/explore" element={<DiscoverPlaylistsPage explore />} />
+        <Route path="/discover/explore/:categoryId" element={<DiscoverPlaylistCategoryPage />} />
         <Route path="/discover/playlists" element={<DiscoverPlaylistsPage />} />
         <Route path="/discover/playlists/:categoryId" element={<DiscoverPlaylistCategoryPage />} />
-        <Route path="/discover/news" element={<NewsPage />} />
         <Route path="/discover/releases" element={<ReleasesPage />} />
-        <Route path="/discover/recommended/:view?" element={<RecommendedPage />} />
+        <Route path="/discover/recommended/:view?" element={<LegacyRecommendationsRedirect />} />
         <Route path="/discover/trending" element={<TrendingPage />} />
         <Route path="/discover/trending/genres/:genreId" element={<TrendingGenrePage />} />
         <Route
@@ -426,12 +478,15 @@ const appRoutes = createRoutesFromElements(
         />
         <Route path="/album/:ref" element={<AlbumPage />} />
         <Route path="/library/album/:ref" element={<LegacyAlbumRedirect />} />
-        <Route path="/library/artist/:artistId" element={<LibraryPage />} />
+        <Route path="/library/artist/:artistId" element={<ArtistDetailsPage />} />
+        <Route path="/favorites" element={<FavoritesPage />} />
+        <Route path="/library/favorites" element={<LegacyFavoritesRedirect />} />
+        <Route path="/library/album-artists" element={<LegacyAlbumArtistsRedirect />} />
         <Route path="/library/:section?" element={<LibraryPage />} />
         <Route
           path="/flows"
           element={
-            <PermissionRoute permission="accessPlaylists">
+            <PermissionRoute permission="accessFlows">
               <FlowsPage />
             </PermissionRoute>
           }
@@ -439,7 +494,7 @@ const appRoutes = createRoutesFromElements(
         <Route
           path="/flows/:flowId"
           element={
-            <PermissionRoute permission="accessPlaylists">
+            <PermissionRoute permission="accessFlows">
               <FlowDetailPage />
             </PermissionRoute>
           }
@@ -452,8 +507,7 @@ const appRoutes = createRoutesFromElements(
             </PermissionRoute>
           }
         />
-        <Route path="/activity" element={<ActivityRootRedirect />} />
-        <Route path="/activity/:view" element={<ActivityPage />} />
+        <Route path="/activity/:view?" element={<ActivityPage />} />
         <Route path="/artist/:mbid/albums" element={<ArtistReleaseListPage mode="releases" />} />
         <Route path="/artist/:mbid/release/:ref" element={<LegacyAlbumRedirect />} />
         <Route
@@ -471,6 +525,8 @@ const appRoutes = createRoutesFromElements(
         />
         <Route path="/go/:kind" element={<ResolveLinkPage />} />
         <Route path="/share/import" element={<ShareImportPage />} />
+        <Route path="/plugins/:pluginId/*" element={<PluginPage />} />
+        <Route path="/plugins/:pluginId" element={<PluginPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Route>
@@ -497,10 +553,12 @@ function App() {
         <AuthProvider>
           <AudioQueueProvider>
             <LoungeProvider>
-              <ShareProvider>
-                <RouterProvider router={appRouter} />
-                <DeferredAppChrome />
-              </ShareProvider>
+              <DownloadPlaybackProvider>
+                <ShareProvider>
+                  <RouterProvider router={appRouter} />
+                  <DeferredAppChrome />
+                </ShareProvider>
+              </DownloadPlaybackProvider>
             </LoungeProvider>
           </AudioQueueProvider>
         </AuthProvider>

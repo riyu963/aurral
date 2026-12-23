@@ -2,12 +2,18 @@ import crypto from "crypto";
 import fs from "fs";
 import net from "net";
 import os from "os";
+import { ADMIN_PERMISSIONS, hasPermission } from "../../lib/permissions.ts";
 import { dbOps, userOps } from "../db/helpers/index.ts";
 import { createSession, getSessionByToken } from "../config/session-helpers.ts";
 import { hashPassword, verifyPassword, needsRehash } from "./passwordHash.ts";
-import { isPluginApiKey, pluginForApiKey } from "./plugins/pluginStore.ts";
+import {
+  isPluginApiKey,
+  isPluginUserApiKey,
+  pluginForApiKey,
+  pluginUserGrantForApiKey,
+} from "./plugins/pluginStore.ts";
 import { isOidcOnly } from "./oidcAuth.ts";
-import type { RequestUser } from "../middleware/requestUser.ts";
+import type { RequestSession, RequestUser } from "../middleware/requestUser.ts";
 import type { UserPermissions, UserRecord } from "../db/helpers/users.ts";
 
 type RequestHeaders = Record<string, string | string[] | undefined>;
@@ -133,6 +139,17 @@ export const isProxyAuthEnabled = () => {
   return !!process.env.AUTH_PROXY_HEADER;
 };
 
+export function buildAuthCallbackUrl(
+  redirectUri: string,
+  query: Record<string, string | undefined>,
+) {
+  const url = new URL(redirectUri);
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) url.searchParams.set(key, value);
+  }
+  return url;
+}
+
 export function pruneExpired(entries: Map<string, { expiresAt: number }>, now = Date.now()) {
   for (const [key, entry] of entries) {
     if (entry.expiresAt <= now) entries.delete(key);
@@ -255,19 +272,13 @@ function isTrustedProxy(req: ClientRequest) {
 }
 
 export function buildPermissions(role: string, permissions?: UserPermissions) {
-  if (role === "admin") {
-    return {
-      accessSettings: true,
-      accessPlaylists: true,
-      addArtist: true,
-      addAlbum: true,
-      changeMonitoring: true,
-      deleteArtist: true,
-      deleteAlbum: true,
-      deleteTrack: true,
-    };
-  }
-  const resolved = { ...userOps.getDefaultPermissions(), ...permissions };
+  if (role === "admin") return { ...ADMIN_PERMISSIONS };
+  const resolved = {
+    ...userOps.getDefaultPermissions(),
+    accessPlaylists: permissions?.accessPlaylists === true,
+    accessFlows: hasPermission({ permissions }, "accessFlows"),
+    ...permissions,
+  };
   return { ...resolved, accessSettings: false };
 }
 
@@ -284,16 +295,9 @@ export function toResolvedUser(user: ResolvableUser | null) {
   };
 }
 
-const toSessionUser = (session: ReturnType<typeof getSessionByToken>) => {
-  if (!session?.user) return null;
-  const baseUser = session.user;
-  return {
-    id: baseUser.id,
-    username: baseUser.username,
-    role: baseUser.role,
-    permissions: buildPermissions(baseUser.role, baseUser.permissions),
-  };
-};
+function authenticatedUser({ id, username, role, permissions }: RequestUser) {
+  return { id, username, role, permissions: buildPermissions(role, permissions) };
+}
 
 const getBearerToken = (authorization: string | undefined) => {
   const authHeader = String(authorization || "");
@@ -302,8 +306,11 @@ const getBearerToken = (authorization: string | undefined) => {
   return token || null;
 };
 
-export function isRecentlyAuthenticated(authorization: string | undefined, maxAgeMinutes = 15) {
-  const session = getSessionByToken(getBearerToken(authorization));
+export function isRecentlyAuthenticated(
+  authorization: string | undefined,
+  maxAgeMinutes = 15,
+  session: RequestSession | null = getSessionByToken(getBearerToken(authorization)),
+) {
   if (!session) return false;
   return Date.now() - session.reauthenticatedAt <= maxAgeMinutes * 60 * 1000;
 }
@@ -323,7 +330,8 @@ export function getUnauthorizedDetails(authorization: string | undefined) {
 
 export const resolveSessionUserFromToken = (token: unknown) => {
   if (!token) return null;
-  return toSessionUser(getSessionByToken(token));
+  const session = getSessionByToken(token);
+  return session ? authenticatedUser(session.user) : null;
 };
 
 function extractIncomingApiKey(req: CredentialRequest) {
@@ -345,21 +353,59 @@ export function resolveUserFromApiKey(apiKey: string) {
   return user?.status === "active" ? toResolvedUser(user) : null;
 }
 
-function resolveApiKeyUser(req: CredentialRequest) {
+function buildPluginScopedUser(
+  user: NonNullable<ReturnType<typeof userOps.getUserById>>,
+): RequestUser {
+  const basePermissions = buildPermissions(user.role, user.permissions);
+  return {
+    id: user.id,
+    username: user.username,
+    role: "user",
+    permissions: {
+      ...basePermissions,
+      accessSettings: false,
+    },
+    status: user.status || "active",
+    isProtected: !!user.isProtected,
+    roleSource: user.roleSource || "local",
+  };
+}
+
+function resolveApiKeyAuth(req: CredentialRequest): ResolvedRequestAuth | null {
   const incoming = extractIncomingApiKey(req);
   if (!incoming) return null;
+  if (isPluginUserApiKey(incoming)) {
+    const grant = pluginUserGrantForApiKey(incoming);
+    if (!grant) return null;
+    const user = userOps.getUserById(grant.userId);
+    if (!user || user.status !== "active") return null;
+    return {
+      user: buildPluginScopedUser(user),
+      pluginAuth: {
+        pluginId: grant.pluginId,
+        mode: "user",
+        scope: grant.scope,
+      },
+    };
+  }
   if (isPluginApiKey(incoming)) {
     const pluginId = pluginForApiKey(incoming);
-    return pluginId ? buildSystemAdminUser(`plugin:${pluginId}`) : null;
+    return pluginId
+      ? {
+          user: buildSystemAdminUser(`plugin:${pluginId}`),
+          pluginAuth: { pluginId, mode: "admin", scope: "act" },
+        }
+      : null;
   }
   try {
     if (safeCompare(incoming, getApiKey())) {
-      return buildSystemAdminUser("api");
+      return { user: buildSystemAdminUser("api") };
     }
   } catch {
     return null;
   }
-  return resolveUserFromApiKey(incoming);
+  const user = resolveUserFromApiKey(incoming);
+  return user ? { user } : null;
 }
 
 export const isOidcAuthEnabled = () => process.env.OIDC_ENABLED === "true";
@@ -374,26 +420,35 @@ export const isAuthRequiredByConfig = () => {
 export const getLocalNetworkBypassConfig = (settings = dbOps.getSettings()) =>
   normalizeLocalNetworkBypassSettings(settings);
 
+export type ResolvedRequestAuth = {
+  user: RequestUser;
+  session?: RequestSession;
+  pluginAuth?: import("../middleware/requestUser.ts").PluginRequestAuth;
+  localBypass?: true;
+};
+
 export function getSoleAdminUser() {
-  if (userOps.countUsers() !== 1) return null;
-  const [user] = userOps.getAllUsers();
+  const { user } = userOps.getSingleUser();
   if (user?.role !== "admin") return null;
   return user;
 }
 
-export function isRequestFromTrustedLocalSubnet(req: ClientRequest) {
+export function isRequestFromTrustedLocalSubnet(
+  req: ClientRequest,
+  knownSubnet?: net.BlockList | null,
+) {
   if (req.viaConnect || wasForwarded(req) || isCrossSite(req)) return false;
   const peer = peerAddress(req);
   if (isLoopbackIp(peer)) return true;
   if (!isPrivateIpv4(peer)) return false;
-  const subnet = inferTrustedLocalSubnet();
+  const subnet = knownSubnet === undefined ? inferTrustedLocalSubnet() : knownSubnet;
   return !!subnet && subnet.check(peer, "ipv4") && peer !== defaultGateway();
 }
 
 function getLocalNetworkBypassIneligibilityReason(
   onboardingDone: boolean,
   userCount: number,
-  soleUser: ReturnType<typeof userOps.getAllUsers>[number] | null | undefined,
+  soleUser: ReturnType<typeof userOps.getSingleUser>["user"],
   hasSubnet: boolean,
 ) {
   if (!onboardingDone) return "not_onboarded";
@@ -403,22 +458,21 @@ function getLocalNetworkBypassIneligibilityReason(
   return null;
 }
 
-export function getLocalNetworkBypassStatus(req: ClientRequest) {
-  const settings = dbOps.getSettings();
+export function getLocalNetworkBypassStatus(req: ClientRequest, settings = dbOps.getSettings()) {
   const config = getLocalNetworkBypassConfig(settings);
   const onboardingDone = settings.onboardingComplete === true;
-  const userCount = userOps.countUsers();
-  const soleUser = userCount === 1 ? userOps.getAllUsers()[0] : null;
+  const { count: userCount, user: soleUser } = userOps.getSingleUser();
   const soleAdminUser = soleUser?.role === "admin" ? soleUser : null;
+  const subnet = onboardingDone && soleAdminUser ? inferTrustedLocalSubnet() : null;
   const ineligibilityReason = getLocalNetworkBypassIneligibilityReason(
     onboardingDone,
     userCount,
     soleUser,
-    Boolean(inferTrustedLocalSubnet()),
+    Boolean(subnet),
   );
   const eligible = ineligibilityReason === null;
   const active =
-    config.enabled && eligible && isRequestFromTrustedLocalSubnet(req) && !!soleAdminUser;
+    config.enabled && eligible && isRequestFromTrustedLocalSubnet(req, subnet) && !!soleAdminUser;
 
   return {
     enabled: config.enabled,
@@ -521,6 +575,7 @@ export function resolveProxyUser(req: ProxyRequest) {
 }
 
 export function issueProxySession(req: CredentialRequest) {
+  if (req.viaConnect || !isProxyAuthEnabled()) return null;
   if (!isAuthRequiredByConfig()) return null;
   if (resolveSessionUserFromToken(getBearerToken(getHeaderValue(req, "authorization")))) {
     return null;
@@ -531,13 +586,10 @@ export function issueProxySession(req: CredentialRequest) {
 }
 
 export function resolveUser(username: string, password: string) {
-  const un = String(username || "")
-    .trim()
-    .toLowerCase();
-  const u = userOps.getUserByUsername(un);
-  if (!u || u.status !== "active" || !password) return null;
-  const storedPassword = userOps.getSubsonicPasswordById(u.id);
-  if (!storedPassword || !safeCompare(password, storedPassword)) {
+  if (!password) return null;
+  const u = userOps.getUserCredentialsByUsername(username);
+  if (!u) return null;
+  if (!u.subsonicPassword || !safeCompare(password, u.subsonicPassword)) {
     if (!verifyPassword(password, u.passwordHash)) return null;
     if (needsRehash(u.passwordHash)) {
       userOps.updateUser(u.id, {
@@ -548,59 +600,66 @@ export function resolveUser(username: string, password: string) {
       userOps.syncSubsonicPassword(u.id, password);
     }
   }
-  const perms = buildPermissions(u.role, u.permissions);
-  return {
-    id: u.id,
-    username: u.username,
-    role: u.role,
-    permissions: perms,
-  };
+  return authenticatedUser(u);
 }
 
 export function resolveSubsonicTokenUser(username: string, token: unknown, salt: unknown) {
   if (!/^[a-f\d]{32}$/i.test(String(token || "")) || !String(salt || "")) return null;
-  const normalizedUsername = String(username || "")
-    .trim()
-    .toLowerCase();
-  const user = userOps.getUserByUsername(normalizedUsername);
-  if (!user) return null;
+  const user = userOps.getUserByUsername(username);
+  if (!user || user.status !== "active") return null;
 
   const password = userOps.getSubsonicPasswordById(user.id);
   if (!password) return null;
 
   const expectedToken = createSubsonicToken(password, salt);
-  return safeCompare(expectedToken, token) ? resolveUser(normalizedUsername, password) : null;
+  return safeCompare(expectedToken, token) ? authenticatedUser(user) : null;
 }
 
 export function resolveLocalNetworkBypassUser(req: ClientRequest) {
-  const status = getLocalNetworkBypassStatus(req);
-  if (!status.active) return null;
+  const settings = dbOps.getSettings();
+  if (!getLocalNetworkBypassConfig(settings).enabled || !settings.onboardingComplete) return null;
+  const subnet = inferTrustedLocalSubnet();
+  if (!subnet || !isRequestFromTrustedLocalSubnet(req, subnet)) return null;
   const user = getSoleAdminUser();
   return user?.status === "active" ? toResolvedUser(user) : null;
 }
 
-export function resolveRequestUser(req: CredentialRequest) {
+const resolveSessionAuthFromToken = (token: unknown): ResolvedRequestAuth | null => {
+  if (!token) return null;
+  const session = getSessionByToken(token);
+  if (!session) return null;
+  return {
+    user: authenticatedUser(session.user),
+    session: {
+      user: session.user,
+      expiresAt: session.expiresAt,
+      reauthenticatedAt: session.reauthenticatedAt,
+    },
+  };
+};
+
+export function resolveRequestAuth(req: CredentialRequest): ResolvedRequestAuth | null {
   const authHeader = getHeaderValue(req, "authorization");
-  const sessionUser = resolveSessionUserFromToken(getBearerToken(authHeader));
-  if (sessionUser) return sessionUser;
+  const sessionAuth = resolveSessionAuthFromToken(getBearerToken(authHeader));
+  if (sessionAuth) return sessionAuth;
   const proxyUser = resolveProxyUser(req);
-  if (proxyUser) return proxyUser;
-  const apiKeyUser = resolveApiKeyUser(req);
-  if (apiKeyUser) return apiKeyUser;
+  if (proxyUser) return { user: proxyUser };
+  const apiKeyAuth = resolveApiKeyAuth(req);
+  if (apiKeyAuth) return apiKeyAuth;
   if (authHeader && authHeader.startsWith("Basic ") && !isOidcOnly()) {
     try {
-      const token = authHeader.substring(6);
-      const decoded = Buffer.from(token, "base64").toString("utf8");
-      const colon = decoded.indexOf(":");
-      const username = colon >= 0 ? decoded.slice(0, colon) : decoded;
-      const password = colon >= 0 ? decoded.slice(colon + 1) : "";
-      const user = resolveUser(username, password);
-      if (user) return user;
-    } catch (e) {
+      const user = resolveBasicUser(authHeader);
+      if (user) return { user };
+    } catch {
       return null;
     }
   }
-  return resolveLocalNetworkBypassUser(req);
+  const bypassUser = resolveLocalNetworkBypassUser(req);
+  return bypassUser ? { user: bypassUser, localBypass: true } : null;
+}
+
+export function resolveRequestUser(req: CredentialRequest) {
+  return resolveRequestAuth(req)?.user ?? null;
 }
 
 function pruneExpiredStreamTokens() {
@@ -650,20 +709,18 @@ function resolveBasicUser(authorization: string | undefined) {
   return resolveUser(username, password);
 }
 
-export const resolveTokenUser = (req: CredentialRequest) =>
-  resolveRequestUser(req) ||
-  resolveSessionUserFromToken(req.query?.token) ||
-  resolveBasicUser(getHeaderValue(req, "authorization")) ||
-  consumeStreamToken(req.query?.st);
+export const resolveTokenAuth = (req: CredentialRequest): ResolvedRequestAuth | null => {
+  const direct = resolveRequestAuth(req);
+  if (direct) return direct;
+  const querySession = resolveSessionAuthFromToken(req.query?.token);
+  if (querySession) return querySession;
+  const streamUser = consumeStreamToken(req.query?.st);
+  return streamUser ? { user: streamUser } : null;
+};
 
-export function hasPermission(
-  user: Pick<RequestUser, "role" | "permissions"> | null | undefined,
-  permission: string,
-) {
-  if (!user) return false;
-  if (user.role === "admin") return true;
-  return !!user.permissions[permission];
-}
+export const resolveTokenUser = (req: CredentialRequest) => resolveTokenAuth(req)?.user ?? null;
+
+export { hasPermission };
 
 export const requirePasswordStrength = (password: unknown) => {
   const raw = String(password || "");

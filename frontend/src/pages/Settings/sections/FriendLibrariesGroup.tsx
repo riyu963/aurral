@@ -15,7 +15,7 @@ import { useWebSocketChannel } from "../../../hooks/useWebSocket";
 import { friendLibrariesClient } from "../../../utils/api/clients/friendLibraries.ts";
 import { readApiError } from "../../../utils/api/errors.ts";
 import { useServerSettings } from "../SettingsProviders";
-import { SettingsGroup, SettingsNote, SettingsRow } from "../SettingsLayout";
+import { SettingsGroup, SettingsNote, SettingsRow, SettingsServiceRow } from "../SettingsLayout";
 
 const errorMessage = (error: unknown, fallback: string) => {
   const failure = readApiError(error);
@@ -145,14 +145,14 @@ function FriendLibrariesBody({
   if (!data.hubAvailable) {
     return (
       <SettingsNote>
-        Turn on aurral.org accounts in Settings &gt; Users to connect friend libraries.
+        Turn on Aurral accounts in Settings &gt; Users to connect friend libraries.
       </SettingsNote>
     );
   }
   if (!data.linked) {
     return (
       <SettingsNote>
-        Link your aurral.org account in Profile to share and connect libraries with friends.
+        Link your Aurral account in Profile to share and connect libraries with friends.
       </SettingsNote>
     );
   }
@@ -314,19 +314,39 @@ function isAtConnectShareLimit(data: FriendOverviewData | undefined) {
   return data.outgoing.length >= data.connectShareLimit;
 }
 
-export function FriendLibrariesGroup() {
+function useFriendSettings() {
   const { hasFeature } = useAuth();
   const supported = hasFeature("friendLibraries");
-  const { showError } = useServerSettings();
   const query = useFriendLibrariesOverview(supported);
   useWebSocketChannel("library", (message) => {
     if (supported && message.type === "friend_libraries_updated") void refreshFriendLibraries();
   });
+  return { supported, query };
+}
+
+export function FriendLibrariesRow() {
+  const { supported, query } = useFriendSettings();
+  if (!supported) return null;
+  const data = query.data;
+  const pending = data?.pendingIncoming.length;
+  const connected = data?.connected.length;
+  const count = connected ? `${connected} connected` : null;
+  const label = pending ? countLabel(pending, "invitation") : count;
+  return (
+    <SettingsServiceRow
+      to="library/friends"
+      name="Friend libraries"
+      status={label ? { label } : null}
+    />
+  );
+}
+
+export function FriendLibrariesGroup() {
+  const { query } = useFriendSettings();
+  const { showError } = useServerSettings();
   const [selectedFriend, setSelectedFriend] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [removing, setRemoving] = useState<RemovingShare | null>(null);
-
-  if (!supported) return null;
 
   const data = query.data;
   const eligible = data?.eligibleFriends ?? [];
@@ -393,10 +413,7 @@ export function FriendLibrariesGroup() {
 
   return (
     <>
-      <SettingsGroup
-        title="Friend libraries"
-        note="Connect friends' libraries as read-only folders to stream or copy tracks. Offline servers hide automatically."
-      >
+      <SettingsGroup note="Connect friends' libraries as read-only folders to stream or copy tracks. Offline servers hide automatically.">
         <FriendLibrariesBody
           query={query}
           busyId={busyId}

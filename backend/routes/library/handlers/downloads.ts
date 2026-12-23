@@ -1,7 +1,6 @@
 import { planLibraryAlbumResearch } from "../../../services/libraryAlbumResearchService.ts";
 import { Hono } from "hono";
 import * as v from "valibot";
-import { getDatabaseRevision } from "../../../config/db-sqlite.ts";
 import { libraryManager } from "../../../services/libraryManager.ts";
 import { noCache } from "../../../middleware/cacheHeaders.ts";
 import { requireAuth, requirePermission } from "../../../middleware/guards.ts";
@@ -9,7 +8,12 @@ import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { UUID_REGEX } from "../../../../lib/uuid.ts";
 import { logger } from "../../../services/logger.ts";
-import { requestLibraryTrack } from "../../../services/libraryTrackRequests.ts";
+import { withOwnedTracks } from "../../../services/queueTracks.ts";
+import {
+  libraryDownloadIssues,
+  requestLibraryTrack,
+} from "../../../services/libraryTrackRequests.ts";
+import { requestFastYtdlpPrepare } from "../../../services/ytdlpPrepare.ts";
 import { resolveAurralOwnedTrackJob } from "../../../services/libraryTrackResearchService.ts";
 import { playlistOperationQueue } from "../../../services/playlists/playlistOperationQueue.ts";
 import { downloadTracker } from "../../../services/downloadJobs/downloadTracker.ts";
@@ -21,36 +25,36 @@ import { asAppError } from "../../../../lib/errors.ts";
 import { isErrorStatus, isFailure } from "../../shared/errorStatus.ts";
 import { invalidateRequestsCache } from "../../requests.ts";
 
-let activeDownloadsCache: {
-  revision: string;
-  payload: {
-    albums: string[];
-    artists: string[];
-    tracks: { mbid: string | null; artistName: string; trackName: string }[];
-  };
-} | null = null;
-
-export function getActiveLibraryDownloads() {
-  const revision = getDatabaseRevision();
-  if (activeDownloadsCache && activeDownloadsCache.revision === revision) {
-    return activeDownloadsCache.payload;
-  }
+function readActiveDownloads() {
   const albums = new Set<string>();
   const artists = new Set<string>();
-  const tracks: { mbid: string | null; artistName: string; trackName: string }[] = [];
-  for (const row of downloadTracker.getActiveLibraryRefs()) {
-    tracks.push({
+  const tracks = downloadTracker.getActiveLibraryRefs().map((row) => {
+    if (row.request_group_id) {
+      if (row.album_mbid) albums.add(row.album_mbid);
+      if (row.artist_mbid) artists.add(row.artist_mbid);
+    }
+    return {
       mbid: row.track_mbid || null,
       artistName: row.artist_name,
       trackName: row.track_name,
-    });
-    if (!row.request_group_id) continue;
-    if (row.album_mbid) albums.add(row.album_mbid);
-    if (row.artist_mbid) artists.add(row.artist_mbid);
+      albumMbid: row.album_mbid,
+      albumName: row.album_name,
+      status: row.status,
+    };
+  });
+  return { albums: [...albums], artists: [...artists], tracks };
+}
+
+let activeDownloadsCache:
+  | { revision: number; payload: ReturnType<typeof readActiveDownloads> }
+  | undefined;
+
+function getActiveLibraryDownloads() {
+  const revision = downloadTracker.getRevision();
+  if (activeDownloadsCache?.revision !== revision) {
+    activeDownloadsCache = { revision, payload: readActiveDownloads() };
   }
-  const payload = { albums: [...albums], artists: [...artists], tracks };
-  activeDownloadsCache = { revision, payload };
-  return payload;
+  return activeDownloadsCache.payload;
 }
 
 const id = v.union([v.string(), v.number()]);
@@ -241,6 +245,28 @@ export default new Hono<AppEnv>()
       }
     },
   )
+  .post(
+    "/downloads/track/prepare",
+    requireAuth,
+    requirePermission("addAlbum"),
+    validate("json", trackInput),
+    (c) => {
+      const track = parseTrackDownloadInput(c.req.valid("json"));
+      if (track.artistName && track.trackName) {
+        requestFastYtdlpPrepare({
+          artistName: track.artistName,
+          trackName: track.trackName,
+          albumName: track.albumName,
+          albumMbid: track.albumMbid,
+          artistMbid: track.artistMbid,
+          trackMbid: track.trackMbid,
+          releaseMbid: track.releaseMbid,
+          durationMs: track.durationMs,
+        });
+      }
+      return c.json({ ok: true }, 202);
+    },
+  )
   .get("/downloads/status", noCache, validate("query", statusQuery), async (c) => {
     try {
       const { albumIds } = c.req.valid("query");
@@ -262,9 +288,45 @@ export default new Hono<AppEnv>()
       );
     }
   })
+  .get(
+    "/downloads/track",
+    requireAuth,
+    noCache,
+    validate(
+      "query",
+      v.object({
+        artistName: v.pipe(v.string(), v.trim(), v.nonEmpty()),
+        trackName: v.pipe(v.string(), v.trim(), v.nonEmpty()),
+        albumName: v.optional(v.string()),
+        albumMbid: v.optional(v.string()),
+        artistMbid: v.optional(v.string()),
+        trackMbid: v.optional(v.string()),
+        durationMs: v.optional(v.pipe(v.string(), v.digits(), v.toNumber())),
+      }),
+    ),
+    (c) => {
+      const [track] = withOwnedTracks([c.req.valid("query")]);
+      return c.json({ owned: track?.owned ?? null });
+    },
+  )
+  .get("/downloads/state", requireAuth, noCache, (c) =>
+    c.json({ ...getActiveLibraryDownloads(), issues: libraryDownloadIssues(c.var.user) }),
+  )
   .get("/downloads/active", noCache, (c) => {
     try {
-      return c.json(getActiveLibraryDownloads(), 200);
+      const { albums, artists, tracks } = getActiveLibraryDownloads();
+      return c.json(
+        {
+          albums,
+          artists,
+          tracks: tracks.map(({ mbid, artistName, trackName }) => ({
+            mbid,
+            artistName,
+            trackName,
+          })),
+        },
+        200,
+      );
     } catch (error) {
       return c.json(
         { error: "Failed to fetch active downloads", message: asAppError(error)?.message },

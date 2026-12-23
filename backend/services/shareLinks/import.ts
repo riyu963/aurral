@@ -1,7 +1,7 @@
+import { hasPermission } from "../../../lib/permissions.ts";
 import { randomUUID } from "node:crypto";
 import { staticPlaylistJobs } from "../playlists/playlistJobs.ts";
 import { db } from "../../config/db-sqlite.ts";
-import type { LibraryTracksRow } from "../../db/rows.ts";
 import {
   findSharedTrack,
   parseShareManifest,
@@ -120,23 +120,19 @@ function saveTrack(track: SharedTrack) {
         track.trackNumber || 0,
         track.title,
       );
-  const existing = db
-    .prepare<[string | null], Pick<LibraryTracksRow, "monitored">>(
-      "SELECT monitored FROM library_tracks WHERE identity_key = ?",
-    )
-    .get(identityKey);
   const saved = upsertLibraryTrack({
     identityKey,
     mbid: track.trackMbid,
     title: track.title,
     artistName: track.artistName,
-    monitored: existing?.monitored === 1,
+    monitored: false,
   });
   linkLibraryAlbumTrack({
     albumId: album.id,
     trackId: saved.id,
     trackNumber: track.trackNumber || 0,
     discNumber: track.discNumber,
+    monitored: false,
     keepPosition: true,
   });
   return { artist, album, track: saved };
@@ -389,11 +385,19 @@ async function loadRemoteShareIfNeeded(includeFiles: boolean, url: unknown) {
   return remote;
 }
 
+export function shareImportPermission(kind: string) {
+  if (kind === "playlist") return "accessPlaylists";
+  if (kind === "artist") return "addArtist";
+  return "addAlbum";
+}
+
 export async function importShare(payload: Record<string, unknown>) {
   const manifest = parseShareManifest(payload.manifest);
   const owner = userOps.getUserById(Number(payload.ownerUserId));
   if (!manifest || owner?.status !== "active") return { skipped: true };
   const includeFiles = payload.includeFiles === true;
+  if (includeFiles && !hasPermission(owner, "addAlbum")) return { skipped: true };
+  if (!hasPermission(owner, shareImportPermission(manifest.kind))) return { skipped: true };
   const remote = await loadRemoteShareIfNeeded(includeFiles, payload.url);
   const playlistId = manifest.kind === "playlist" ? String(payload.playlistId) : null;
   const existingPlaylist = playlistId ? flowPlaylistConfig.getStaticPlaylist(playlistId) : null;

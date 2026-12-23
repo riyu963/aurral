@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router";
 import { DotLoader } from "../../components/DotLoader";
-import { SkeletonReleaseCard, SkeletonStatus, SkeletonText } from "../../components/Skeletons";
+import { SkeletonMusicCard, SkeletonStatus, SkeletonText } from "../../components/Skeletons";
 import {
   ArrowDown,
   ArrowUp,
@@ -10,21 +10,14 @@ import {
   CornerUpLeft,
   LayoutGrid,
   List,
-  Music,
   Search,
   AlertCircle,
 } from "../../components/icons";
 import { useActiveDownloads } from "../../hooks/useActiveDownloads";
 import PillToggle from "../../components/PillToggle";
-import { ArtistReleaseCard, ReleaseMeta } from "./components/ArtistReleaseCard";
-import { ReleaseMetric } from "./components/ReleaseMetric";
-import ReleaseStatusCheck from "./components/ReleaseStatusCheck";
-import AddActionButton from "../../components/AddActionButton";
-import ReleaseWaitBadge from "../../components/ReleaseWaitBadge";
-import { ReleaseCoverImage } from "../../components/ReleaseCoverImage";
-import { OptionalLink } from "../../components/RouteLink";
-import Tooltip from "../../components/Tooltip";
-import { getAlbumAddAction } from "../../utils/albumAddAction";
+import { PopupBackdrop } from "../../components/PopupBackdrop";
+import { ArtistReleaseCard } from "./components/ArtistReleaseCard";
+import { useCatalogPlayback } from "../../hooks/useCatalogPlayback";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 import { useAuth } from "../../contexts/AuthContext";
 import { useToast } from "../../contexts/ToastContext";
@@ -32,11 +25,9 @@ import { useDocumentTitle } from "../../hooks/useDocumentTitle";
 import { useArtistDetails } from "./hooks/useArtistDetails";
 import { useArtistRouteState } from "./hooks/useArtistRouteState.ts";
 import { useArtistDetailsLibrary } from "./hooks/useArtistDetailsLibrary";
-import { getReleaseGroupLink } from "../../utils/searchNavigation";
 import { artistArchiveQueryOptions } from "../../utils/api/endpoints/artists.ts";
 import {
   getCoverImage,
-  getReleaseGroupCoverUrl,
   getReleaseMetric,
   getReleaseTypeLabel,
   readReleaseListViewMode,
@@ -46,16 +37,15 @@ import {
   matchesDiscographyTab,
   matchesReleaseGroupSearch,
   matchesReleaseGroupTab,
+  releasePageOptions,
 } from "./releaseFilters.ts";
 import type { LibraryReleaseGroup, ReleaseGroup, ReleaseListViewMode } from "./utils";
-import { albumPath } from "../../../../lib/albumPath.ts";
 import TooltipButton from "../../components/TooltipButton";
 import StatePanel from "../../components/StatePanel";
 import Pagination from "../../components/Pagination";
 import { useClampPage, usePageParam } from "../../hooks/usePageParam.ts";
+import { pageSizeParams } from "../../utils/pagination.ts";
 import "./ArtistDetailsPage.css";
-
-const RELEASE_PAGE_SIZE = 24;
 
 const sortOptions = [
   { value: "date", label: "Date", defaultDirection: "desc" },
@@ -127,140 +117,13 @@ function nextSortDirection(
   return sortDirection === "asc" ? "desc" : "asc";
 }
 
-type ReleaseItemLink = ReturnType<typeof getReleaseGroupLink> | { to: string };
-
-function ReleaseListRowStatus({
-  status,
-  releaseDate,
-  canAddAlbum,
-  albumBusy,
-  onDownload,
-}: {
-  status: ReturnType<ReturnType<typeof useArtistDetailsLibrary>["getAlbumStatus"]>;
-  releaseDate?: string | null;
-  canAddAlbum: boolean;
-  albumBusy: boolean;
-  onDownload: () => void;
-}) {
-  if (status?.status === "available" || status?.status === "added") {
-    return <ReleaseStatusCheck partial={status.partial} />;
-  }
-  if (status?.status === "waiting") {
-    return <ReleaseWaitBadge releaseDate={releaseDate} />;
-  }
-  if (!canAddAlbum) return null;
-  return (
-    <div>
-      <AddActionButton
-        {...getAlbumAddAction({ releaseDate })}
-        onAdd={onDownload}
-        isLoading={albumBusy}
-        loadingLabel="Downloading"
-        disabled={albumBusy}
-      />
-    </div>
-  );
-}
-
-function ReleaseListItem({
-  releaseGroup,
-  viewMode,
-  isAppearsOn,
-  artistCoverImage,
-  canAddAlbum,
-  library,
-  isAlbumDownloading,
-  releaseLink,
-}: {
-  releaseGroup: LibraryReleaseGroup;
-  viewMode: ReleaseListViewMode;
-  isAppearsOn: boolean;
-  artistCoverImage: string | null | undefined;
-  canAddAlbum: boolean;
-  library: ReturnType<typeof useArtistDetailsLibrary>;
-  isAlbumDownloading: (id: string) => boolean;
-  releaseLink: (releaseGroup: LibraryReleaseGroup, coverUrl: string) => ReleaseItemLink;
-}) {
-  const status = library.getAlbumStatus(releaseGroup.id);
-  const metric = getReleaseMetric(releaseGroup);
-  const cover = getReleaseGroupCoverUrl(releaseGroup);
-  const albumBusy =
-    library.requestingAlbum === releaseGroup.id || isAlbumDownloading(releaseGroup.id);
-  const releaseTypeLabel = getReleaseTypeLabel(releaseGroup);
-  const artistCredit = isAppearsOn ? releaseGroup["artist-credit"]?.[0]?.name || "" : "";
-  const link = releaseLink(releaseGroup, cover || artistCoverImage || "");
-  const onDownload = () => library.handleRequestAlbum(releaseGroup.id, releaseGroup.title ?? "");
-
-  if (viewMode === "list") {
-    return (
-      <div className="artist-release-list-item">
-        <div className="artist-media-cell artist-list-cover">
-          <ReleaseCoverImage
-            src={cover}
-            fallback={artistCoverImage}
-            alt=""
-            loading="lazy"
-            placeholder={
-              <div className="artist-media-placeholder">
-                <Music className="artist-icon-md" />
-              </div>
-            }
-          />
-        </div>
-        <OptionalLink link={link} className="artist-min-0 card-link">
-          <h2 className="artist-release-card__title artist-truncate">{releaseGroup.title}</h2>
-          <p className="artist-release-card__meta artist-truncate">
-            <ReleaseMeta
-              releaseGroup={releaseGroup}
-              credit={artistCredit}
-              type={releaseTypeLabel}
-            />
-          </p>
-        </OptionalLink>
-        <div className="artist-row-actions">
-          {metric.label && (
-            <Tooltip content={metric.title}>
-              <span className="artist-release-card__metric artist-hidden-mobile">
-                <ReleaseMetric metric={metric} />
-              </span>
-            </Tooltip>
-          )}
-          <ReleaseListRowStatus
-            status={status}
-            releaseDate={releaseGroup["first-release-date"]}
-            canAddAlbum={canAddAlbum}
-            albumBusy={albumBusy}
-            onDownload={onDownload}
-          />
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <ArtistReleaseCard
-      releaseGroup={releaseGroup}
-      coverUrl={cover}
-      fallbackCoverUrl={artistCoverImage}
-      link={link}
-      credit={artistCredit}
-      type={releaseTypeLabel}
-      status={status}
-      busy={albumBusy}
-      onDownload={canAddAlbum ? onDownload : null}
-      metric={metric}
-      headingLevel="h2"
-    />
-  );
-}
-
 function ReleaseListToolbar({
-  toolbarRef,
   noun,
   sortKey,
   sortDirection,
   sortMenuOpen,
   onToggleSortMenu,
+  onCloseSortMenu,
   onSelectSortOption,
   searchTerm,
   searchLabel,
@@ -269,12 +132,12 @@ function ReleaseListToolbar({
   viewMode,
   onViewModeChange,
 }: {
-  toolbarRef: React.RefObject<HTMLDivElement | null>;
   noun: string;
   sortKey: SortKey;
   sortDirection: SortDirection;
   sortMenuOpen: boolean;
   onToggleSortMenu: () => void;
+  onCloseSortMenu: () => void;
   onSelectSortOption: (option: (typeof sortOptions)[number]) => void;
   searchTerm: string;
   searchLabel: string;
@@ -283,13 +146,15 @@ function ReleaseListToolbar({
   viewMode: ReleaseListViewMode;
   onViewModeChange: (mode: ReleaseListViewMode) => void;
 }) {
+  const sortTriggerRef = useRef<HTMLButtonElement>(null);
   const selectedSort = sortOptions.find((option) => option.value === sortKey) || sortOptions[0];
   const SortDirectionIcon = sortDirection === "asc" ? ArrowUp : ArrowDown;
   return (
-    <div ref={toolbarRef} className="library-page__toolbar global-search">
+    <div className="library-page__toolbar global-search">
       <div className="global-search__box">
         <div className="global-search__scope-wrap">
           <button
+            ref={sortTriggerRef}
             type="button"
             onClick={onToggleSortMenu}
             className={`global-search__scope-button library-page__sort-button${sortMenuOpen ? " is-open" : ""}`}
@@ -306,29 +171,32 @@ function ReleaseListToolbar({
           </button>
 
           {sortMenuOpen && (
-            <div
-              id="artist-release-sort-menu"
-              className="artist-options-menu library-page__sort-menu"
-              role="listbox"
-              aria-label={`${noun} sort options`}
-            >
-              {sortOptions.map((option) => {
-                const active = sortKey === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    onClick={() => onSelectSortOption(option)}
-                    className={`artist-menu-item${active ? " is-active" : ""}`}
-                    role="option"
-                    aria-selected={active}
-                  >
-                    <span>{option.label}</span>
-                    <span>{active && <SortDirectionIcon className="artist-icon-xs" />}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <>
+              <PopupBackdrop onClose={onCloseSortMenu} returnFocusTo={sortTriggerRef} />
+              <div
+                id="artist-release-sort-menu"
+                className="artist-options-menu library-page__sort-menu"
+                role="listbox"
+                aria-label={`${noun} sort options`}
+              >
+                {sortOptions.map((option) => {
+                  const active = sortKey === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => onSelectSortOption(option)}
+                      className={`artist-menu-item${active ? " is-active" : ""}`}
+                      role="option"
+                      aria-selected={active}
+                    >
+                      <span>{option.label}</span>
+                      <span>{active && <SortDirectionIcon className="artist-icon-xs" />}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
           )}
         </div>
 
@@ -477,7 +345,7 @@ function ReleaseListGrid({
   canAddAlbum,
   library,
   isAlbumDownloading,
-  releaseLink,
+  albumArtist,
 }: {
   awaitingReleases: boolean;
   archiveTab: boolean;
@@ -491,14 +359,15 @@ function ReleaseListGrid({
   canAddAlbum: boolean;
   library: ReturnType<typeof useArtistDetailsLibrary>;
   isAlbumDownloading: (id: string) => boolean;
-  releaseLink: (releaseGroup: LibraryReleaseGroup, coverUrl: string) => ReleaseItemLink;
+  albumArtist: { id?: string; name: string };
 }) {
+  const playbackFor = useCatalogPlayback();
   if (awaitingReleases && viewMode === "grid") {
     return (
       <SkeletonStatus label={isAppearsOn ? "Loading appearances" : "Loading releases"}>
-        <div className="artist-albums-grid">
+        <div className="catalog-grid artist-albums-grid">
           {Array.from({ length: 14 }, (_, index) => (
-            <SkeletonReleaseCard key={index} index={index} />
+            <SkeletonMusicCard kind="album" key={index} index={index} />
           ))}
         </div>
       </SkeletonStatus>
@@ -512,18 +381,27 @@ function ReleaseListGrid({
     );
   }
   return (
-    <div className={viewMode === "grid" ? "artist-albums-grid" : "artist-release-list"}>
+    <div
+      className={viewMode === "grid" ? "catalog-grid artist-albums-grid" : "artist-release-list"}
+    >
       {renderedReleaseGroups.map((releaseGroup) => (
-        <ReleaseListItem
+        <ArtistReleaseCard
           key={releaseGroup.id}
           releaseGroup={releaseGroup}
-          viewMode={viewMode}
-          isAppearsOn={isAppearsOn}
-          artistCoverImage={artistCoverImage}
-          canAddAlbum={canAddAlbum}
-          library={library}
-          isAlbumDownloading={isAlbumDownloading}
-          releaseLink={releaseLink}
+          artist={albumArtist}
+          row={viewMode === "list"}
+          playbackFor={playbackFor}
+          fallbackCoverUrl={artistCoverImage}
+          credit={isAppearsOn ? releaseGroup["artist-credit"]?.[0]?.name : null}
+          type={getReleaseTypeLabel(releaseGroup)}
+          status={library.getAlbumStatus(releaseGroup.id)}
+          busy={library.requestingAlbum === releaseGroup.id || isAlbumDownloading(releaseGroup.id)}
+          onDownload={
+            canAddAlbum
+              ? () => library.handleRequestAlbum(releaseGroup.id, releaseGroup.title ?? "")
+              : null
+          }
+          metric={getReleaseMetric(releaseGroup)}
         />
       ))}
     </div>
@@ -546,13 +424,15 @@ function ReleaseListBody({
   canAddAlbum,
   library,
   isAlbumDownloading,
-  releaseLink,
+  albumArtist,
   needsMoreAppearances,
   loadingMoreAppearances,
   page,
   pageCount,
+  pageOptions,
   hasMoreAppearances,
   onChangePage,
+  onChangePageSize,
 }: {
   archiveTab: boolean;
   archiveError: boolean;
@@ -569,13 +449,15 @@ function ReleaseListBody({
   canAddAlbum: boolean;
   library: ReturnType<typeof useArtistDetailsLibrary>;
   isAlbumDownloading: (id: string) => boolean;
-  releaseLink: (releaseGroup: LibraryReleaseGroup, coverUrl: string) => ReleaseItemLink;
+  albumArtist: { id?: string; name: string };
   needsMoreAppearances: boolean;
   loadingMoreAppearances: boolean;
   page: number;
   pageCount: number;
+  pageOptions: ReturnType<typeof releasePageOptions>;
   hasMoreAppearances: boolean;
   onChangePage: (next: number) => void;
+  onChangePageSize: (size: number) => void;
 }) {
   if (archiveTab && archiveError) {
     return (
@@ -610,7 +492,7 @@ function ReleaseListBody({
         canAddAlbum={canAddAlbum}
         library={library}
         isAlbumDownloading={isAlbumDownloading}
-        releaseLink={releaseLink}
+        albumArtist={albumArtist}
       />
       {needsMoreAppearances || loadingMoreAppearances ? (
         <div className="artist-loading">
@@ -623,6 +505,15 @@ function ReleaseListBody({
           hasMore={hasMoreAppearances}
           label={`${isAppearsOn ? "Appearance" : "Release"} pages`}
           onChange={onChangePage}
+          numbered={
+            hasMoreAppearances || total > pageOptions.pageSizes[0]
+              ? {
+                  total: hasMoreAppearances ? null : total,
+                  ...pageOptions,
+                  onPageSize: onChangePageSize,
+                }
+              : undefined
+          }
         />
       )}
     </>
@@ -638,6 +529,7 @@ function useReleaseListQueryParams(state: unknown) {
   const sortParam = searchParams.get("sort");
   const sortOption = sortOptions.find((option) => option.value === sortParam) ?? sortOptions[0];
   const sortKey: SortKey = sortOption.value;
+  const requestedSize = Number(searchParams.get("size"));
   const directionParam = searchParams.get("dir");
   const sortDirection: SortDirection =
     directionParam === "asc" || directionParam === "desc"
@@ -664,6 +556,7 @@ function useReleaseListQueryParams(state: unknown) {
     searchTerm,
     sortKey,
     sortDirection,
+    requestedSize,
     updateFilters,
   };
 }
@@ -674,6 +567,7 @@ function useArtistArchiveTabQuery({
   loadingReleases,
   searchTerm,
   pageIndex,
+  pageSize,
   sortKey,
   sortDirection,
 }: {
@@ -682,6 +576,7 @@ function useArtistArchiveTabQuery({
   loadingReleases: boolean;
   searchTerm: string;
   pageIndex: number;
+  pageSize: number;
   sortKey: SortKey;
   sortDirection: SortDirection;
 }) {
@@ -692,6 +587,7 @@ function useArtistArchiveTabQuery({
     ...artistArchiveQueryOptions(artistId ?? "", {
       q: debouncedArchiveSearch,
       page: pageIndex,
+      size: pageSize,
       sort: sortKey,
       dir: sortDirection,
     }),
@@ -702,30 +598,6 @@ function useArtistArchiveTabQuery({
     archiveData: archiveSearchReady ? archive.data : undefined,
     archiveError: archiveSearchReady && archive.isError,
   };
-}
-
-function useSortMenuDismiss(
-  sortMenuOpen: boolean,
-  toolbarRef: React.RefObject<HTMLDivElement | null>,
-  setSortMenuOpen: (open: boolean) => void,
-) {
-  useEffect(() => {
-    if (!sortMenuOpen) return undefined;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Node ? event.target : null;
-      if (toolbarRef.current?.contains(target)) return;
-      setSortMenuOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSortMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [setSortMenuOpen, sortMenuOpen, toolbarRef]);
 }
 
 function filterAndSortReleaseGroups({
@@ -773,6 +645,7 @@ function useAppearancesPagination({
   archiveLoaded,
   filteredCount,
   pageIndex,
+  pageSize,
   pageCount,
   releaseGroupCount,
   setPageIndex,
@@ -786,6 +659,7 @@ function useAppearancesPagination({
   archiveLoaded: boolean;
   filteredCount: number;
   pageIndex: number;
+  pageSize: number;
   pageCount: number;
   releaseGroupCount: number;
   setPageIndex: (page: number) => void;
@@ -797,7 +671,7 @@ function useAppearancesPagination({
   const needsMoreAppearances = [
     hasMoreAppearances,
     !appearsOn.isFetchNextPageError,
-    filteredCount < pageIndex * RELEASE_PAGE_SIZE,
+    filteredCount < pageIndex * pageSize,
   ].every(Boolean);
   const clampReady = [
     listSettled,
@@ -833,9 +707,9 @@ function useAppearancesPagination({
   ]);
 
   const changePage = async (next: number) => {
-    if (hasMoreAppearances && filteredCount < next * RELEASE_PAGE_SIZE) {
+    if (hasMoreAppearances && filteredCount < next * pageSize) {
       const loaded = await fetchMoreAppearances();
-      if (!loaded || filteredCount < pageIndex * RELEASE_PAGE_SIZE) return;
+      if (!loaded || filteredCount < pageIndex * pageSize) return;
     }
     setPageIndex(next);
   };
@@ -858,11 +732,13 @@ function resolveReleasePageMetrics({
   archiveData,
   filteredReleaseGroups,
   pageIndex,
+  pageSize,
 }: {
   archiveTab: boolean;
   archiveData: { total: number; pageCount: number; items: LibraryReleaseGroup[] } | undefined;
   filteredReleaseGroups: LibraryReleaseGroup[];
   pageIndex: number;
+  pageSize: number;
 }) {
   if (archiveTab) {
     return {
@@ -874,10 +750,10 @@ function resolveReleasePageMetrics({
   const total = filteredReleaseGroups.length;
   return {
     total,
-    pageCount: Math.ceil(total / RELEASE_PAGE_SIZE),
+    pageCount: Math.ceil(total / pageSize),
     renderedReleaseGroups: filteredReleaseGroups.slice(
-      (pageIndex - 1) * RELEASE_PAGE_SIZE,
-      pageIndex * RELEASE_PAGE_SIZE,
+      (pageIndex - 1) * pageSize,
+      pageIndex * pageSize,
     ),
   };
 }
@@ -896,6 +772,7 @@ function useReleaseListData({
   sortKey,
   sortDirection,
   pageIndex,
+  requestedSize,
   setPageIndex,
 }: {
   isAppearsOn: boolean;
@@ -911,6 +788,7 @@ function useReleaseListData({
   sortKey: SortKey;
   sortDirection: SortDirection;
   pageIndex: number;
+  requestedSize: number;
   setPageIndex: (page: number) => void;
 }) {
   const hasArchive = artist?.hasArchive;
@@ -922,12 +800,19 @@ function useReleaseListData({
     defaultTab,
   });
   const archiveTab = selectedTab === "archive";
+  const { hasFeature } = useAuth();
+  const pageOptions = releasePageOptions(
+    requestedSize,
+    !archiveTab || hasFeature("artistArchivePageSize"),
+  );
+  const { pageSize } = pageOptions;
   const { archive, archiveData, archiveError } = useArtistArchiveTabQuery({
     archiveTab,
     artistId: artist?.id,
     loadingReleases,
     searchTerm,
     pageIndex,
+    pageSize,
     sortKey,
     sortDirection,
   });
@@ -971,6 +856,7 @@ function useReleaseListData({
     archiveData,
     filteredReleaseGroups,
     pageIndex,
+    pageSize,
   });
   const pagination = useAppearancesPagination({
     isAppearsOn,
@@ -982,6 +868,7 @@ function useReleaseListData({
     archiveLoaded: Boolean(archiveData),
     filteredCount: filteredReleaseGroups.length,
     pageIndex,
+    pageSize,
     pageCount,
     releaseGroupCount: releaseGroups.length,
     setPageIndex,
@@ -999,6 +886,7 @@ function useReleaseListData({
     showOtherReleases,
     total,
     pageCount,
+    pageOptions,
     renderedReleaseGroups,
     ...pagination,
   };
@@ -1009,22 +897,6 @@ function releaseListCopy(isAppearsOn: boolean) {
     noun: isAppearsOn ? "appearance" : "release",
     searchLabel: isAppearsOn ? "Search appearances" : "Search releases",
   };
-}
-
-function buildArtistReleaseLink(
-  releaseGroup: LibraryReleaseGroup,
-  coverUrl: string,
-  mbid: string | undefined,
-  artistDisplayName: string,
-): ReleaseItemLink {
-  if (releaseGroup.libraryAlbumId) {
-    return { to: albumPath(releaseGroup.libraryAlbumId) };
-  }
-  return getReleaseGroupLink(releaseGroup, {
-    artistMbid: mbid,
-    artistName: artistDisplayName,
-    coverUrl,
-  });
 }
 
 function resolveReleaseListPage(
@@ -1043,12 +915,18 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
   const { showSuccess, showError, showInfo } = useToast();
   const { isAlbumDownloading } = useActiveDownloads();
   const { hasPermission } = useAuth();
-  const { requestedTab, otherReleasesParam, searchTerm, sortKey, sortDirection, updateFilters } =
-    useReleaseListQueryParams(state);
+  const {
+    requestedTab,
+    otherReleasesParam,
+    searchTerm,
+    sortKey,
+    sortDirection,
+    requestedSize,
+    updateFilters,
+  } = useReleaseListQueryParams(state);
   const [viewMode, setViewMode] = useState(() => readReleaseListViewMode());
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [pageIndex, setPageIndex] = usePageParam();
-  const toolbarRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLButtonElement>(null);
   const canAddAlbum = hasPermission("addAlbum");
 
@@ -1077,6 +955,7 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
     sortKey,
     sortDirection,
     pageIndex,
+    requestedSize,
     setPageIndex,
   });
 
@@ -1084,7 +963,6 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
   useEffect(() => {
     activeTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [artistId, listData.selectedTab]);
-  useSortMenuDismiss(sortMenuOpen, toolbarRef, setSortMenuOpen);
 
   const artistCoverImage = getCoverImage(coverImages);
   const artistDisplayName = artist?.name || artistNameFromNav;
@@ -1095,6 +973,21 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
     writeReleaseListViewMode(next);
   };
 
+  const currentPage = resolveReleaseListPage(
+    listData.archiveTab,
+    listData.archiveData?.page,
+    pageIndex,
+  );
+
+  const handlePageSizeChange = (size: number) => {
+    const { pageSize, pageSizes } = listData.pageOptions;
+    const { size: nextSize, page } = pageSizeParams(currentPage, pageSize, size, pageSizes[0]);
+    updateFilters({
+      size: nextSize ? String(nextSize) : null,
+      page: page ? String(page) : null,
+    });
+  };
+
   const handleSortOptionClick = (option: (typeof sortOptions)[number]) => {
     updateFilters({
       sort: option.value,
@@ -1102,9 +995,6 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
     });
     setSortMenuOpen(false);
   };
-
-  const releaseLink = (releaseGroup: LibraryReleaseGroup, coverUrl: string): ReleaseItemLink =>
-    buildArtistReleaseLink(releaseGroup, coverUrl, mbid, artistDisplayName);
 
   if (error || !artist) {
     return (
@@ -1118,11 +1008,6 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
   }
 
   const { noun, searchLabel } = releaseListCopy(isAppearsOn);
-  const currentPage = resolveReleaseListPage(
-    listData.archiveTab,
-    listData.archiveData?.page,
-    pageIndex,
-  );
   const awaitingReleases = listData.loadingList && listData.renderedReleaseGroups.length === 0;
 
   return (
@@ -1142,12 +1027,12 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
 
       <div className="artist-release-page__controls artist-page-header">
         <ReleaseListToolbar
-          toolbarRef={toolbarRef}
           noun={noun}
           sortKey={sortKey}
           sortDirection={sortDirection}
           sortMenuOpen={sortMenuOpen}
           onToggleSortMenu={() => setSortMenuOpen((open) => !open)}
+          onCloseSortMenu={() => setSortMenuOpen(false)}
           onSelectSortOption={handleSortOptionClick}
           searchTerm={searchTerm}
           searchLabel={searchLabel}
@@ -1185,13 +1070,15 @@ function ArtistReleaseListPage(rawProps: { mode?: string }) {
         canAddAlbum={canAddAlbum}
         library={library}
         isAlbumDownloading={isAlbumDownloading}
-        releaseLink={releaseLink}
+        albumArtist={{ id: mbid, name: artistDisplayName }}
         needsMoreAppearances={listData.needsMoreAppearances}
         loadingMoreAppearances={listData.loadingMoreAppearances}
         page={currentPage}
         pageCount={listData.pageCount}
+        pageOptions={listData.pageOptions}
         hasMoreAppearances={listData.hasMoreAppearances}
         onChangePage={(next) => void listData.changePage(next)}
+        onChangePageSize={handlePageSizeChange}
       />
     </div>
   );

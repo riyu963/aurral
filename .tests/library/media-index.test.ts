@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 import { resumePausedServices } from "../../backend/services/apiClients/outagePause.ts";
 import { stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
@@ -22,6 +23,7 @@ import {
 } from "../../backend/services/libraryQueryService.ts";
 import {
   buildFallbackIdentityKey,
+  getLibraryAlbumsToList,
   linkLibraryAlbumTrack,
   reconcileLibraryAlbums,
   removeLibraryTrackIfNoAvailableMedia,
@@ -54,14 +56,6 @@ import {
 import { createMockHttpServer } from "../helpers/backendTestHarness.ts";
 import { writeFlacFixture as makeTrack } from "../helpers/flacFixture.ts";
 
-vi.mock("../../backend/services/apiClients/rateLimiter.ts", async (importOriginal) => {
-  const { default: createRateLimiter } =
-    await importOriginal<typeof import("../../backend/services/apiClients/rateLimiter.ts")>();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
 vi.mock("../../backend/services/metadataProviderBudget.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../backend/services/metadataProviderBudget.ts")>()),
   reserveMetadataProviderRequest: () => 0,
@@ -1406,6 +1400,214 @@ test("an album lists the edition its files come from: a bonus track of another e
   });
 });
 
+test("an album already listed is checked again only after its files change", async (t: import("vite-plus/test").TestContext) => {
+  const root = await mkdtemp(path.join(tmpdir(), "aurral-track-list-marks-"));
+  const artist = `Marked Files ${process.pid}`;
+  const artistMbid = uuid("dddddddd", 41);
+  const titles = ["One", "Two"];
+  const first = listedAlbum(artist, artistMbid, `Marked First ${process.pid}`, 410, titles);
+  const second = listedAlbum(artist, artistMbid, `Marked Second ${process.pid}`, 420, titles);
+  const third = listedAlbum(artist, artistMbid, `Marked Third ${process.pid}`, 430, titles);
+  t.onTestFinished(async () => {
+    removeArtistsNamed(artist);
+    await rm(root, { recursive: true, force: true });
+  });
+  await withReleaseGroups(
+    {
+      [first.releaseGroup]: first.group,
+      [second.releaseGroup]: second.group,
+      [third.releaseGroup]: third.group,
+    },
+    async (provider) => {
+      await first.file(root, "One");
+      await second.file(root, "One");
+      const secondTwo = await second.file(root, "Two");
+      await third.file(root, "One");
+      const scan = (changedPaths?: string[]) =>
+        scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false, changedPaths });
+      const asked = (album: { releaseGroup: string }) =>
+        provider.requests.includes(album.releaseGroup);
+      const thirdChangedElsewhere = () => {
+        db.prepare(
+          "UPDATE library_albums SET metadata_json = json_set(metadata_json, '$.trackList.for', 'changed elsewhere') WHERE title = ?",
+        ).run(`Marked Third ${process.pid}`);
+        clearMetadataProviderCaches();
+        provider.requests.length = 0;
+      };
+
+      await scan();
+      await scan();
+
+      thirdChangedElsewhere();
+      const added = await first.file(root, "Two");
+      await scan([added]);
+      assert.equal(asked(first), true);
+      assert.equal(asked(third), false);
+
+      await scan();
+      thirdChangedElsewhere();
+      await rm(added);
+      await scan([added]);
+      assert.equal(asked(first), true);
+      assert.equal(asked(third), false);
+
+      await scan();
+      thirdChangedElsewhere();
+      await makeTrack(secondTwo, {
+        ARTIST: artist,
+        ALBUMARTIST: artist,
+        ALBUM: `Marked First ${process.pid}`,
+        TITLE: "Two",
+        TRACKNUMBER: 2,
+        MUSICBRAINZ_ALBUMARTISTID: artistMbid,
+        MUSICBRAINZ_RELEASEGROUPID: first.releaseGroup,
+        MUSICBRAINZ_ALBUMID: first.releaseGroup,
+        MUSICBRAINZ_TRACKID: requireFixture(first.group.recordings.Two),
+      });
+      await scan([secondTwo]);
+      assert.equal(asked(first), true);
+      assert.equal(asked(second), true);
+      assert.equal(asked(third), false);
+    },
+  );
+});
+
+test("every change to an album's files or song links marks the album", async (t: import("vite-plus/test").TestContext) => {
+  const artist = `Marked Writes ${process.pid}`;
+  t.onTestFinished(() => {
+    removeArtistsNamed(artist);
+  });
+  const artistRow = upsertLibraryArtist({
+    identityKey: `name:marked-writes-${process.pid}`,
+    name: artist,
+    syncSearch: false,
+  });
+  const [one, two] = [510, 520].map((index) =>
+    upsertLibraryAlbum({
+      identityKey: `marked-writes-${index}-${process.pid}`,
+      artistId: artistRow.id,
+      title: `Marked Writes ${index} ${process.pid}`,
+      syncSearch: false,
+    }),
+  );
+  const track = upsertLibraryTrack({
+    identityKey: `marked-song-${process.pid}`,
+    title: `Marked Song ${process.pid}`,
+    artistName: artist,
+    syncSearch: false,
+  });
+  const ours: [number, number] = [requireValue(one).id, requireValue(two).id];
+  const marked = () =>
+    db
+      .prepare<[number, number], number>(
+        "SELECT album_id FROM library_albums_changed WHERE album_id IN (?, ?) ORDER BY album_id",
+      )
+      .pluck()
+      .all(...ours);
+  const clear = () =>
+    db.prepare("DELETE FROM library_albums_changed WHERE album_id IN (?, ?)").run(...ours);
+  const link = (albumId: number) =>
+    db
+      .prepare(
+        "INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at) VALUES (?, ?, 1, 1, 0)",
+      )
+      .run(albumId, track.id);
+  clear();
+  link(requireValue(one).id);
+  assert.deepEqual(marked(), [requireValue(one).id]);
+  db.prepare(
+    "INSERT INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at) VALUES (?, ?, 2, 1, 0)",
+  ).run(requireValue(one).id, track.id);
+  clear();
+  const file = db
+    .prepare(
+      "INSERT INTO library_media_files (track_id, album_id, source, path, size, mtime_ms, created_at, updated_at) VALUES (?, NULL, 'aurral', ?, 1, 1, 0, 0)",
+    )
+    .run(track.id, path.join(tmpdir(), `marked-${process.pid}.flac`)).lastInsertRowid;
+  assert.deepEqual(marked(), [requireValue(one).id]);
+  clear();
+  db.prepare(
+    "UPDATE library_media_files SET last_seen_scan_id = 1, updated_at = 5 WHERE id = ?",
+  ).run(file);
+  assert.deepEqual(marked(), []);
+  db.prepare("UPDATE library_media_files SET mtime_ms = 2 WHERE id = ?").run(file);
+  assert.deepEqual(marked(), [requireValue(one).id]);
+  clear();
+  link(requireValue(two).id);
+  clear();
+  db.prepare("UPDATE library_media_files SET album_id = ? WHERE id = ?").run(
+    requireValue(two).id,
+    file,
+  );
+  assert.deepEqual(marked(), [requireValue(one).id, requireValue(two).id]);
+  clear();
+  db.prepare("DELETE FROM library_tracks WHERE id = ?").run(track.id);
+  assert.deepEqual(marked(), [requireValue(one).id, requireValue(two).id]);
+});
+
+test("a change made while an album is being checked keeps its mark", async (t: import("vite-plus/test").TestContext) => {
+  const root = await mkdtemp(path.join(tmpdir(), "aurral-track-list-race-"));
+  const artist = `Marked Race ${process.pid}`;
+  const title = `Marked Race ${process.pid}`;
+  const album = listedAlbum(artist, uuid("dddddddd", 44), title, 440, ["One"]);
+  t.onTestFinished(async () => {
+    removeArtistsNamed(artist);
+    await rm(root, { recursive: true, force: true });
+  });
+  await withReleaseGroups({ [album.releaseGroup]: album.group }, async () => {
+    await album.file(root, "One");
+    await scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+    await scanConfiguredLibrary({ musicRoot: root, includeReadOnly: false });
+    const albumId = requireValue(
+      db
+        .prepare<[string], number>("SELECT id FROM library_albums WHERE title = ?")
+        .pluck()
+        .get(title),
+    );
+    const touch = () =>
+      db
+        .prepare("UPDATE library_album_tracks SET album_id = album_id WHERE album_id = ?")
+        .run(albumId);
+    const versions = () =>
+      db
+        .prepare<[number], number>("SELECT version FROM library_albums_changed WHERE album_id = ?")
+        .pluck()
+        .all(albumId);
+    assert.deepEqual(versions(), []);
+
+    touch();
+    const [read] = versions();
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation((source: string) => {
+      if (source.startsWith("DELETE FROM library_albums_changed")) touch();
+      return prepare(source);
+    });
+    try {
+      assert.deepEqual(getLibraryAlbumsToList(), []);
+    } finally {
+      spy.mockRestore();
+    }
+    const [kept] = versions();
+    assert.equal(versions().length, 1);
+    assert.equal(requireValue(kept) > requireValue(read), true);
+
+    assert.deepEqual(getLibraryAlbumsToList(), []);
+    assert.deepEqual(versions(), []);
+
+    touch();
+    const [stale] = versions();
+    db.prepare("DELETE FROM library_albums_changed WHERE album_id = ?").run(albumId);
+    touch();
+    db.prepare("DELETE FROM library_albums_changed WHERE album_id = ? AND version = ?").run(
+      albumId,
+      requireValue(stale),
+    );
+    const [newer] = versions();
+    assert.equal(versions().length, 1);
+    assert.equal(requireValue(newer) > requireValue(stale), true);
+  });
+});
+
 test("an edition someone chooses stays the album's through rescans, and choosing another drops the songs only the first listed unless they have files", async (t: import("vite-plus/test").TestContext) => {
   const root = await mkdtemp(path.join(tmpdir(), "aurral-chosen-edition-"));
   const artist = `Chosen Edition ${process.pid}`;
@@ -1448,6 +1650,27 @@ test("an edition someone chooses stays the album's through rescans, and choosing
     });
     const chosen = [...have, ["Extra", "missing"]];
     assert.deepEqual(albumListing(`${title} (Deluxe)`), chosen);
+    assert.equal(
+      db
+        .prepare<[number], number>(
+          "SELECT COALESCE(json_extract(metadata_json, '$.trackListComplete'), 0) FROM library_albums WHERE id = ?",
+        )
+        .pluck()
+        .get(albumId),
+      0,
+    );
+    assert.equal(
+      db
+        .prepare<[number, string], number>(
+          `SELECT link.monitored
+           FROM library_album_tracks AS link
+           JOIN library_tracks AS track ON track.id = link.track_id
+           WHERE link.album_id = ? AND track.title = ?`,
+        )
+        .pluck()
+        .get(albumId, "Extra"),
+      0,
+    );
     await scan();
     assert.deepEqual(albumListing(`${title} (Deluxe)`), chosen);
 
@@ -3254,25 +3477,7 @@ test("scanMusicRoot applies trusted job metadata when file tags omit identities"
         trackName: "Track",
       }),
     });
-    const indexed = db
-      .prepare<
-        unknown[],
-        {
-          artistMbid: Rows.LibraryArtistsRow["mbid"];
-          releaseGroupMbid: Rows.LibraryAlbumsRow["release_group_mbid"];
-          trackMbid: Rows.LibraryTracksRow["mbid"];
-        }
-      >(
-        `SELECT artist.mbid AS artistMbid, album.release_group_mbid AS releaseGroupMbid,
-        track.mbid AS trackMbid
-       FROM library_media_files AS media
-       JOIN library_tracks AS track ON track.id = media.track_id
-       JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
-       JOIN library_albums AS album ON album.id = album_track.album_id
-       JOIN library_artists AS artist ON artist.id = album.artist_id
-       WHERE media.source = ? AND media.path = ?`,
-      )
-      .get(source, filePath);
+    const indexed = indexedMbids(source, filePath);
 
     assert.deepEqual(indexed, {
       artistMbid: "11111111-1111-4111-8111-111111111111",
@@ -3284,6 +3489,27 @@ test("scanMusicRoot applies trusted job metadata when file tags omit identities"
     await rm(root, { recursive: true, force: true });
   }
 });
+
+const indexedMbids = (source: string, filePath: string) =>
+  db
+    .prepare<
+      unknown[],
+      {
+        artistMbid: Rows.LibraryArtistsRow["mbid"];
+        releaseGroupMbid: Rows.LibraryAlbumsRow["release_group_mbid"];
+        trackMbid: Rows.LibraryTracksRow["mbid"];
+      }
+    >(
+      `SELECT artist.mbid AS artistMbid, album.release_group_mbid AS releaseGroupMbid,
+        track.mbid AS trackMbid
+       FROM library_media_files AS media
+       JOIN library_tracks AS track ON track.id = media.track_id
+       JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
+       JOIN library_albums AS album ON album.id = album_track.album_id
+       JOIN library_artists AS artist ON artist.id = album.artist_id
+       WHERE media.source = ? AND media.path = ?`,
+    )
+    .get(source, filePath);
 
 const fileRows = (source: string, filePath: string) =>
   db
@@ -4613,25 +4839,7 @@ test("scanMusicRoot reads Aurral identity markers from portable comments", async
         format: {},
       }),
     });
-    const indexed = db
-      .prepare<
-        unknown[],
-        {
-          artistMbid: Rows.LibraryArtistsRow["mbid"];
-          releaseGroupMbid: Rows.LibraryAlbumsRow["release_group_mbid"];
-          trackMbid: Rows.LibraryTracksRow["mbid"];
-        }
-      >(
-        `SELECT artist.mbid AS artistMbid, album.release_group_mbid AS releaseGroupMbid,
-        track.mbid AS trackMbid
-       FROM library_media_files AS media
-       JOIN library_tracks AS track ON track.id = media.track_id
-       JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
-       JOIN library_albums AS album ON album.id = album_track.album_id
-       JOIN library_artists AS artist ON artist.id = album.artist_id
-       WHERE media.source = ? AND media.path = ?`,
-      )
-      .get(source, filePath);
+    const indexed = indexedMbids(source, filePath);
 
     assert.deepEqual(indexed, {
       artistMbid: "11111111-1111-4111-1111-111111111111",
@@ -4697,25 +4905,7 @@ test("scanMusicRoot reads Aurral identity markers from grouping tags", async () 
         format: {},
       }),
     });
-    const indexed = db
-      .prepare<
-        unknown[],
-        {
-          artistMbid: Rows.LibraryArtistsRow["mbid"];
-          releaseGroupMbid: Rows.LibraryAlbumsRow["release_group_mbid"];
-          trackMbid: Rows.LibraryTracksRow["mbid"];
-        }
-      >(
-        `SELECT artist.mbid AS artistMbid, album.release_group_mbid AS releaseGroupMbid,
-        track.mbid AS trackMbid
-       FROM library_media_files AS media
-       JOIN library_tracks AS track ON track.id = media.track_id
-       JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
-       JOIN library_albums AS album ON album.id = album_track.album_id
-       JOIN library_artists AS artist ON artist.id = album.artist_id
-       WHERE media.source = ? AND media.path = ?`,
-      )
-      .get(source, filePath);
+    const indexed = indexedMbids(source, filePath);
 
     assert.deepEqual(indexed, {
       artistMbid: "11111111-1111-4111-1111-111111111111",
@@ -4760,25 +4950,7 @@ test("scanMusicRoot reads Aurral identity markers from native ID3 comments", asy
       }),
     });
 
-    const indexed = db
-      .prepare<
-        unknown[],
-        {
-          artistMbid: Rows.LibraryArtistsRow["mbid"];
-          releaseGroupMbid: Rows.LibraryAlbumsRow["release_group_mbid"];
-          trackMbid: Rows.LibraryTracksRow["mbid"];
-        }
-      >(
-        `SELECT artist.mbid AS artistMbid, album.release_group_mbid AS releaseGroupMbid,
-        track.mbid AS trackMbid
-       FROM library_media_files AS media
-       JOIN library_tracks AS track ON track.id = media.track_id
-       JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
-       JOIN library_albums AS album ON album.id = album_track.album_id
-       JOIN library_artists AS artist ON artist.id = album.artist_id
-       WHERE media.source = ? AND media.path = ?`,
-      )
-      .get(source, filePath);
+    const indexed = indexedMbids(source, filePath);
 
     assert.deepEqual(indexed, {
       artistMbid: "11111111-1111-4111-8111-111111111111",

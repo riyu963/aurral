@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { queryClient, queryKeys } from "../../queryClient.ts";
 import { playlistJobsQueryOptions } from "../../utils/playlistQueryOptions.ts";
+import { formatTrackTotal } from "../../utils/trackAvailability.ts";
 import { getPlaylistRunActivity } from "./playlistRunActivity";
 import lastfmLogo from "../../../images/logos/last-fm-color.svg";
 import listenbrainzLogo from "../../../images/logos/listenbrainz-color.svg";
@@ -45,7 +46,16 @@ export const choiceMenuItem = <T extends { checked: boolean }>({ checked, ...ite
   selected: checked,
 });
 
-export const formatTrackTotal = (count: number) => `${count} ${count === 1 ? "track" : "tracks"}`;
+export { formatTrackTotal };
+
+export function playlistPlaybackDetail(
+  { full, previews }: { full: number; previews: number },
+  flow = false,
+) {
+  if (!previews) return flow ? formatTrackTotal(full) : `${full} in Library`;
+  const samples = `${previews} ${previews === 1 ? "preview" : "previews"}`;
+  return full ? `${full} ${flow ? "full" : "owned"} · ${samples}` : samples;
+}
 
 export const getFlowActivity = ({
   flow,
@@ -71,18 +81,15 @@ export type PlaylistTrackRow = ReturnType<typeof usePlaylistTracks>["tracks"][nu
 
 export function usePlaylistTracks(
   playlistId: string | null | undefined,
-  { pollAvailability = false }: { pollAvailability?: boolean } = {},
+  { watchDownloads = false } = {},
 ) {
   const query = useQuery({
     ...playlistJobsQueryOptions(playlistId),
-    refetchInterval: (currentQuery) => {
-      if (!pollAvailability) return false;
-      return currentQuery.state.data?.some((track) =>
-        ["pending", "downloading"].includes(track.status),
-      )
+    refetchInterval: ({ state }) =>
+      watchDownloads &&
+      state.data?.some(({ status }) => status === "pending" || status === "downloading")
         ? 4000
-        : 30000;
-    },
+        : false,
   });
   const tracks = useMemo(() => query.data || [], [query.data]);
   const refresh = useCallback(

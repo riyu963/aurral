@@ -2,11 +2,10 @@ FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f4675
 
 WORKDIR /app
 
-RUN npm install -g pnpm@10
-
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY relay/package.json ./relay/package.json
 
+RUN npm install -g "$(node -p 'require("./package.json").packageManager')" && pnpm --version
 RUN pnpm --filter aurral-relay install --frozen-lockfile --prod
 
 FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33

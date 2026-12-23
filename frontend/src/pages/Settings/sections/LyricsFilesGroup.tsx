@@ -5,19 +5,33 @@ import PillToggle from "../../../components/PillToggle";
 import { lyricsFilesClient } from "../../../utils/api/clients/lyricsFiles.ts";
 import { readApiError } from "../../../utils/api/errors.ts";
 import { useServerSettings } from "../SettingsProviders";
-import { SettingsGroup, SettingsNote, SettingsRow } from "../SettingsLayout";
+import { SettingsGroup, SettingsNote, SettingsRow, SettingsServiceRow } from "../SettingsLayout";
 
 const LYRICS_FILES_KEY = ["settings", "lyrics-files"];
+
+const useLyricsFiles = () =>
+  useQuery({
+    queryKey: LYRICS_FILES_KEY,
+    queryFn: ({ signal }) =>
+      parseResponse(lyricsFilesClient["lyrics-files"].$get({}, { init: { signal } })),
+  });
+
+export function LyricsFilesRow() {
+  const { data } = useLyricsFiles();
+  return (
+    <SettingsServiceRow
+      to="library/lyrics-files"
+      name="Lyrics files"
+      status={data ? { label: data.saveFiles ? "On" : "Off" } : null}
+    />
+  );
+}
 
 export function LyricsFilesGroup() {
   const { showError } = useServerSettings();
   const queryClient = useQueryClient();
   const [saving, setSaving] = useState(false);
-  const query = useQuery({
-    queryKey: LYRICS_FILES_KEY,
-    queryFn: ({ signal }) =>
-      parseResponse(lyricsFilesClient["lyrics-files"].$get({}, { init: { signal } })),
-  });
+  const query = useLyricsFiles();
 
   const save = async (saveFiles: boolean) => {
     setSaving(true);
@@ -36,7 +50,7 @@ export function LyricsFilesGroup() {
 
   if (query.isError) {
     return (
-      <SettingsGroup title="Lyrics files">
+      <SettingsGroup>
         <SettingsNote tone="warning">
           Couldn&apos;t load the lyrics setting.{" "}
           <button type="button" className="settings-link" onClick={() => query.refetch()}>
@@ -46,9 +60,9 @@ export function LyricsFilesGroup() {
       </SettingsGroup>
     );
   }
-  if (!query.data) return null;
+  if (!query.data) return <SettingsNote>Loading lyrics files…</SettingsNote>;
   return (
-    <SettingsGroup title="Lyrics files">
+    <SettingsGroup>
       <SettingsRow
         label="Save lyrics files"
         htmlFor="library-save-lyrics-files"

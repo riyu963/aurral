@@ -30,8 +30,9 @@ If your account was created via OIDC, a reverse proxy, or aurral.org, use a pers
 ### Playlists, favorites, and plays
 
 - Editing static playlists works from Subsonic clients (flows are read-only; removing a track from a playlist keeps its file in your Library).
+- Subsonic clients show stars for Library music. [Favorites](/using/overview/#favorites) in Aurral can also include artists, albums and playlists you bookmarked in Discover before downloading anything.
 - Favoriting a flow track in a Subsonic app saves it permanently to your Library.
-- Plays from Subsonic clients go straight into Aurral's listening history and forward to any ListenBrainz or Koito scrobbler you connected in **Settings > Listening** — no Navidrome needed.
+- Plays from Subsonic clients go straight into Aurral's listening history and forward to any ListenBrainz or Koito scrobbler you connected in **Settings > Listening > Scrobbling** — no Navidrome needed.
 
 ## Use Navidrome with Aurral
 
@@ -66,15 +67,15 @@ Aurral writes an M3U file for every enabled flow and static playlist to `_playli
 
 Want your Navidrome plays and starred songs in Aurral?
 
-1. Open **Settings > Listening > Navidrome**.
-2. Enter your Navidrome **Server URL**, **Username**, and **Password**, then click **Connect Navidrome**.
+1. An admin opens **Settings > Listening > Bring your own history > Navidrome**, enters the Navidrome **Server URL**, and clicks **Save server**.
+2. Each Aurral user opens **Settings > Listening > Bring your own history > Navidrome**, enters their Navidrome **Username** and **Password**, and clicks **Connect Navidrome**.
 3. Click **Import favorites** to bring over your starred artists, albums, and tracks.
 
-Aurral syncs new plays every hour. Navidrome records that history from version 0.64.0 on, so an older server brings over favorites only and Settings names the version it needs. Each Aurral user connects their own Navidrome account.
+Aurral syncs new plays every hour. Navidrome records that history from version 0.64.0 on, so an older server brings over favorites only and Settings names the version it needs. Each Aurral user connects their own Navidrome account once an admin has set the server URL.
 
 ### Bring a Navidrome playlist into Aurral
 
-Export any playlist from Navidrome as M3U, then import it in Aurral under **Library > Playlists > Import playlist > M3U**.
+Export any playlist from Navidrome as M3U, then import it in Aurral under **Playlists > Import playlist > M3U**.
 
 ## Remove missing tracks
 

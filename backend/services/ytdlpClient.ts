@@ -1,3 +1,4 @@
+import * as v from "valibot";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
 import fs from "fs";
@@ -7,15 +8,26 @@ import path from "path";
 import { dbOps } from "../db/helpers/index.ts";
 import { asAppError } from "../../lib/errors.ts";
 import type { StoredIntegrations } from "../db/helpers/settings.ts";
-import { SourceBusyError } from "./download/downloadSource.ts";
+import {
+  assertYoutubeReady,
+  handleYoutubeRateLimit,
+  youtubeLimited,
+} from "./apiClients/youtubeLimit.ts";
 import { resolveYtdlpStagingRoot } from "./downloadFolderConfig.ts";
+import { youtubeWebVideoSearch } from "./apiClients/youtube.ts";
+import {
+  downloadAudioFast,
+  type ExtractedDirectAudio,
+  isPythonZipapp,
+  prefetchYtdlpExtract,
+  searchVideosFast,
+  warmUpYtdlpFast,
+} from "./ytdlpFast.ts";
 import { updatedYtdlp } from "./ytdlpUpdate.ts";
 
 const DEFAULT_BINARY = "yt-dlp";
 const SEARCH_LIMIT = 5;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
-const YOUTUBE_BREAK_MS = 15 * 60 * 1000;
-const YOUTUBE_LIMIT_MESSAGE = "YouTube is limiting downloads right now";
 const AUDIO_FORMAT = "m4a";
 const TEST_VIDEO_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
 const DROPPED_TAGS = ["description", "synopsis", "comment", "purl", "genre", "date"];
@@ -33,44 +45,6 @@ type YtdlpJsonEntry = {
   live_status?: unknown;
   _version?: unknown;
 };
-
-export const ytdlpSettings = Object.freeze({
-  key: "ytdlp",
-  label: "yt-dlp",
-  subtitle: "YouTube / web",
-  enabledDefault: true,
-  healthKey: "ytdlpConfigured",
-  testRequiresEnabled: false,
-  fields: Object.freeze([
-    Object.freeze({ key: "enabled", label: "Enable yt-dlp", type: "toggle" }),
-    Object.freeze({
-      key: "priority",
-      label: "Source priority",
-      type: "number",
-      min: 1,
-      max: 1000,
-      advanced: true,
-    }),
-    Object.freeze({
-      key: "stagingPath",
-      label: "Staging path",
-      type: "path",
-      section: "Downloads",
-      hint: "Temporary downloads stay here until imported.",
-    }),
-    Object.freeze({
-      key: "cookiesPath",
-      label: "Cookies file",
-      type: "text",
-      section: "Downloads",
-      placeholder: "/config/cookies.txt",
-      hint: "A cookies.txt for YouTube when it asks to confirm you are not a bot.",
-    }),
-  ]),
-  defaults: Object.freeze({ enabled: true, priority: 50, stagingPath: "", cookiesPath: "" }),
-  validation: Object.freeze({ required: [], url: [] }),
-  testConnection: true,
-});
 
 function getSettings(config: YtdlpSettings | null = null): YtdlpSettings {
   return config || dbOps.getSettings().integrations.ytdlp || {};
@@ -114,12 +88,6 @@ type RunOptions = {
   signal?: AbortSignal;
 };
 
-let limitedUntil = 0;
-
-export function assertYoutubeReady() {
-  if (Date.now() < limitedUntil) throw new SourceBusyError(YOUTUBE_LIMIT_MESSAGE, limitedUntil);
-}
-
 async function runYtdlp(
   args: string[],
   { config = null, ...options }: RunOptions & { config?: YtdlpSettings | null } = {},
@@ -131,11 +99,8 @@ async function runYtdlp(
       ? spawnWithCookies(cookiesPath, args, options)
       : spawnYtdlp(args, options));
   } catch (error) {
+    handleYoutubeRateLimit(error);
     const message = asAppError(error)?.message || "";
-    if (/rate-limited by YouTube|HTTP Error 429/u.test(message)) {
-      limitedUntil = Date.now() + YOUTUBE_BREAK_MS;
-      throw new SourceBusyError(YOUTUBE_LIMIT_MESSAGE, limitedUntil);
-    }
     if (!/not a bot/iu.test(message)) throw error;
     throw new Error(
       cookiesPath
@@ -296,25 +261,8 @@ function isSongUrl(url: unknown) {
   return /^https:\/\/music\.youtube\.com\//u.test(String(url || ""));
 }
 
-async function searchFor(
-  config: YtdlpSettings | null = null,
-  query: string,
-  { limit = SEARCH_LIMIT, timeoutMs = 60000 }: { limit?: number; timeoutMs?: number } = {},
-) {
-  const trimmed = String(query || "").trim();
-  if (!trimmed) return [];
-  const capped = Math.min(Math.max(Number(limit) || SEARCH_LIMIT, 1), 10);
-  const { stdout } = await runYtdlp(
-    [
-      "--flat-playlist",
-      "--dump-json",
-      "--no-download",
-      "--no-warnings",
-      `ytsearch${capped}:${trimmed}`,
-    ],
-    { config, timeoutMs },
-  );
-  return readJsonLines(stdout).flatMap((entry) => {
+function mapSearchEntries(entries: YtdlpJsonEntry[]) {
+  return entries.flatMap((entry) => {
     const id = String(entry.id || entry.url || "").trim();
     if (!id) return [];
     return [
@@ -332,6 +280,57 @@ async function searchFor(
       },
     ];
   });
+}
+
+async function searchFastVideos(query: string, limit: number, timeoutMs: number) {
+  if (process.env.NODE_ENV !== "test" && !process.env.EDEN_WORLD) {
+    try {
+      const webEntries = await youtubeWebVideoSearch.search(query, { limit, timeoutMs });
+      if (webEntries.length > 0) return webEntries;
+    } catch (error) {
+      handleYoutubeRateLimit(error);
+    }
+  }
+  try {
+    const fastEntries = await searchVideosFast({
+      binary: getBinaryPath(),
+      query,
+      limit,
+      timeoutMs,
+    });
+    return fastEntries ? mapSearchEntries(fastEntries) : null;
+  } catch (error) {
+    handleYoutubeRateLimit(error);
+    throw error;
+  }
+}
+
+async function searchFor(
+  config: YtdlpSettings | null = null,
+  query: string,
+  { limit = SEARCH_LIMIT, timeoutMs = 60000 }: { limit?: number; timeoutMs?: number } = {},
+) {
+  const trimmed = String(query || "").trim();
+  if (!trimmed) return [];
+  const capped = Math.min(Math.max(Number(limit) || SEARCH_LIMIT, 1), 10);
+  assertYoutubeReady();
+  const cookiesPath = String(getSettings(config).cookiesPath || "").trim();
+  if (!cookiesPath) {
+    const fast = await searchFastVideos(trimmed, capped, timeoutMs);
+    if (fast) return fast;
+  }
+  const { stdout } = await runYtdlp(
+    [
+      "--flat-playlist",
+      "--dump-json",
+      "--no-download",
+      "--no-warnings",
+      "--no-update",
+      `ytsearch${capped}:${trimmed}`,
+    ],
+    { config, timeoutMs },
+  );
+  return mapSearchEntries(readJsonLines(stdout));
 }
 
 async function findDownloadedAudio(dir: string) {
@@ -353,6 +352,24 @@ async function downloadAudioFor(
 ) {
   const url = videoUrl.trim();
   if (!url) throw new Error("Missing yt-dlp download URL");
+  assertYoutubeReady();
+  const cookiesPath = String(getSettings(config).cookiesPath || "").trim();
+  if (!cookiesPath) {
+    try {
+      const fastPath = await downloadAudioFast({
+        binary: getBinaryPath(),
+        url,
+        directory,
+        isSong: isSongUrl(url),
+        signal,
+        timeoutMs: DOWNLOAD_TIMEOUT_MS,
+      });
+      if (fastPath) return fastPath;
+    } catch (error) {
+      handleYoutubeRateLimit(error);
+      throw error;
+    }
+  }
   const outTemplate = path.join(directory, "%(id)s.%(ext)s");
   // A YouTube Music song carries its own track and artist tags, and a dash in
   // "Hey Jude - Remastered 2015" is not an "Artist - Title" separator. The AAC
@@ -362,6 +379,7 @@ async function downloadAudioFor(
   const args = [
     "--no-playlist",
     "--no-warnings",
+    "--no-update",
     "-f",
     `ba[ext=${AUDIO_FORMAT}]/ba`,
     "-x",
@@ -433,6 +451,57 @@ export class YtdlpClient {
 
   stagingRoot() {
     return path.join(resolveYtdlpStagingRoot(getSettings(this._config).stagingPath), "ytdlp");
+  }
+
+  warmUp() {
+    if (youtubeLimited() || !this.isConfigured()) return;
+    if (String(getSettings(this._config).cookiesPath || "").trim()) return;
+    warmUpYtdlpFast(getBinaryPath());
+  }
+
+  prefetchAudio(videoUrl: string) {
+    if (youtubeLimited() || !this.isConfigured()) return null;
+    if (String(getSettings(this._config).cookiesPath || "").trim()) return null;
+    return prefetchYtdlpExtract(getBinaryPath(), videoUrl);
+  }
+
+  async previewAudio(
+    videoUrl: string,
+    { refresh = false } = {},
+  ): Promise<ExtractedDirectAudio | null> {
+    if (youtubeLimited() || !this.isConfigured()) return null;
+    if (!getSettings(this._config).cookiesPath && isPythonZipapp(getBinaryPath()).zipapp) {
+      return prefetchYtdlpExtract(getBinaryPath(), videoUrl, { refresh });
+    }
+    const { stdout } = await runYtdlp(
+      [
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--dump-json",
+        "-f",
+        "140/ba[ext=m4a]/ba",
+        "--",
+        videoUrl,
+      ],
+      { config: this._config, timeoutMs: 5000 },
+    );
+    const info = v.parse(
+      v.object({
+        url: v.string(),
+        id: v.string(),
+        ext: v.string(),
+        filesize: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(100 * 1024 * 1024)),
+        http_headers: v.optional(v.record(v.string(), v.string()), {}),
+      }),
+      JSON.parse(stdout),
+    );
+    return {
+      url: info.url,
+      httpHeaders: info.http_headers,
+      filesize: info.filesize,
+      info: { id: info.id, ext: info.ext },
+    };
   }
 
   downloadAudio(videoUrl: string, options: Parameters<typeof downloadAudioFor>[2]) {

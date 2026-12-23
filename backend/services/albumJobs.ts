@@ -1,5 +1,6 @@
 import {
   downloadTracker,
+  isFailedTrackRequest,
   type DownloadJob,
   type JobFields,
 } from "./downloadJobs/downloadTracker.ts";
@@ -17,7 +18,17 @@ import { asAppError } from "../../lib/errors.ts";
 import { downloadPipelineQueue } from "./jobs/queues.ts";
 import { db } from "../config/db-sqlite.ts";
 import { replaceAlbumDownloadLeaderInTransaction } from "./downloadJobs/downloadOwnership.ts";
-import { recordTrackJobSearching } from "./aurralHistoryService.ts";
+import type { RequestUser } from "../middleware/requestUser.ts";
+import { canControlJob } from "./downloadJobs/jobAccess.ts";
+import { dbOps } from "../db/helpers/index.ts";
+import {
+  recordTrackJobCancelled,
+  recordTrackJobSearching,
+  stableId,
+  requesterFromMetadata,
+} from "./aurralHistoryService.ts";
+import { clearAutomaticRejections } from "./downloadJobs/rejectedSources.ts";
+import { discardReviewFile } from "./downloadJobs/reviewFiles.ts";
 
 export const ACTIVE_JOB_STATUSES = new Set<DownloadJob["status"]>([
   "pending",
@@ -258,9 +269,12 @@ async function cancelActiveJobs(
   }
 
   const jobIds = activeJobs.map((job) => job.id);
+  await Promise.all(
+    activeJobs.filter((job) => job.status === "blocked").map((job) => discardReviewFile(job)),
+  );
   cancelDownloadJobs(jobIds);
   for (const job of activeJobs) {
-    if (job.status === "pending") {
+    if (job.status === "pending" || job.status === "blocked") {
       downloadTracker.setCancelled(job.id);
     } else {
       downloadTracker.setCancelRequested(job.id);
@@ -284,11 +298,38 @@ async function cancelActiveJobs(
   return { cancelledJobIds: jobIds, cleanupFailed: false };
 }
 
-export async function cancelAlbumJobs(albumMbid: AlbumMbids) {
-  return cancelActiveJobs(
-    findAlbumJobs(albumMbid).filter((job) => ACTIVE_JOB_STATUSES.has(job.status)),
-    albumMbid,
+// A track held for review still belongs to its album's download, so stopping
+// the album cancels it and discards the file it holds.
+const ALBUM_CANCELLATION_STATUSES = new Set<DownloadJob["status"]>([
+  ...ACTIVE_JOB_STATUSES,
+  "blocked",
+]);
+
+export function cancellableAlbumJobs(jobs: DownloadJob[], user?: RequestUser) {
+  const active = jobs.filter((job) => ALBUM_CANCELLATION_STATUSES.has(job.status));
+  if (!active.length || !user || user.role === "admin") return active;
+  const history = dbOps.getAurralHistoryByIds(
+    active.map((job) => stableId("track_download", job.id)),
   );
+  return active.filter((job) =>
+    canControlJob(
+      user,
+      job,
+      () =>
+        requesterFromMetadata(history.get(stableId("track_download", job.id))?.metadata)?.userId,
+    ),
+  );
+}
+
+export function cancelAlbumJobs(albumMbid: AlbumMbids): ReturnType<typeof cancelActiveJobs>;
+export function cancelAlbumJobs(
+  albumMbid: AlbumMbids,
+  user: RequestUser,
+): ReturnType<typeof cancelActiveJobs> | null;
+export function cancelAlbumJobs(albumMbid: AlbumMbids, user?: RequestUser) {
+  const own = cancellableAlbumJobs(findAlbumJobs(albumMbid), user);
+  if (user && user.role !== "admin" && !own.length) return null;
+  return cancelActiveJobs(own, albumMbid);
 }
 
 export async function cancelTrackDownload(jobId: string) {
@@ -297,6 +338,10 @@ export async function cancelTrackDownload(jobId: string) {
   return withPlaylistMutationLock(job.playlistId || job.playlistType, async () => {
     const current = downloadTracker.getJob(jobId);
     if (!current) return { statusCode: 404, error: "Track not found" };
+    if (isFailedTrackRequest(current) && downloadTracker.setCancelled(jobId)) {
+      recordTrackJobCancelled(downloadTracker.getJob(jobId));
+      return { jobId, status: "cancelled", cleanupFailed: false };
+    }
     if (!ACTIVE_JOB_STATUSES.has(current.status)) {
       return {
         statusCode: 409,
@@ -397,6 +442,7 @@ export async function retryTrackDownload(jobId: string) {
 
     setActiveDownloadAttemptId(jobId, null);
     restoreDownloadJobCancellations([jobId]);
+    clearAutomaticRejections(current);
     if (!downloadTracker.setPending(jobId, "Retry requested", { asRetryCycle: true })) {
       cancelDownloadJobs([jobId]);
       return { statusCode: 500, error: "Failed to queue track download" };

@@ -2,12 +2,17 @@ import { http } from "../../../lib/http.ts";
 import { unknownList } from "../../../lib/unknownList.ts";
 import { db } from "../../config/db-sqlite.ts";
 import { userOps } from "../../db/helpers/index.ts";
-import type { LibraryArtistsRow, LibraryEntityGenresRow, PlayEventsRow } from "../../db/rows.ts";
+import type { LibraryArtistsRow, PlayEventsRow } from "../../db/rows.ts";
 import { listenbrainzRequest } from "../apiClients/listenbrainz.ts";
 import { getListenHistory } from "../listeningHistory.ts";
 import { scrobbleConnectionStore } from "../scrobbleConnectionStore.ts";
 import { normalizeKoitoBaseUrl } from "../koitoClient.ts";
 import { getLibraryForTrackMatches } from "../libraryQueryService.ts";
+import {
+  loadDirectGenresBatch,
+  resolveEffectiveTrackGenres,
+  type DirectGenresBundle,
+} from "../libraryQuery/effectiveGenres.ts";
 import { guessArtistMbid } from "../artistMatch.ts";
 import { deezerGetTrackPreview } from "../apiClients/deezer.ts";
 import { buildImageProxyUrl, warmImageProxy, warmPublicImageUrl } from "../imageProxyService.ts";
@@ -74,6 +79,7 @@ export function readLocalWrappedHistory(userId: number, period: Period) {
         resolved_album_artist: string | null;
         resolved_release_date: string | null;
         resolved_album_id: number | null;
+        resolved_group_mbid: string | null;
         resolved_artist_id: number | null;
         resolved_artist_mbid: string | null;
       }
@@ -82,6 +88,7 @@ export function readLocalWrappedHistory(userId: number, period: Period) {
          COALESCE(album_artist.name, album.album_artist) AS resolved_album_artist,
          album.release_date AS resolved_release_date,
          album.id AS resolved_album_id,
+         album.release_group_mbid AS resolved_group_mbid,
          album.artist_id AS resolved_artist_id,
          album_artist.mbid AS resolved_artist_mbid
        FROM play_events AS play
@@ -102,9 +109,10 @@ export function readLocalWrappedHistory(userId: number, period: Period) {
       albumArtist: row.resolved_album_artist,
       album: row.album,
       albumKey: row.album_key,
+      eventTrackId: row.track_id,
       trackMbid: row.track_mbid,
       artistMbid: row.artist_mbid ?? row.resolved_artist_mbid,
-      albumMbid: row.album_mbid,
+      albumMbid: row.resolved_group_mbid || row.album_mbid,
       durationMs: row.duration_ms,
       releaseDate: row.resolved_release_date,
       libraryAlbumId: row.resolved_album_id ?? undefined,
@@ -249,17 +257,17 @@ function buildLibraryPlayLookup(plays: WrappedPlay[], includeGenres: boolean) {
       byAlbumTitle.set(albumKey, [...(byAlbumTitle.get(albumKey) ?? []), track]);
     }
   }
-  const genres = new Map<string, string[]>();
-  if (includeGenres) {
-    for (const row of db
-      .prepare<[], Pick<LibraryEntityGenresRow, "entity_kind" | "entity_id" | "name">>(
-        "SELECT entity_kind, entity_id, name FROM library_entity_genres",
-      )
-      .all()) {
-      const key = `${row.entity_kind}:${row.entity_id}`;
-      genres.set(key, [...(genres.get(key) ?? []), row.name]);
-    }
-  }
+  const genres: DirectGenresBundle = includeGenres
+    ? loadDirectGenresBatch(db, {
+        artistIds: library.artists.map((artist) => artist.id),
+        albumIds: library.albums.map((album) => album.id),
+        trackIds: library.tracks.map((track) => track.id),
+      })
+    : {
+        artists: { catalog: new Map(), file: new Map() },
+        albums: { catalog: new Map(), file: new Map() },
+        tracks: { catalog: new Map(), file: new Map() },
+      };
   return { byMbid, artists, albums, byName, byAlbumTitle, genres };
 }
 
@@ -327,16 +335,10 @@ function appendLibraryPlayGenres(
   play: WrappedPlay,
   trackId: number,
   album: LibraryMatchedAlbum,
-  genres: Map<string, string[]>,
+  genres: DirectGenresBundle,
 ) {
-  play.genres = [
-    ...new Set([
-      ...(play.genres ?? []),
-      ...(genres.get(`tracks:${trackId}`) ?? []),
-      ...(genres.get(`albums:${album.id}`) ?? []),
-      ...(genres.get(`artists:${album.artistId}`) ?? []),
-    ]),
-  ];
+  const resolved = resolveEffectiveTrackGenres(album.id, album.artistId, trackId, genres);
+  play.genres = [...new Set([...(play.genres ?? []), ...resolved])];
 }
 
 function findAlbumRemoteArtwork(album: LibraryMatchedAlbum) {
@@ -351,7 +353,7 @@ function applyLibraryAlbumDetails(params: {
   track: LibraryMatchedTrack;
   album: LibraryMatchedAlbum;
   artists: Map<number, LibraryMatchedArtist>;
-  genres: Map<string, string[]>;
+  genres: DirectGenresBundle;
   includeGenres: boolean;
 }) {
   const { play, track, album, artists, genres, includeGenres } = params;

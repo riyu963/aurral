@@ -1,4 +1,4 @@
-export type LibraryDownloadsChanged = { type: "library_downloads_changed" };
+type LibraryDownloadsChanged = { type: "library_downloads_changed" };
 
 type Broadcast = (channel: "library", data: LibraryDownloadsChanged) => void;
 
@@ -36,4 +36,13 @@ export function markLibraryDownloadsChanged() {
     markLibraryDownloadsChanged();
   }, COALESCE_MS);
   coalesceTimer.unref();
+}
+
+export function flushLibraryDownloadsChanged() {
+  if (!coalesceTimer) return;
+  clearTimeout(coalesceTimer);
+  coalesceTimer = null;
+  if (!queued) return;
+  queued = false;
+  broadcast("library", { type: "library_downloads_changed" });
 }

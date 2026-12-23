@@ -251,12 +251,8 @@ export default new Hono<AppEnv>()
     return c.json({ success: true }, 200);
   })
   .get("/me", requireAuth, (c) => {
-    const token = bearerToken(c);
-    const session = token ? getSessionByToken(token) : null;
-    if (!session?.user) {
-      return c.json({ user: c.var.user, expiresAt: null }, 200);
-    }
-    return c.json({ user: session.user, expiresAt: session.expiresAt }, 200);
+    const { session, user } = c.var;
+    return c.json({ user: session?.user ?? user, expiresAt: session?.expiresAt ?? null }, 200);
   })
   .post("/reauth", requireAuth, validate("json", reauthBody), async (c) => {
     const token = bearerToken(c);
@@ -291,7 +287,7 @@ export default new Hono<AppEnv>()
           return c.json(
             {
               error: "account_mismatch",
-              message: "That aurral.org account belongs to a different user on this server.",
+              message: "That Aurral account belongs to a different user on this server.",
             },
             403,
           );
@@ -449,7 +445,7 @@ export default new Hono<AppEnv>()
       });
       if (!login) {
         return c.redirect(
-          `${safePrefix}/sso/complete#error=${encodeURIComponent("Sign in with aurral.org is turned off on this server.")}&provider=hub`,
+          `${safePrefix}/sso/complete#error=${encodeURIComponent("Sign in with Aurral is turned off on this server.")}&provider=hub`,
           302,
         );
       }
@@ -457,7 +453,7 @@ export default new Hono<AppEnv>()
       return c.redirect(login.authUrl, 302);
     } catch (error) {
       const message =
-        error instanceof HubSignInError ? error.message : "Couldn't start aurral.org sign-in.";
+        error instanceof HubSignInError ? error.message : "Couldn't start Aurral sign-in.";
       logger.warn("auth", "Hub sign-in start failed:", { message });
       return c.redirect(
         `${safePrefix}/sso/complete#error=${encodeURIComponent(message)}&provider=hub`,
@@ -478,7 +474,7 @@ export default new Hono<AppEnv>()
       );
     } catch (error) {
       const message =
-        error instanceof HubSignInError ? error.message : "Sign in with aurral.org failed.";
+        error instanceof HubSignInError ? error.message : "Sign in with Aurral failed.";
       const basePath = error instanceof HubSignInError ? error.basePath : "";
       logger.warn("auth", "Hub sign-in callback failed:", { message });
       c.header("Set-Cookie", clearedHubTransactionCookie(isSecure(c)));
@@ -509,7 +505,7 @@ export default new Hono<AppEnv>()
     try {
       const started = await startDesktopHubSignIn({ returnTo: c.req.valid("json").returnTo });
       if (!started) {
-        return c.json({ error: "Sign in with aurral.org is turned off on this server." }, 403);
+        return c.json({ error: "Sign in with Aurral is turned off on this server." }, 403);
       }
       return c.json(started, 200);
     } catch (error) {
@@ -519,7 +515,7 @@ export default new Hono<AppEnv>()
       logger.warn("auth", "Desktop hub sign-in start failed:", {
         message: asAppError(error)?.message,
       });
-      return c.json({ error: "Couldn't start aurral.org sign-in." }, 500);
+      return c.json({ error: "Couldn't start Aurral sign-in." }, 500);
     }
   })
   .post("/hub/desktop/complete", validate("json", desktopHubCompleteBody), async (c) => {
@@ -539,7 +535,7 @@ export default new Hono<AppEnv>()
       }
       const failure = asAppError(error);
       return c.json(
-        { error: failure?.message || "Sign in with aurral.org failed." },
+        { error: failure?.message || "Sign in with Aurral failed." },
         exchangeStatus(failure),
       );
     }
@@ -554,7 +550,7 @@ export default new Hono<AppEnv>()
     try {
       const started = await startDirectHubSignIn({ origin: `${protocol}://${host}` });
       if (!started) {
-        return c.json({ error: "Sign in with aurral.org is turned off on this server." }, 403);
+        return c.json({ error: "Sign in with Aurral is turned off on this server." }, 403);
       }
       return c.json(started, 200);
     } catch (error) {
@@ -564,7 +560,7 @@ export default new Hono<AppEnv>()
       logger.warn("auth", "Direct hub sign-in start failed:", {
         message: asAppError(error)?.message,
       });
-      return c.json({ error: "Couldn't start aurral.org sign-in." }, 500);
+      return c.json({ error: "Couldn't start Aurral sign-in." }, 500);
     }
   })
   .post("/hub/direct/complete", validate("json", desktopHubCompleteBody), async (c) => {
@@ -584,7 +580,7 @@ export default new Hono<AppEnv>()
       }
       const failure = asAppError(error);
       return c.json(
-        { error: failure?.message || "Sign in with aurral.org failed." },
+        { error: failure?.message || "Sign in with Aurral failed." },
         exchangeStatus(failure),
       );
     }

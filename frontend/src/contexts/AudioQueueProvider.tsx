@@ -1,3 +1,4 @@
+import { playlistTasteKey } from "../../../lib/tasteProfile.ts";
 import {
   useCallback,
   useEffect,
@@ -17,9 +18,13 @@ import {
   initialQueueState,
   normalizeQueueTrack,
   normalizeStreamQueueTrack,
+  playbackSubtitle,
   queueReducer,
   shouldRestartTrack,
+  repeatsTrack,
+  trackEnded,
   withOrigin,
+  withoutSmartShuffle,
 } from "../utils/audioQueue";
 import type {
   ArtworkTarget,
@@ -28,6 +33,7 @@ import type {
   QueueEntry,
   QueueSource,
   QueueState,
+  QueueTrack,
   QueueTrackInput,
   RadioSeed,
 } from "../utils/audioQueue";
@@ -53,6 +59,7 @@ import {
   remoteQueueFor,
   remoteQueueStep,
   serializeQueue,
+  stableQueueRef,
 } from "../utils/queueStorage";
 import { parseResponse } from "hono/client";
 import { playQueueClient } from "../utils/api/clients/playQueue.ts";
@@ -60,6 +67,7 @@ import { useWebSocketChannel } from "../hooks/useWebSocket";
 import { playEventsClient } from "../utils/api/clients/playEvents.ts";
 import { libraryRadioClient } from "../utils/api/clients/libraryRadio.ts";
 import { libraryTracksClient } from "../utils/api/clients/libraryTracks.ts";
+import { fullPreviewUrl, preparePreview } from "../utils/previewPlayback.ts";
 import { createAudioEngine, flacFallback } from "../utils/audioEngine";
 import {
   MEDIA_SESSION_SEEK_SECONDS,
@@ -83,6 +91,7 @@ const SHARED_VOLUME_KEY = "aurral.preview.volume";
 const SHARED_MUTED_KEY = "aurral.preview.muted";
 const DEFAULT_VOLUME = 0.7;
 const PRELOAD_LEAD_SECONDS = 20;
+const PREVIEW_BUFFER_AFTER_SECONDS = 5;
 const POSITION_SAVE_MS = 5000;
 const REMOTE_SAVE_MS = 30000;
 const AUTOPLAY_KEY = "aurral.player.autoplay";
@@ -95,12 +104,14 @@ const LIBRARY_EXCLUDE_LIMIT = 2000;
 const PASSIVE_ACTIONS = new Set([
   "SET_ALBUM_ARTWORK",
   "UPDATE_ARTWORK",
+  "PROMOTE_PREVIEW",
   "SET_ERROR",
   "RESTORE_QUEUE",
 ]);
 const NON_STRUCTURAL_QUEUE_ACTIONS = new Set([
   "SET_ALBUM_ARTWORK",
   "UPDATE_ARTWORK",
+  "PROMOTE_PREVIEW",
   "SET_ERROR",
   "CLEAR_ERROR",
 ]);
@@ -233,6 +244,7 @@ async function fetchLibraryQueue(
   const { tracks, hasMore } = await parseResponse(
     libraryTracksClient.tracks.queue.$post({
       json: {
+        kind: spec.kind,
         source: spec.source,
         query: spec.query,
         genre: spec.genre,
@@ -263,18 +275,42 @@ const playEventFields = (track: QueueEntry) => ({
   durationMs: track.durationMs,
 });
 
+function buildDesktopNowPlaying(
+  track: QueueEntry | null,
+  snapshot: { duration: number; isPlaying: boolean; isStarting: boolean },
+  position: number,
+) {
+  if (!track) return null;
+  const durationMs =
+    snapshot.duration > 0 ? Math.round(snapshot.duration * 1000) : (track.durationMs ?? 0);
+  return {
+    title: track.title || "",
+    artist: playbackSubtitle(track, track.artist),
+    playing: snapshot.isPlaying || snapshot.isStarting,
+    positionMs: Math.round(position * 1000),
+    ...(track.album && { album: track.album }),
+    ...(track.artwork && { artwork: track.artwork }),
+    ...(durationMs > 0 && { durationMs }),
+  };
+}
+
 function sendNowPlaying(track: QueueEntry) {
-  if (!track.recordHistory) return;
+  if (!track.recordHistory || track.isPreview) return;
   playEventsClient["now-playing"]
     .$post({ json: { ...playEventFields(track), streamPath: apiPathOf(track.src ?? "") } })
     .catch(() => {});
 }
 
-function recordPlay(track: QueueEntry) {
+function recordPlay(track: QueueEntry, source: QueueSource | null) {
   if (!track.recordHistory) return;
   parseResponse(
     playEventsClient.$post({
-      json: { ...playEventFields(track), playedAt: Date.now(), source: "native-player" },
+      json: {
+        ...playEventFields(track),
+        playedAt: Date.now(),
+        source: "native-player",
+        playlistKey: playlistTasteKey(source),
+      },
     }),
   ).catch(() => {});
 }
@@ -324,6 +360,39 @@ function readStoredQueue(owner: string | null) {
   }
 }
 
+function resumePosition(restored: QueueState, track: QueueEntry | null, position: number) {
+  return track && track.entryId === trackAt(restored, restored.currentIndex)?.entryId
+    ? position
+    : 0;
+}
+
+async function resolveSavedQueue(
+  saved: NonNullable<ReturnType<typeof readStoredQueue>>,
+  signal: AbortSignal,
+): Promise<QueueAction | null> {
+  if (signal.aborted) return null;
+  const refs = saved.queue.map(stableQueueRef);
+  if (!refs.some(Boolean)) return null;
+  try {
+    const { tracks } = await parseResponse(
+      playQueueClient.resolve.$post(
+        { json: { refs } },
+        { init: { signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]) } },
+      ),
+    );
+    if (tracks.length !== refs.length) return null;
+    return {
+      type: "RESOLVE_QUEUE",
+      tracks: tracks.map((track, index) => {
+        if (!refs[index]) return undefined;
+        return track ? normalizeStreamQueueTrack(track) : null;
+      }),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function writeStoredQueue(value: string | null) {
   try {
     if (value) window.localStorage.setItem(QUEUE_STORAGE_KEY, value);
@@ -340,21 +409,12 @@ function buildBaseLibraryQueueSpec(
   shouldShuffle: boolean,
 ): LibraryQueueSpec {
   if (!shouldShuffle) return spec;
-  return {
-    source: spec.source,
-    query: spec.query,
-    genre: spec.genre,
-    status: spec.status,
-    artistId: spec.artistId,
-    favorite: spec.favorite,
-    sort: spec.sort,
-    partial: spec.partial,
-    hasMore: spec.partial ? true : spec.hasMore,
-  };
+  const { direction: _direction, nextOffset: _offset, ...filters } = spec;
+  return { ...filters, hasMore: spec.partial || spec.hasMore };
 }
 
 function resolveRefillableLibrarySpec(state: QueueState, exhausted: boolean) {
-  if (exhausted || state.repeatMode === "one") return null;
+  if (exhausted || repeatsTrack(state.repeatMode)) return null;
   const librarySource = state.source?.libraryQueue ? state.source : null;
   const librarySpec = librarySource?.libraryQueue;
   if (!librarySource || !librarySpec || librarySpec.hasMore !== true) return null;
@@ -450,12 +510,12 @@ function deriveLocalTrackMeta(
   state: QueueState,
   playback: { isPlaying: boolean; isStarting: boolean },
 ) {
-  const currentTrack = state.currentIndex >= 0 ? trackAt(state, state.currentIndex) : null;
-  const isActive = state.queue.length > 0 && state.currentIndex >= 0;
+  const currentTrack = trackAt(state, state.currentIndex);
+  const isActive = Boolean(currentTrack);
   const isPlayingOrStarting = playback.isPlaying || playback.isStarting;
   const missingArtworkMbid = currentTrack && !currentTrack.artwork ? currentTrack.albumMbid : null;
   const activeSource =
-    currentTrack && "queueSource" in currentTrack ? currentTrack.queueSource : state.source;
+    currentTrack?.queueSource !== undefined ? currentTrack.queueSource : state.source;
   return {
     currentTrack,
     isActive,
@@ -482,7 +542,8 @@ function shouldShowPlayerBar(
 export function AudioQueueProvider({ children }: { children: ReactNode }) {
   const [engine] = useState(createAudioEngine);
   const playback = useSyncExternalStore(engine.subscribe, engine.getSnapshot, engine.getSnapshot);
-  const { user } = useAuth();
+  const { user, hasFeature } = useAuth();
+  const fullPreviews = hasFeature("fullPreviews");
   const { showInfo, showError } = useToast();
   const outputValue = useAudioOutputController(engine, showError);
   const owner = ownerKeyForUser(user);
@@ -569,14 +630,17 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       if (loadedSignatureRef.current === signature) return;
       loadedSignatureRef.current = signature;
       const startAt = consumeResumePosition(track.entryId);
-
       engine.load({
         src,
+        duration: (track.durationMs ?? 0) / 1000,
+        canTranscode: hasFeature("streamTranscoding"),
+        isPreview: track.isPreview,
+        fullPreviewSrc: fullPreviews ? fullPreviewUrl(track) : undefined,
         autoplay,
         startAt,
         onLoadError: async (error) => {
           loadedSignatureRef.current = null;
-          const missing = !flac && (await isMissing(src));
+          const missing = track.isPreview || (!flac && (await isMissing(src)));
           const cur = stateRef.current;
           if (trackAt(cur, cur.currentIndex)?.entryId !== track.entryId) return;
           if (missing) {
@@ -601,18 +665,19 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
           if (stateRef.current.missingStreak > 0) dispatch({ type: "CLEAR_ERROR" });
           sendNowPlaying(track);
         },
-        onPlayed: () => recordPlay(track),
+        onPlayed: () =>
+          recordPlay(track, track.queueSource === undefined ? s.source : track.queueSource),
         onEnd: () => {
           const cur = stateRef.current;
           if (cur.currentIndex < 0) return;
-          const action: QueueAction = { type: cur.repeatMode === "one" ? "REPLAY" : "NEXT" };
+          const action: QueueAction = { type: trackEnded(cur.repeatMode) };
           const next = queueReducer(cur, action);
           if (next.autoplay) loadTrackRef.current(next, next.currentIndex);
           dispatch(action);
         },
       });
     },
-    [consumeResumePosition, dispatch, engine, showInfo],
+    [consumeResumePosition, dispatch, engine, fullPreviews, hasFeature, showInfo],
   );
 
   const loadTrackAtIndex = useCallback(
@@ -630,6 +695,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (state.currentIndex < 0) {
+      engine.unload();
       loadedSignatureRef.current = null;
       return;
     }
@@ -648,24 +714,46 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     loadTrackAtIndex,
   ]);
 
+  const upcomingTrack = useMemo(() => {
+    if (state.currentIndex < 0 || repeatsTrack(state.repeatMode)) return null;
+    const next = queueReducer(state, { type: "NEXT" });
+    return next.autoplay ? trackAt(next, next.currentIndex) : null;
+  }, [state]);
+
   useEffect(() => {
-    if (!playback.isPlaying) return undefined;
+    if (!upcomingTrack?.isPreview || !fullPreviews) return;
+    const controller = new AbortController();
+    engine.afterListening(
+      PREVIEW_BUFFER_AFTER_SECONDS,
+      () => preparePreview(upcomingTrack, "buffer", controller.signal),
+      controller.signal,
+    );
+    return () => controller.abort();
+  }, [engine, fullPreviews, upcomingTrack, state.queueRevision]);
+
+  useEffect(() => {
+    const src = upcomingTrack?.src;
+    if (!src || (upcomingTrack.isPreview && fullPreviews)) {
+      engine.discardPreload();
+      return;
+    }
+    if (!playback.isPlaying) return;
     const preloadUpcoming = () => {
-      const s = stateRef.current;
       const { duration } = engine.getSnapshot();
       if (!duration || duration - engine.getPosition() > PRELOAD_LEAD_SECONDS) return;
-      const next = queueReducer(s, { type: s.repeatMode === "one" ? "REPLAY" : "NEXT" });
-      const track = next.autoplay ? trackAt(next, next.currentIndex) : null;
-      if (!track?.src) {
-        engine.discardPreload();
-        return;
-      }
-      engine.preload(track.src);
+      window.clearInterval(interval);
+      engine.preload(src);
     };
-    preloadUpcoming();
     const interval = window.setInterval(preloadUpcoming, 1000);
+    preloadUpcoming();
     return () => window.clearInterval(interval);
-  }, [engine, playback.isPlaying, state.currentIndex, state.playbackOrder, state.repeatMode]);
+  }, [engine, fullPreviews, playback.isPlaying, upcomingTrack, state.queueRevision]);
+
+  useEffect(() => {
+    engine.setSmartRepeat(
+      hasFeature("smartRepeat") && state.repeatMode === "smart" && state.source?.type !== "lounge",
+    );
+  }, [engine, hasFeature, state.repeatMode, state.source?.type]);
 
   useEffect(() => () => engine.unload(), [engine]);
 
@@ -693,17 +781,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
 
       if (!enabled || !current || current.isPreview || !librarySpec?.partial) return;
       const request = ++libraryRequestRef.current;
-      const shuffledSpec: LibraryQueueSpec = {
-        source: librarySpec.source,
-        query: librarySpec.query,
-        genre: librarySpec.genre,
-        status: librarySpec.status,
-        artistId: librarySpec.artistId,
-        favorite: librarySpec.favorite,
-        sort: librarySpec.sort,
-        partial: true,
-        hasMore: true,
-      };
+      const shuffledSpec = buildBaseLibraryQueueSpec(librarySpec, true);
       fetchLibraryQueue(shuffledSpec, { shuffle: true, queue: [current] })
         .then(({ tracks, hasMore }) => {
           const latest = stateRef.current;
@@ -892,7 +970,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
         .map((track) => normalizeQueueTrack(track))
         .filter((track) => track.src)
         .map((track) => ({ ...track, queueSource: source }));
-      if (normalized.length === 0) return false;
+      if (!normalized.some((track) => !track.isPreview)) return false;
       const started = stateRef.current.currentIndex < 0;
       dispatch({ type: "INSERT_TRACKS", tracks: normalized, position, source });
       return started ? "started" : "queued";
@@ -941,8 +1019,9 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const togglePlayPause = useCallback(() => {
-    if (stateRef.current.queue.length === 0) return;
-    if (stateRef.current.error) {
+    const { queue, error } = stateRef.current;
+    if (queue.length === 0) return;
+    if (error) {
       dispatch({ type: "CLEAR_ERROR" });
       loadedSignatureRef.current = null;
       loadTrackAtIndex(stateRef.current.currentIndex);
@@ -983,6 +1062,16 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     [engine],
   );
 
+  const syncDesktopNowPlaying = useCallback(
+    (position = engine.getPosition()) => {
+      if (!desktop) return;
+      const s = stateRef.current;
+      const track = trackAt(s, s.currentIndex);
+      desktop.send("nowPlaying:set", buildDesktopNowPlaying(track, engine.getSnapshot(), position));
+    },
+    [engine],
+  );
+
   const seek = useCallback(
     (position: number) => {
       const { duration } = engine.getSnapshot();
@@ -990,8 +1079,9 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       const target = Math.max(0, duration > 0 ? Math.min(position, duration) : position);
       engine.seek(target);
       updatePositionState(target);
+      syncDesktopNowPlaying(target);
     },
-    [engine, updatePositionState],
+    [engine, syncDesktopNowPlaying, updatePositionState],
   );
 
   const playPrevious = useCallback(() => {
@@ -1077,19 +1167,32 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
         const moved = Math.abs(sent.positionMs - remote.positionMs) >= 1000;
         if (!moved || (isRunning() && now - sent.at < REMOTE_SAVE_MS)) return;
       }
-      remoteSentRef.current = { key, positionMs: remote.positionMs, at: now };
+      const pending = { key, positionMs: remote.positionMs, at: now };
+      remoteSentRef.current = pending;
       const sentFor = restoredOwnerRef.current;
       parseResponse(
         playQueueClient.$put({ json: { ...remote, device } }, { init: { keepalive: true } }),
       )
         .then(({ changed }) => {
-          if (changed && restoredOwnerRef.current === sentFor) markSaved(changed);
+          if (!changed || restoredOwnerRef.current !== sentFor) return;
+          markSaved(changed);
+          if (
+            remoteSentRef.current !== pending ||
+            !ownsQueueRef.current ||
+            isControllingRemoteRef.current
+          )
+            return;
+          const current = stateRef.current;
+          const position = positionOf(current, trackAt(current, current.currentIndex));
+          writeStoredQueue(
+            serializeQueue(current, { owner: sentFor, position, seen: remoteSeenRef.current }),
+          );
         })
         .catch(() => {
-          if (remoteSentRef.current?.key === key) remoteSentRef.current = null;
+          if (remoteSentRef.current === pending) remoteSentRef.current = null;
         });
     },
-    [device, isRunning, markSaved],
+    [device, isRunning, markSaved, positionOf],
   );
 
   const saveQueue = useCallback(() => {
@@ -1158,7 +1261,8 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const pullRemote = useCallback(async () => {
-    if (!owner || restoredOwnerRef.current !== owner || isRunning()) return;
+    if (!owner || hydratedOwner !== owner || restoredOwnerRef.current !== owner || isRunning())
+      return;
     const actions = userActionsRef.current;
     const pull = ++pullsRef.current;
     const queue = await fetchRemoteQueue();
@@ -1170,7 +1274,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       isRunning();
     if (stale) return;
     applyPulledRemote(queue);
-  }, [applyPulledRemote, isRunning, owner]);
+  }, [applyPulledRemote, hydratedOwner, isRunning, owner]);
 
   const pickUpRemote = useCallback(() => {
     if (!remoteOffer) return;
@@ -1178,12 +1282,12 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     takeRemote(remoteOffer, true);
   }, [remoteOffer, takeRemote]);
 
+  const canResolveQueue = hasFeature("queueResolution");
   useEffect(() => {
-    if (restoredOwnerRef.current === owner) return;
     const previousOwner = restoredOwnerRef.current;
     restoredOwnerRef.current = owner;
     let cur = stateRef.current;
-    if (previousOwner != null) {
+    if (previousOwner != null && previousOwner !== owner) {
       ownsQueueRef.current = false;
       remoteSentRef.current = null;
       remoteSeenRef.current = 0;
@@ -1194,20 +1298,38 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       cur = queueReducer(cur, { type: "CLEAR_QUEUE" });
       applyAction({ type: "CLEAR_QUEUE" });
     }
-    if (owner && cur.currentIndex < 0) {
-      const saved = readStoredQueue(owner);
-      if (saved) {
-        const action: QueueAction = { type: "RESTORE_QUEUE", ...saved };
-        const restored = queueReducer(cur, action);
-        const track = trackAt(restored, restored.currentIndex);
-        remoteSeenRef.current = saved.seen;
-        resumeAtRef.current = track ? { entryId: track.entryId, position: saved.position } : null;
-        applyAction(action);
+    const controller = new AbortController();
+    const actions = userActionsRef.current;
+    const saved = owner && cur.currentIndex < 0 ? readStoredQueue(owner) : null;
+    const restore = async () => {
+      if (!saved) return;
+      remoteSeenRef.current = saved.seen;
+      const resolution = canResolveQueue ? await resolveSavedQueue(saved, controller.signal) : null;
+      if (controller.signal.aborted || userActionsRef.current !== actions) return;
+
+      const action: QueueAction = { type: "RESTORE_QUEUE", ...saved };
+      const restored = queueReducer(cur, action);
+      const next = resolution ? queueReducer(restored, resolution) : restored;
+      const track = trackAt(next, next.currentIndex);
+      const position = resumePosition(restored, track, saved.position);
+      resumeAtRef.current = track ? { entryId: track.entryId, position } : null;
+      applyAction(action);
+      if (resolution) {
+        applyAction(resolution);
+        writeStoredQueue(serializeQueue(next, { owner, position, seen: remoteSeenRef.current }));
+        const removed = restored.queue.length - next.queue.length;
+        if (removed > 0)
+          showInfo(
+            `Removed ${removed} unavailable track${removed === 1 ? "" : "s"} from the queue`,
+          );
       }
-    }
-    const doneOwner = owner;
-    queueMicrotask(() => setHydratedOwner(doneOwner));
-  }, [engine, owner]);
+    };
+    queueMicrotask(async () => {
+      await restore();
+      if (!controller.signal.aborted) setHydratedOwner(owner);
+    });
+    return () => controller.abort();
+  }, [canResolveQueue, engine, owner, showInfo]);
 
   useEffect(() => {
     if (!owner) return undefined;
@@ -1313,7 +1435,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
         .then(({ tracks, hasMore }) => {
           const latest = stateRef.current;
           if (!ownsQueueRef.current || latest.queue !== queue) return;
-          if (latest.isShuffleEnabled !== shuffle || latest.repeatMode === "one") return;
+          if (latest.isShuffleEnabled !== shuffle || repeatsTrack(latest.repeatMode)) return;
           if (tracks.length === 0) {
             libraryExhaustedRef.current = true;
             return;
@@ -1392,7 +1514,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     navigator.mediaSession.metadata = currentTrack
       ? new MediaMetadata({
           title: currentTrack.title || "",
-          artist: currentTrack.artist || "",
+          artist: playbackSubtitle(currentTrack, currentTrack.artist),
           album: currentTrack.album || "",
           artwork: mediaSessionArtwork(currentTrack.artwork, window.location.href),
         })
@@ -1405,17 +1527,15 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
   }, [isActive, isPlayingOrStarting]);
 
   useEffect(() => {
-    desktop?.send(
-      "nowPlaying:set",
-      isActive && currentTrack
-        ? {
-            title: currentTrack.title || "",
-            artist: currentTrack.artist || "",
-            playing: isPlayingOrStarting,
-          }
-        : null,
-    );
-  }, [currentTrack, isActive, isPlayingOrStarting]);
+    syncDesktopNowPlaying();
+  }, [
+    currentTrack,
+    isActive,
+    isPlayingOrStarting,
+    playback.duration,
+    playback.isLoading,
+    syncDesktopNowPlaying,
+  ]);
 
   useEffect(() => {
     updatePositionState();
@@ -1541,7 +1661,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
         queue: restored.queue,
         playbackOrder: restored.playbackOrder,
         currentIndex: restored.currentIndex,
-        source: restored.source,
+        source: withoutSmartShuffle(restored.source),
         isShuffleEnabled: restored.isShuffleEnabled,
         repeatMode: restored.repeatMode,
         autoplay: restored.autoplay,
@@ -1736,6 +1856,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
 
   const localActions = useMemo(
     () => ({
+      capturePlayback: engine.capturePlayback,
       getPosition: engine.getPosition,
       getBufferedEnd: engine.getBufferedEnd,
       subscribeSeek: engine.subscribeSeek,
@@ -1798,6 +1919,10 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
 
   const localState = useMemo(
     () => ({
+      playDownloaded: (track: QueueTrack, fromEntryId: string | null) =>
+        dispatch({ type: "PLAY_DOWNLOADED", track, fromEntryId }),
+      promotePreview: (entryId: string, track: QueueTrack) =>
+        dispatch({ type: "PROMOTE_PREVIEW", entryId, track }),
       queue: state.queue,
       upcoming,
       currentTrack,
@@ -1810,6 +1935,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       isPlaying: playback.isPlaying,
       isLoading: playback.isLoading,
       isStarting: playback.isStarting,
+      smartRepeat: playback.smartRepeat,
       duration: playback.duration,
       isShuffleEnabled: state.isShuffleEnabled,
       repeatMode: state.repeatMode,
@@ -1819,6 +1945,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     }),
     [
       activeSource,
+      dispatch,
       autoplayEnabled,
       currentTrack,
       hydratedOwner,
@@ -1829,6 +1956,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       playback.isLoading,
       playback.isPlaying,
       playback.isStarting,
+      playback.smartRepeat,
       queueElsewhere,
       state.currentIndex,
       state.error,

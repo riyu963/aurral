@@ -21,7 +21,7 @@ import {
   SettingsServiceRow,
   useSettingsItem,
 } from "../SettingsLayout";
-import { GRANULAR_PERMISSIONS } from "../constants";
+import { permissionEditor } from "../constants";
 import { EditUserPage, NewUserPage, PermissionsGroup, describeUser } from "./users/UserPages";
 import { serverUrl } from "../../../utils/server.ts";
 
@@ -61,13 +61,12 @@ function autoLoginState(status: AutoLoginStatus) {
 }
 
 function useSaveSecurity() {
-  const { settings, updateSettings, handleSaveSettings } = useServerSettings();
-  return async (patch: Partial<SettingsState["security"]>) => {
-    const saved = await handleSaveSettings(null, {
+  const { settings, handleSaveSettings } = useServerSettings();
+  return (patch: Partial<SettingsState["security"]>) => {
+    return handleSaveSettings({
       ...settings,
       security: { ...settings.security, ...patch },
     });
-    if (!saved) updateSettings(settings);
   };
 }
 
@@ -166,16 +165,19 @@ function GooglePage() {
 }
 
 function DefaultPermissionsPage() {
+  const { hasFeature } = useAuth();
+  const editor = permissionEditor(hasFeature("userPermissions"));
   const { settings } = useServerSettings();
   const saveSecurity = useSaveSecurity();
 
   return (
     <SettingsPage title="Default permissions" back="Users">
       <PermissionsGroup
-        title="New users"
-        note="New accounts start with these, including SSO and proxy sign-ins. Existing users keep theirs."
-        permissions={{ ...GRANULAR_PERMISSIONS, ...settings.security.defaultPermissions }}
-        onChange={(defaultPermissions) => void saveSecurity({ defaultPermissions })}
+        note="Applies to new accounts, including SSO and proxy sign-ins. Existing users keep their permissions."
+        permissions={{ ...editor.defaults, ...settings.security.defaultPermissions }}
+        onChange={(defaultPermissions) =>
+          void saveSecurity({ defaultPermissions: editor.payload(defaultPermissions) })
+        }
       />
     </SettingsPage>
   );
@@ -253,7 +255,7 @@ function buildDisableAccountsConfirmBody(
     parts.push(`Aurral Connect goes offline, so ${connectHost ?? "its address"} stops working.`);
   }
   parts.push(
-    "Friends stop working, nobody can publish new playlists, and aurral.org sign-in turns off.",
+    "Friends stop working, nobody can publish new playlists, and Aurral sign-in turns off.",
   );
   if (otherHubOnlyCount > 0) {
     const label = otherHubOnlyCount === 1 ? "1 user has" : `${otherHubOnlyCount} users have`;
@@ -306,10 +308,12 @@ function SignInAndAccessGroup({ users }: { users: ReturnType<typeof useSettingsU
 
   const saveAccounts = async (aurralAccounts: boolean) => {
     setSaving(true);
-    await saveSecurity({ aurralAccounts });
+    const saved = await saveSecurity({ aurralAccounts });
     setSaving(false);
+    if (!saved) return;
     setConfirmOff(false);
     void queryClient.invalidateQueries({ queryKey: queryKeys.connectStatus });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.friends(user?.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.mySessions(user?.id) });
   };
 
@@ -337,19 +341,19 @@ function SignInAndAccessGroup({ users }: { users: ReturnType<typeof useSettingsU
         />
       </SettingsRow>
       <SettingsRow
-        label="Allow aurral.org accounts"
+        label="Allow Aurral accounts"
         htmlFor="users-aurral-accounts"
         help={
           lockAccountsOn
             ? "Set a local password in Profile before turning this off."
-            : "People here can link a free aurral.org account for sign-in, friends, public playlists, and Connect. Turning this off also takes Connect offline."
+            : "People here can link a free Aurral account for sign-in, friends, public playlists, and Connect. Turning this off also takes Connect offline."
         }
       >
         <PillToggle
           id="users-aurral-accounts"
           checked={accountsOn}
           disabled={saving || lockAccountsOn}
-          aria-label="Allow aurral.org accounts"
+          aria-label="Allow Aurral accounts"
           onChange={(event) => {
             if (!event.target.checked && needsConfirmOff) {
               setConfirmOff(true);
@@ -368,7 +372,7 @@ function SignInAndAccessGroup({ users }: { users: ReturnType<typeof useSettingsU
       ) : null}
       <ConfirmModal
         open={confirmOff}
-        title="Turn off aurral.org accounts?"
+        title="Turn off Aurral accounts?"
         body={confirmBody}
         confirmLabel="Turn off"
         busyLabel="Turning off…"
